@@ -44,7 +44,7 @@ export function AuditLogPage() {
 		const q = filter.trim().toLowerCase();
 		if (!q) return rows;
 		return rows.filter((r) =>
-			`${r.user_name ?? ""} ${r.action} ${r.object_type} ${r.user_id}`.toLowerCase().includes(q),
+			`${r.user_name ?? ""} ${r.action} ${r.resource} ${r.user_id}`.toLowerCase().includes(q),
 		);
 	}, [rows, filter]);
 	return (
@@ -96,17 +96,17 @@ export function AuditLogPage() {
 									</TableCell>
 									<TableCell className="leading-normal whitespace-normal">
 										<div className="font-medium" dir="ltr">
-											{r.object_type}
+											{r.resource}
 										</div>
-										{r.object_id != null && (
+										{r.resource_id != null && (
 											<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums" dir="ltr">
-												#{r.object_id}
+												#{r.resource_id}
 											</div>
 										)}
 									</TableCell>
 									<TableCell className="leading-normal whitespace-normal">
 										<span className="text-muted-foreground tabular-nums" dir="ltr">
-											{new Date(r.created_on).toLocaleString()}
+											{new Date(r.created_at * 1000).toLocaleString()}
 										</span>
 									</TableCell>
 								</TableRow>

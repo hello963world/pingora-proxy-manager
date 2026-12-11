@@ -128,10 +128,10 @@ export interface AuditLogEntry {
 	user_id: number;
 	user_name?: string;
 	action: string;
-	object_type: string;
-	object_id: number | null;
+	resource: string;
+	resource_id: number | null;
 	meta?: Record<string, unknown>;
-	created_on: string;
+	created_at: number;
 }
 
 export interface DashboardData {

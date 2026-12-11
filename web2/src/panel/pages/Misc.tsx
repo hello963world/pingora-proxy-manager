@@ -1,4 +1,4 @@
-import { IconFileText, IconHistory, IconSettings } from "@tabler/icons-react";
+import { IconFileText, IconHistory, IconSearch, IconSettings } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, resource } from "../api/client";
 import type { AuditLogEntry, ProxyHost, SettingsData } from "../api/types";
@@ -7,6 +7,8 @@ import {
 	Button,
 	EmptyState,
 	ErrorState,
+	Card,
+	CardPanel,
 	Frame,
 	FrameFooter,
 	FrameHeader,
@@ -55,7 +57,7 @@ export function AuditLogPage() {
 		const q = filter.trim().toLowerCase();
 		if (!q) return rows;
 		return rows.filter((r) =>
-			`${r.user_name ?? ""} ${r.action} ${r.object_type} ${r.user_id}`.toLowerCase().includes(q),
+			`${r.user_name ?? ""} ${r.action} ${r.resource} ${r.user_id}`.toLowerCase().includes(q),
 		);
 	}, [rows, filter]);
 	return (
@@ -65,13 +67,16 @@ export function AuditLogPage() {
 				description={t("descAuditLog")}
 				icon={<IconHistory size={20} />}
 				actions={
-					<Input
-						style={{ width: 270 }}
-						type="search"
-						placeholder={t("filter")}
-						value={filter}
-						onChange={(e) => setFilter(e.target.value)}
-					/>
+					<div className="cf-search">
+						<IconSearch size={16} />
+						<Input
+							style={{ width: 270 }}
+							type="search"
+							placeholder={t("filter")}
+							value={filter}
+							onChange={(e) => setFilter(e.target.value)}
+						/>
+					</div>
 				}
 			/>
 			<div className="cf-page-body">
@@ -82,6 +87,8 @@ export function AuditLogPage() {
 				) : filtered.length === 0 ? (
 					<EmptyState description={t("emptyHint")} />
 				) : (
+					<Card>
+						<CardPanel flush>
 					<Table>
 						<TableHeader>
 							<TableRow>
@@ -107,23 +114,25 @@ export function AuditLogPage() {
 									</TableCell>
 									<TableCell>
 										<div style={{ fontWeight: 500 }} dir="ltr">
-											{r.object_type}
+											{r.resource}
 										</div>
-										{r.object_id != null && (
+										{r.resource_id != null && (
 											<div className="cf-muted" style={{ marginTop: 3, fontSize: 12, fontVariantNumeric: "tabular-nums" }} dir="ltr">
-												#{r.object_id}
+												#{r.resource_id}
 											</div>
 										)}
 									</TableCell>
 									<TableCell>
 										<span className="cf-muted" style={{ fontVariantNumeric: "tabular-nums" }} dir="ltr">
-											{new Date(r.created_on).toLocaleString()}
+											{new Date(r.created_at * 1000).toLocaleString()}
 										</span>
 									</TableCell>
 								</TableRow>
 							))}
 						</TableBody>
 					</Table>
+						</CardPanel>
+					</Card>
 				)}
 			</div>
 		</div>

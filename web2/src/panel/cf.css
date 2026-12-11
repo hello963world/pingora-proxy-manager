@@ -896,6 +896,12 @@ html[dir="rtl"] .cf-pagination .cf-page-link svg {
 	overflow: hidden;
 	text-overflow: ellipsis;
 }
+
+@media (max-width: 560px) {
+  .cf-topbar-brand .cf-brand-name {
+    display: none;
+  }
+}
 .cf-topbar-end {
 	margin-inline-start: auto;
 	display: flex;
