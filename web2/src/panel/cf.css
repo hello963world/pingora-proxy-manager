@@ -1055,7 +1055,6 @@ html[dir="rtl"] .cf-pagination .cf-page-link svg {
 /* ---------- Page composition ---------- */
 .cf-page {
 	padding: 24px;
-	max-width: 1200px;
 }
 .cf-page-head {
 	display: flex;
