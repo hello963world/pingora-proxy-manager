@@ -31,7 +31,7 @@ export function PageHeader({
 		<header className="flex flex-wrap items-center justify-between gap-4 px-6 pt-6 max-[900px]:px-[18px] min-[1280px]:px-9">
 			<div className="flex min-w-0 items-center gap-3">
 				{icon && (
-					<span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-muted text-foreground">
+					<span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-icon-tile text-icon">
 						{icon}
 					</span>
 				)}
@@ -58,6 +58,31 @@ export function Spinner() {
 				<EmptyDescription>{t("loading")}</EmptyDescription>
 			</EmptyHeader>
 		</Empty>
+	);
+}
+
+/* Full-viewport loading overlay for the auth gate: fixed positioning
+   centers the spinner on the viewport from the very first frame —
+   the bare Spinner block has no sized parent at the app root and
+   would sit at the top of the page. The background matches the boot
+   paint in index.html, so there is no flash frame. */
+export function FullPageSpinner() {
+	return (
+		<div className="fixed inset-0 z-50 grid place-items-center bg-background">
+			<Spinner />
+		</div>
+	);
+}
+
+/* In-layout loading fallback (Suspense): centers the spinner in the
+   content region below the 56px (h-14) sticky header, filling the
+   remaining viewport height regardless of page content, so its
+   position is constant for the whole loading episode. */
+export function PageSpinner() {
+	return (
+		<div className="grid min-h-[calc(100dvh-3.5rem)] place-items-center">
+			<Spinner />
+		</div>
 	);
 }
 

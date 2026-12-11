@@ -96,9 +96,26 @@ interface Cell {
 export function AsciiCloud({
 	containerRef,
 	anchorRef,
+	insideAlpha = 0.42,
+	outsideAlpha = 0.055,
+	outlineAlpha = 1,
+	listenTarget = "container",
 }: {
 	containerRef: RefObject<HTMLElement | null>;
 	anchorRef: RefObject<HTMLDivElement | null>;
+	/** Resting glyph alpha inside the cloud (extracted value: 0.42). */
+	insideAlpha?: number;
+	/** Resting glyph alpha outside the cloud (extracted value: 0.055). */
+	outsideAlpha?: number;
+	/** Multiplier on the outline pass (stroke, anchors, hover glow).
+	 *  1 = extracted values (hero). The app-background instance uses
+	 *  a lower value so outline fragments peeking between cards stay
+	 *  subordinate to the content; the glyph field is unaffected. */
+	outlineAlpha?: number;
+	/** Where pointer ripples are tracked: the container element itself
+	 *  (hero panel) or the whole window (fixed app background layer,
+	 *  whose element is pointer-events: none). */
+	listenTarget?: "container" | "window";
 }) {
 	const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -227,7 +244,7 @@ export function AsciiCloud({
 					ch = GLYPHS[cell.glyph];
 				}
 				if (ch === " ") continue;
-				const base = cell.inside ? 0.42 : 0.055;
+				const base = cell.inside ? insideAlpha : outsideAlpha;
 				ctx.globalAlpha = base + (0.92 - base) * inf;
 				ctx.fillText(ch, cell.x, cell.y);
 			}
@@ -242,17 +259,17 @@ export function AsciiCloud({
 			if (O > 0.005) {
 				const blur = 10 * O * (1 + Math.sin(frameNo * 0.02) * 0.1);
 				ctx.filter = `blur(${blur.toFixed(2)}px)`;
-				ctx.globalAlpha = 0.1 * O;
+				ctx.globalAlpha = 0.1 * O * outlineAlpha;
 				ctx.lineWidth = 4;
 				ctx.stroke(path);
-				ctx.globalAlpha = 0.06 * O;
+				ctx.globalAlpha = 0.06 * O * outlineAlpha;
 				ctx.fill(path);
 				ctx.filter = "none";
 			}
-			ctx.globalAlpha = 0.4;
+			ctx.globalAlpha = 0.4 * outlineAlpha;
 			ctx.lineWidth = 1.25;
 			ctx.stroke(path);
-			ctx.globalAlpha = 1;
+			ctx.globalAlpha = outlineAlpha;
 			for (const [x, y] of ANCHORS) ctx.fillRect(x, y, 4, 4);
 			ctx.restore();
 			ctx.globalAlpha = 1;
@@ -341,9 +358,23 @@ export function AsciiCloud({
 		});
 		ro.observe(container);
 
+		/* Window mode (fixed background layer): the layer itself is
+		   pointer-events: none, so ripples track the pointer at window
+		   level; leaving the window (pointerout to nowhere, or a blur)
+		   clears the hover state. Coordinates stay container-relative
+		   via the container rect, as in the original. */
+		function onPointerOut(e: PointerEvent) {
+			if (!e.relatedTarget) onLeave();
+		}
 		if (!reduced) {
-			container.addEventListener("pointermove", onMove);
-			container.addEventListener("pointerleave", onLeave);
+			if (listenTarget === "window") {
+				window.addEventListener("pointermove", onMove);
+				window.addEventListener("pointerout", onPointerOut);
+				window.addEventListener("blur", onLeave);
+			} else {
+				container.addEventListener("pointermove", onMove);
+				container.addEventListener("pointerleave", onLeave);
+			}
 		}
 
 		init();
@@ -365,10 +396,16 @@ export function AsciiCloud({
 			cancelAnimationFrame(raf);
 			if (wordTimer) window.clearInterval(wordTimer);
 			ro.disconnect();
-			container.removeEventListener("pointermove", onMove);
-			container.removeEventListener("pointerleave", onLeave);
+			if (listenTarget === "window") {
+				window.removeEventListener("pointermove", onMove);
+				window.removeEventListener("pointerout", onPointerOut);
+				window.removeEventListener("blur", onLeave);
+			} else {
+				container.removeEventListener("pointermove", onMove);
+				container.removeEventListener("pointerleave", onLeave);
+			}
 		};
-	}, [containerRef, anchorRef]);
+	}, [containerRef, anchorRef, insideAlpha, outsideAlpha, outlineAlpha, listenTarget]);
 
 	return <canvas ref={canvasRef} className="ppm-ascii-canvas" aria-hidden="true" />;
 }

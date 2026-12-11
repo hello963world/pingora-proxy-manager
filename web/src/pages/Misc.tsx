@@ -318,6 +318,24 @@ function methodVariant(method: string): BadgeVariant {
 	}
 }
 
+/**
+ * Rounded pill for method/status. The coss "error" badge pairs its tinted
+ * background with --destructive-foreground (white, meant for solid
+ * destructive surfaces), which is unreadable on the tint — override the
+ * text color with the palette's destructive-text token (red-700 light /
+ * red-400 dark), the same fix the form FieldError uses.
+ */
+function TonePill({ variant, children }: { variant: BadgeVariant; children: ReactNode }) {
+	return (
+		<CossBadge
+			variant={variant}
+			className={`rounded-full ${variant === "error" ? "text-destructive-text" : ""}`}
+		>
+			{children}
+		</CossBadge>
+	);
+}
+
 function formatBytes(n: number): string {
 	if (!Number.isFinite(n) || n < 0) return "0 B";
 	if (n < 1024) return `${n} B`;
@@ -450,9 +468,9 @@ function RequestLogMonitor() {
 					value={hostInput}
 					onChange={(e) => setHostInput(e.target.value)}
 				/>
-				<SelectField
-					className="min-w-[150px]"
-					value={query.status}
+				<div className="w-[168px] shrink-0">
+					<SelectField
+						value={query.status}
 					onChange={(v) => setQuery((prev) => ({ ...prev, page: 1, status: v }))}
 					options={[
 						{ value: "", label: t("allStatuses") },
@@ -464,19 +482,21 @@ function RequestLogMonitor() {
 							(code) => ({ value: code, label: code }),
 						),
 					]}
-				/>
-				<SelectField
-					className="min-w-[120px]"
-					value={query.method}
-					onChange={(v) => setQuery((prev) => ({ ...prev, page: 1, method: v }))}
-					options={[
-						{ value: "", label: t("method") },
-						...["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].map((m) => ({
-							value: m,
-							label: m,
-						})),
-					]}
-				/>
+					/>
+				</div>
+				<div className="w-[144px] shrink-0">
+					<SelectField
+						value={query.method}
+						onChange={(v) => setQuery((prev) => ({ ...prev, page: 1, method: v }))}
+						options={[
+							{ value: "", label: t("method") },
+							...["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].map((m) => ({
+								value: m,
+								label: m,
+							})),
+						]}
+					/>
+				</div>
 				<span className="ms-auto whitespace-nowrap">
 					<Switch checked={live} onChange={setLive} label={t("live")} />
 				</span>
@@ -521,9 +541,9 @@ function RequestLogMonitor() {
 												</span>
 											</TableCell>
 											<TableCell className="leading-normal whitespace-nowrap">
-												<CossBadge variant={methodVariant(r.method)} className="rounded-full">
+												<TonePill variant={methodVariant(r.method)}>
 													<span dir="ltr">{r.method}</span>
-												</CossBadge>
+												</TonePill>
 											</TableCell>
 											<TableCell className="leading-normal whitespace-nowrap">
 												<span dir="ltr">{r.host}</span>
@@ -534,11 +554,11 @@ function RequestLogMonitor() {
 												</span>
 											</TableCell>
 											<TableCell className="leading-normal whitespace-nowrap">
-												<CossBadge variant={statusVariant(r.status)} className="rounded-full">
+												<TonePill variant={statusVariant(r.status)}>
 													<span className="tabular-nums" dir="ltr">
 														{r.status}
 													</span>
-												</CossBadge>
+												</TonePill>
 											</TableCell>
 											<TableCell className="leading-normal whitespace-nowrap">
 												<span

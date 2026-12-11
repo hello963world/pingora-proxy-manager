@@ -157,6 +157,16 @@
 	--color-destructive-bg: var(--destructive-bg);
 	--color-code-bg: var(--code-bg);
 	--color-code-text: var(--code-text);
+	/* Icon system (extracted CF palette) + shadow scale: the coss
+	   shadow utilities (shadow-xs/sm/md/lg) resolve through these
+	   runtime tokens so light/dark each carry their palette values. */
+	--color-icon: var(--icon);
+	--color-icon-active: var(--icon-active);
+	--color-icon-tile: var(--icon-tile-bg);
+	--shadow-xs: var(--shadow-xs);
+	--shadow-sm: var(--shadow-sm);
+	--shadow-md: var(--shadow-md);
+	--shadow-lg: var(--shadow-lg);
 }
 
 @theme {
@@ -221,9 +231,17 @@
 	--overlay: rgba(38, 38, 38, 0.48);
 	--code-bg: #171717;
 	--code-text: #f0e3de;
-	--shadow-sm: 0 1px 2px rgba(38, 38, 38, 0.06);
-	--shadow-md: 0 3px 9px rgba(38, 38, 38, 0.09), 0 1px 3px rgba(38, 38, 38, 0.06);
-	--shadow-lg: 0 12px 36px rgba(38, 38, 38, 0.18), 0 3px 9px rgba(38, 38, 38, 0.09);
+	/* Shadows from the extracted CF tokens: Kumo shadow-drop
+	   oklch(0% 0 0/.08) + shadow-edge oklch(0% 0 0/.12); the lg
+	   (dialog) value is the OT dialog shadow verbatim. */
+	--shadow-xs: 0 1px 2px oklch(0% 0 0 / 0.08);
+	--shadow-sm: 0 2px 6px oklch(0% 0 0 / 0.08), 0 1px 2px oklch(0% 0 0 / 0.12);
+	--shadow-md: 0 8px 24px -6px oklch(0% 0 0 / 0.12), 0 2px 6px oklch(0% 0 0 / 0.08);
+	--shadow-lg: 0 16px 48px -8px #0000001f, 0 4px 16px -2px #00000014;
+	--icon: #ff5e1f;
+	--icon-active: #d63c01;
+	--icon-tile-bg: #ffe9e0;
+	--icon-active-shadow: 0 2px 8px rgba(214, 60, 1, 0.22);
 	--card: #ffffff;
 	--card-foreground: #262626;
 	--popover: #ffffff;
@@ -285,9 +303,16 @@
 	--overlay: rgba(0, 0, 0, 0.6);
 	--code-bg: #151414;
 	--code-text: #f0e3de;
-	--shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
-	--shadow-md: 0 3px 9px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.3);
-	--shadow-lg: 0 12px 36px rgba(0, 0, 0, 0.54), 0 3px 9px rgba(0, 0, 0, 0.36);
+	/* Dark: Kumo shadow-drop oklch(0% 0 0/.3) + shadow-edge
+	   oklch(100% 0 0/.1); lg is the OT dark dialog shadow verbatim. */
+	--shadow-xs: 0 1px 2px oklch(0% 0 0 / 0.3);
+	--shadow-sm: 0 2px 6px oklch(0% 0 0 / 0.3), 0 0 0 1px oklch(100% 0 0 / 0.1);
+	--shadow-md: 0 8px 24px -6px oklch(0% 0 0 / 0.3), 0 0 0 1px oklch(100% 0 0 / 0.1);
+	--shadow-lg: 0 16px 48px -8px #0006, 0 4px 16px -2px #0000004d;
+	--icon: #ff7038;
+	--icon-active: #ff5e1f;
+	--icon-tile-bg: #3d1f0f;
+	--icon-active-shadow: 0 2px 10px rgba(255, 94, 31, 0.35);
 	--card: #1a1a1a;
 	--card-foreground: #f0e3de;
 	--popover: #1a1a1a;
@@ -364,6 +389,47 @@ body {
    (src/components/ui/sidebar.tsx + sheet.tsx); the shell
    carries no custom CSS — sidebar tokens live above. */
 
+/* ---------- Icon color system (extracted CF palette) ----------
+   Every panel icon is a currentColor SVG, so color is set on the
+   containers here, never per icon usage. Resting icons take
+   --icon; the active sidebar item takes --icon-active on the
+   selection-tint tile (--icon-tile-bg) with the active shadow.
+   Semantic colors stay: the power toggle (own text-* class), the
+   destructive delete button, status icons, flags and the logo. */
+
+[data-slot="sidebar-menu-button"] svg,
+[data-slot="sidebar-menu-action"] svg {
+	color: var(--icon);
+}
+
+[data-slot="sidebar-menu-button"][data-active="true"] {
+	background-color: var(--icon-tile-bg);
+	box-shadow: var(--icon-active-shadow);
+}
+
+[data-slot="sidebar-menu-button"][data-active="true"] svg {
+	color: var(--icon-active);
+}
+
+/* Empty-state / loading icon tiles (the coss stacked-tile media). */
+[data-slot="empty-media"][data-variant="icon"] > div {
+	background-color: var(--icon-tile-bg);
+	color: var(--icon);
+}
+
+/* Dialog / sheet close icons. */
+[data-slot="dialog-popup"] > button svg,
+[data-slot="sheet-popup"] > button svg {
+	color: var(--icon);
+}
+
+/* Table row actions: edit and custom action icons take --icon;
+   buttons/Icons carrying their own text-* color (power toggle,
+   destructive delete) are excluded and keep their semantics. */
+.ppm-row-actions button:not([class*="text-destructive"]) > svg:not([class*="text-"]) {
+	color: var(--icon);
+}
+
 
 /* ---------- Page composition (PageHeader utilities + body) ----------
    The PageHeader itself is utility-composed in components/ui.tsx
@@ -392,8 +458,8 @@ body {
 	align-items: center;
 	justify-content: center;
 	border-radius: 9px;
-	background: var(--surface-muted);
-	color: var(--muted-foreground);
+	background: var(--icon-tile-bg);
+	color: var(--icon);
 }
 
 /* ---------- Dialog / form / list layout ---------- */
@@ -450,8 +516,10 @@ body {
 }
 
 /* ---------- Auth hero (AsciiCloud glyph-field panel) ----------
-   Dark panel carrying the AsciiCloud canvas: always dark (#141414)
-   in both themes. The canvas fills the panel under a soft orange
+   Panel carrying the AsciiCloud canvas; its background follows the
+   panel theme (var(--background): white in light, #151414 in dark)
+   and the hero text takes theme tokens, so the orange glyph field
+   reads on both. The canvas fills the panel under a soft orange
    glow overlay; the content column (cloud anchor + app name) sits
    above them. On lg the panel becomes the start-side half of a
    split auth screen; below lg it collapses to a compact band
@@ -459,7 +527,7 @@ body {
 
 .ppm-auth-hero {
 	position: relative;
-	background: #141414;
+	background: var(--background);
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -483,6 +551,50 @@ body {
 	inset: 0;
 	background: radial-gradient(ellipse 70% 50% at 50% 35%, rgba(255, 80, 10, 0.06), transparent 60%);
 	pointer-events: none;
+}
+
+/* ---------- App background (AsciiCloud glyph field, shell-wide) ----------
+   The same glyph field as a fixed layer behind the authenticated
+   shell (components/AppBackground.tsx). The layer never intercepts
+   input; the sidebar wrapper paints above it (relative, z-index 1)
+   with the sidebar itself opaque (bg-sidebar) and the page inset
+   transparent, so the field shows in the open areas of every page
+   while cards keep their own surfaces. The cloud anchor zone is
+   centered over the main content region — past the sidebar from
+   800px up (the coss sidebar breakpoint) — with its center at 35%
+   of the viewport height, matching the canvas mask focal. */
+
+.ppm-app-bg {
+	position: fixed;
+	inset: 0;
+	z-index: 0;
+	pointer-events: none;
+	overflow: hidden;
+}
+
+.ppm-app-bg-anchor-zone {
+	position: absolute;
+	inset-inline-start: 0;
+	inset-inline-end: 0;
+	top: 0;
+	height: 70%;
+	display: grid;
+	place-items: center;
+}
+
+@media (min-width: 800px) {
+	.ppm-app-bg-anchor-zone {
+		inset-inline-start: var(--sidebar-w);
+	}
+}
+
+[data-slot="sidebar-wrapper"] {
+	position: relative;
+	z-index: 1;
+}
+
+main[data-slot="sidebar-inset"] {
+	background: transparent;
 }
 
 .ppm-auth-hero-inner {
@@ -525,14 +637,14 @@ body {
 		font-size: 27px;
 		font-weight: 600;
 		line-height: 1.35;
-		color: #f0e3de;
+		color: var(--foreground);
 	}
 
 	.ppm-auth-hero-sub {
 		margin-block-start: 6px;
 		font-size: 14px;
 		line-height: 1.5;
-		color: #a3a3a3;
+		color: var(--muted-foreground);
 	}
 }
 

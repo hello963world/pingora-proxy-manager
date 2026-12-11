@@ -182,7 +182,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 						<div className="relative w-full max-w-[300px]">
 							<IconSearch
 								size={16}
-								className="pointer-events-none absolute start-3 top-1/2 z-10 -translate-y-1/2 text-muted-foreground"
+								className="pointer-events-none absolute start-3 top-1/2 z-10 -translate-y-1/2 text-icon"
 							/>
 							<Input
 								className="ps-9"
@@ -254,7 +254,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 												</TableCell>
 											))}
 											<TableCell>
-												<div className="flex items-center gap-1">
+												<div className="ppm-row-actions flex items-center gap-1">
 													{extraActions?.(row, load)}
 													{canToggle && (
 														<Button

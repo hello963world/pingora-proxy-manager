@@ -7,6 +7,7 @@ import { AsciiCloud } from "../components/AsciiCloud";
 import { Alert, Button, Input } from "../components/primitives";
 import { LangSwitch, ThemeSwitch } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
+import { useTheme } from "../hooks/use-theme";
 
 /** Required asterisk inside a coss FieldLabel (primary color, as before). */
 function RequiredMark() {
@@ -18,8 +19,9 @@ function RequiredMark() {
 }
 
 /**
- * coss auth composition: on lg screens a split — a dark hero panel
- * (AsciiCloud glyph-field canvas + app name) beside the form column;
+ * coss auth composition: on lg screens a split — a theme-following
+ * hero panel (AsciiCloud glyph-field canvas + app name) beside the
+ * form column;
  * below lg a single column with a compact hero band above the card.
  * The canvas covers the hero panel; the cloud outline anchors to an
  * invisible 196x92-aspect div in the content column. The form column
@@ -29,12 +31,21 @@ function RequiredMark() {
  */
 function AuthShell({ title, children }: { title: string; children: React.ReactNode }) {
 	const { t } = useLocale();
+	/* The hero panel follows the panel theme (app.css); on the light
+	   background the resting glyph alphas rise slightly so the field
+	   stays legible on white — dark keeps the extracted values. */
+	const light = useTheme() === "light";
 	const heroRef = useRef<HTMLElement | null>(null);
 	const anchorRef = useRef<HTMLDivElement | null>(null);
 	return (
 		<div className="ppm-auth">
 			<aside ref={heroRef} className="ppm-auth-hero" aria-hidden="true">
-				<AsciiCloud containerRef={heroRef} anchorRef={anchorRef} />
+				<AsciiCloud
+					containerRef={heroRef}
+					anchorRef={anchorRef}
+					insideAlpha={light ? 0.5 : 0.42}
+					outsideAlpha={light ? 0.09 : 0.055}
+				/>
 				<div className="ppm-auth-glow" />
 				<div className="ppm-auth-hero-inner">
 					<div ref={anchorRef} className="ppm-cloud-anchor" />

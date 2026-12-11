@@ -40,8 +40,9 @@ import {
 } from "@/components/ui/sidebar";
 import { api, ApiError, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
+import { AppBackground } from "./components/AppBackground";
 import { Button } from "./components/primitives";
-import { LangSwitch, Spinner, ThemeSwitch } from "./components/ui";
+import { FullPageSpinner, LangSwitch, PageSpinner, ThemeSwitch } from "./components/ui";
 import { localeMeta, useLocale } from "./context/LocaleContext";
 import { LoginPage, SetupPage } from "./pages/Auth";
 import { DashboardPage } from "./pages/Dashboard";
@@ -137,11 +138,16 @@ function Layout({ children }: { children: ReactNode }) {
 		return () => window.removeEventListener("ppm:me-changed", loadMe);
 	}, []);
 	return (
-		<SidebarProvider style={{ "--sidebar-width": "15rem" } as CSSProperties}>
-			<Shell me={me} version={version} side={localeMeta(lang)?.dir === "rtl" ? "right" : "left"}>
-				{children}
-			</Shell>
-		</SidebarProvider>
+		<>
+			{/* Glyph-field background layer for the whole shell; auth
+			    screens never reach Layout and keep the hero instance. */}
+			<AppBackground />
+			<SidebarProvider style={{ "--sidebar-width": "15rem" } as CSSProperties}>
+				<Shell me={me} version={version} side={localeMeta(lang)?.dir === "rtl" ? "right" : "left"}>
+					{children}
+				</Shell>
+			</SidebarProvider>
+		</>
 	);
 }
 
@@ -325,7 +331,7 @@ function NotFoundPage() {
 export default function App() {
 	const gate = useGate();
 	const location = useLocation();
-	if (gate === "checking") return <Spinner />;
+	if (gate === "checking") return <FullPageSpinner />;
 	if (gate === "setup" && location.pathname !== "/setup") return <Navigate to="/setup" replace />;
 	if (gate === "login" && location.pathname !== "/login") return <Navigate to="/login" replace />;
 	if ((gate === "ready" || gate === "setup") && location.pathname === "/login" && getToken())
@@ -341,7 +347,7 @@ export default function App() {
 	}
 	return (
 		<Layout>
-			<Suspense fallback={<Spinner />}>
+			<Suspense fallback={<PageSpinner />}>
 				<Routes>
 					<Route path="/" element={<DashboardPage />} />
 					<Route path="/hosts/proxy" element={<ProxyHostsPage />} />
