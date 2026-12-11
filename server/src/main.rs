@@ -21,6 +21,7 @@ mod auth;
 mod model;
 mod panel;
 mod proxy;
+mod reqlog;
 mod store;
 mod streams;
 mod totp;
@@ -99,6 +100,12 @@ fn main() {
         });
     }
 
+    // Advanced request log: a bounded channel + single writer task
+    // recording every data-plane request into SQLite (see reqlog.rs).
+    // The data plane only ever try_sends; a full channel drops rows
+    // rather than slowing proxying.
+    let reqlog = reqlog::spawn(store.clone());
+
     // Stream manager: dynamic L4 (TCP) listeners for the panel's Streams.
     // Pingora services are boot-time only, so a supervisor reconciles the
     // listener set from the store on the snapshot poller's 5s cadence
@@ -127,6 +134,7 @@ fn main() {
             tls: true,
             data_dir: data_dir.clone(),
             challenges: challenges.clone(),
+            reqlog: reqlog.clone(),
         },
     );
     tls_proxy.add_tls_with_settings(&https_addr, None, tls_settings);
@@ -139,6 +147,7 @@ fn main() {
             tls: false,
             data_dir,
             challenges,
+            reqlog,
         },
     );
     http_proxy.add_tcp(&http_addr);

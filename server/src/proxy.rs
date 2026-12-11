@@ -170,6 +170,9 @@ pub struct Ctx {
     upstream: Option<(String, String, u16)>, // (scheme, host, port)
     hsts: bool,
     strip_auth: bool,
+    /// Request start, for the request log's latency measurement. Set
+    /// when the ctx is created (immediately before request_filter).
+    start: std::time::Instant,
     /// The routed host is the panel-managed host (its id matched the
     /// snapshot's panel_proxy_host_id at routing time). Only this host
     /// may reach a loopback upstream at connect time.
@@ -222,6 +225,9 @@ pub struct ManagerProxy {
     /// Live ACME HTTP-01 challenges; consulted on port 80 before any
     /// routing or redirect (ACME.md §5).
     pub challenges: Arc<crate::acme::ChallengeStore>,
+    /// Advanced request log producer (see reqlog.rs); the logging
+    /// phase hands every completed request to it via try_send.
+    pub reqlog: crate::reqlog::Logger,
 }
 
 /// Append one line to <data_dir>/logs/access.log. Simple rotation: once
@@ -285,6 +291,7 @@ impl ProxyHttp for ManagerProxy {
             hsts: false,
             strip_auth: false,
             panel_managed: false,
+            start: std::time::Instant::now(),
         }
     }
 
@@ -468,16 +475,21 @@ impl ProxyHttp for ManagerProxy {
     async fn logging(
         &self,
         session: &mut Session,
-        _e: Option<&Error>,
-        _ctx: &mut Self::CTX,
+        e: Option<&Error>,
+        ctx: &mut Self::CTX,
     ) {
         let host = request_host(session);
         let method = session.req_header().method.to_string();
         let uri = session.req_header().uri.to_string();
-        let status = session
-            .response_written()
-            .map(|r| r.status.as_u16())
-            .unwrap_or(0);
+        // Final status: what was actually written to the client. When
+        // the session died before any response (upstream connect
+        // failure etc.) Pingora answers 502 itself, so record that;
+        // 0 remains for a client that vanished mid-request.
+        let status = match session.response_written() {
+            Some(r) => r.status.as_u16(),
+            None if e.is_some() => 502,
+            None => 0,
+        };
         let ip = client_ip(session)
             .map(|i| i.to_string())
             .unwrap_or_default();
@@ -492,6 +504,40 @@ impl ProxyHttp for ManagerProxy {
             self.tls
         );
         write_access_log(&self.data_dir, &line);
+
+        // Advanced request log (reqlog.rs): this phase runs for every
+        // session — proxied, redirected, and early-rejected alike
+        // (block-exploits 403, access-list 401/403, unknown-host 404,
+        // SSL-forced redirects) — because the early exits above only
+        // ever set ctx fields / write a response and return.
+        let path = session
+            .req_header()
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| uri.clone());
+        let user_agent = session
+            .get_header(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .chars()
+            .take(256)
+            .collect();
+        self.reqlog.log(crate::reqlog::RequestLog {
+            created_at: crate::auth::now_unix(),
+            method,
+            host,
+            path,
+            status: status as i64,
+            latency_ms: ctx.start.elapsed().as_millis() as i64,
+            response_bytes: session.as_downstream().body_bytes_sent() as i64,
+            client_ip: ip,
+            upstream: match &ctx.upstream {
+                Some((_, h, p)) => format!("{h}:{p}"),
+                None => "-".to_string(),
+            },
+            user_agent,
+        });
     }
 }
 

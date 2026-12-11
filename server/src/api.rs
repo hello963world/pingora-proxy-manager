@@ -1021,7 +1021,335 @@ async fn dashboard_h(State(st): State<Arc<AppState>>, _auth: AuthUser) -> ApiRes
     })))
 }
 
-// ---------- users ----------
+// ---------- system / container resource usage ----------
+
+async fn system_h(State(_st): State<Arc<AppState>>, _auth: AuthUser) -> ApiResult {
+    Ok(Json(sysstat::collect()))
+}
+
+/// Resource-usage sampling for `GET /api/system` (dashboard widgets).
+/// Everything is read from /proc and the cgroup filesystem at request
+/// time; CPU percentages are deltas against the previous call, kept in
+/// `CPU_PREV` (a module-level Mutex because `AppState` is constructed
+/// in main.rs and cannot grow a field from here). Every reader is
+/// total: a missing/unparsable source degrades to zeros/nulls, never
+/// a panic and never an error response.
+mod sysstat {
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+
+    /// One combined CPU observation: host jiffies from /proc/stat and
+    /// this process's jiffies from /proc/self/stat, read together so
+    /// both percentages share the same delta window.
+    #[derive(Clone, Copy)]
+    struct CpuSample {
+        host_total: u64,
+        host_busy: u64,
+        proc_ticks: u64,
+    }
+
+    static CPU_PREV: Mutex<Option<CpuSample>> = Mutex::new(None);
+
+    /// USER_HZ for the starttime field of /proc/self/stat (100 on all
+    /// mainstream Linux architectures/distributions).
+    const HERTZ: u64 = 100;
+
+    fn read(path: &str) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn pct1(x: f64) -> f64 {
+        (x * 10.0).round() / 10.0
+    }
+
+    /// Parse the aggregate `cpu` line of /proc/stat into
+    /// (total, busy) jiffies. busy = total - idle - iowait.
+    pub fn parse_proc_stat_cpu(content: &str) -> Option<(u64, u64)> {
+        let line = content.lines().next()?;
+        let mut it = line.split_whitespace();
+        if it.next()? != "cpu" {
+            return None;
+        }
+        let fields: Vec<u64> = it.map(|f| f.parse().ok()).collect::<Option<Vec<_>>>()?;
+        if fields.len() < 5 {
+            return None;
+        }
+        let total: u64 = fields.iter().sum();
+        let idle_all = fields[3] + fields[4]; // idle + iowait
+        Some((total, total.saturating_sub(idle_all)))
+    }
+
+    /// Parse /proc/self/stat into (utime, stime, starttime) in clock
+    /// ticks. The comm field (in parentheses) may itself contain
+    /// spaces and parens, so fields are counted from the LAST ')'.
+    pub fn parse_self_stat(content: &str) -> Option<(u64, u64, u64)> {
+        let after = &content[content.rfind(')')? + 1..];
+        // tokens[0] is field 3 (state); utime/stime/starttime are
+        // fields 14/15/22, i.e. token indices 11/12/19.
+        let t: Vec<&str> = after.split_whitespace().collect();
+        if t.len() < 20 {
+            return None;
+        }
+        Some((
+            t[11].parse().ok()?,
+            t[12].parse().ok()?,
+            t[19].parse().ok()?,
+        ))
+    }
+
+    #[derive(Default, Clone, Copy)]
+    pub struct MemInfo {
+        pub total: u64,
+        pub available: u64,
+        pub swap_total: u64,
+        pub swap_free: u64,
+    }
+
+    /// Parse /proc/meminfo (values are kB) into byte counts.
+    pub fn parse_meminfo(content: &str) -> MemInfo {
+        let mut m = MemInfo::default();
+        for line in content.lines() {
+            let mut parts = line.split_whitespace();
+            let (key, val) = match (parts.next(), parts.next()) {
+                (Some(k), Some(v)) => (k, v),
+                _ => continue,
+            };
+            let kb: u64 = match val.parse() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            match key {
+                "MemTotal:" => m.total = kb * 1024,
+                "MemAvailable:" => m.available = kb * 1024,
+                "SwapTotal:" => m.swap_total = kb * 1024,
+                "SwapFree:" => m.swap_free = kb * 1024,
+                _ => {}
+            }
+        }
+        m
+    }
+
+    /// Parse /proc/loadavg into [1, 5, 15] minute load averages.
+    pub fn parse_loadavg(content: &str) -> [f64; 3] {
+        let mut out = [0.0; 3];
+        for (i, tok) in content.split_whitespace().take(3).enumerate() {
+            out[i] = tok.parse().unwrap_or(0.0);
+        }
+        out
+    }
+
+    /// Parse the first field of /proc/uptime (seconds since boot).
+    pub fn parse_uptime(content: &str) -> f64 {
+        content
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0.0)
+    }
+
+    /// Parse VmRSS (kB → bytes) from /proc/self/status content.
+    pub fn parse_status_rss(content: &str) -> u64 {
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest.split_whitespace().next() {
+                    return kb.parse::<u64>().unwrap_or(0) * 1024;
+                }
+            }
+        }
+        0
+    }
+
+    /// Parse a cgroup memory limit: the literal `max` (v2) and the
+    /// v1 "effectively unlimited" sentinel both mean no limit.
+    pub fn parse_cgroup_limit(content: &str) -> Option<u64> {
+        let v: u64 = content.trim().parse().ok()?;
+        // v1 reports unlimited as a page-aligned value near i64::MAX.
+        if v >= (1 << 60) {
+            return None;
+        }
+        Some(v)
+    }
+
+    fn cgroup_limit() -> Option<u64> {
+        if let Some(c) = read("/sys/fs/cgroup/memory.max") {
+            return parse_cgroup_limit(&c);
+        }
+        read("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+            .and_then(|c| parse_cgroup_limit(&c))
+    }
+
+    /// (total, used) bytes of the filesystem mounted at `/` via statvfs.
+    fn disk_usage() -> (u64, u64) {
+        let path = match std::ffi::CString::new("/") {
+            Ok(p) => p,
+            Err(_) => return (0, 0),
+        };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+            return (0, 0);
+        }
+        let frsize = st.f_frsize as u64;
+        let total = st.f_blocks as u64 * frsize;
+        let free = st.f_bfree as u64 * frsize;
+        (total, total.saturating_sub(free))
+    }
+
+    pub fn collect() -> Value {
+        // --- CPU: host + this process, delta against previous call ---
+        let host_cpu = read("/proc/stat").and_then(|c| parse_proc_stat_cpu(&c));
+        let self_stat = read("/proc/self/stat").and_then(|c| parse_self_stat(&c));
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1);
+        let (mut host_cpu_percent, mut proc_cpu_percent) = (0.0, 0.0);
+        if let (Some((total, busy)), Some((utime, stime, _))) = (host_cpu, self_stat) {
+            let cur = CpuSample {
+                host_total: total,
+                host_busy: busy,
+                proc_ticks: utime + stime,
+            };
+            // Poison-tolerant: a panicked earlier call must not wedge
+            // every later one.
+            let mut guard = CPU_PREV.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = *guard {
+                let dt = cur.host_total.saturating_sub(prev.host_total) as f64;
+                if dt > 0.0 {
+                    host_cpu_percent =
+                        (cur.host_busy.saturating_sub(prev.host_busy) as f64) / dt * 100.0;
+                    // Docker-stats semantics: 100% = one full core.
+                    proc_cpu_percent = (cur.proc_ticks.saturating_sub(prev.proc_ticks) as f64)
+                        / dt
+                        * cores as f64
+                        * 100.0;
+                }
+            }
+            *guard = Some(cur);
+        }
+
+        // --- memory / swap ---
+        let mem = read("/proc/meminfo")
+            .map(|c| parse_meminfo(&c))
+            .unwrap_or_default();
+        let mem_used = mem.total.saturating_sub(mem.available);
+        let mem_percent = if mem.total > 0 {
+            mem_used as f64 / mem.total as f64 * 100.0
+        } else {
+            0.0
+        };
+        let swap_used = mem.swap_total.saturating_sub(mem.swap_free);
+
+        // --- uptimes ---
+        let host_uptime = read("/proc/uptime").map(|c| parse_uptime(&c)).unwrap_or(0.0);
+        let proc_uptime = self_stat
+            .map(|(_, _, start)| {
+                (host_uptime - (start as f64 / HERTZ as f64)).max(0.0) as u64
+            })
+            .unwrap_or(0);
+
+        // --- container memory ---
+        let rss = read("/proc/self/status")
+            .map(|c| parse_status_rss(&c))
+            .unwrap_or(0);
+        let limit = cgroup_limit();
+        let mem_percent_c = limit
+            .filter(|&l| l > 0)
+            .map(|l| pct1(rss as f64 / l as f64 * 100.0));
+
+        // --- disk / load ---
+        let (disk_total, disk_used) = disk_usage();
+        let disk_percent = if disk_total > 0 {
+            disk_used as f64 / disk_total as f64 * 100.0
+        } else {
+            0.0
+        };
+        let load = read("/proc/loadavg")
+            .map(|c| parse_loadavg(&c))
+            .unwrap_or([0.0; 3]);
+
+        json!({
+            "host": {
+                "cpu_percent": pct1(host_cpu_percent),
+                "cores": cores,
+                "mem_total_bytes": mem.total,
+                "mem_used_bytes": mem_used,
+                "mem_percent": pct1(mem_percent),
+                "swap_total_bytes": mem.swap_total,
+                "swap_used_bytes": swap_used,
+                "disk_total_bytes": disk_total,
+                "disk_used_bytes": disk_used,
+                "disk_percent": pct1(disk_percent),
+                "load": load,
+                "uptime_seconds": host_uptime as u64,
+            },
+            "container": {
+                "cpu_percent": pct1(proc_cpu_percent),
+                "mem_rss_bytes": rss,
+                "mem_limit_bytes": limit,
+                "mem_percent": mem_percent_c,
+                "uptime_seconds": proc_uptime,
+            },
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn proc_stat_cpu_parses_total_and_busy() {
+            let content = "cpu  100 0 100 600 100 0 50 50 0 0\ncpu0 50 0 50 300 50 0 25 25 0 0\n";
+            // total = 1000, idle+iowait = 700 -> busy 300.
+            assert_eq!(parse_proc_stat_cpu(content), Some((1000, 300)));
+            assert_eq!(parse_proc_stat_cpu("intr 1 2 3"), None);
+            assert_eq!(parse_proc_stat_cpu("cpu 1 2"), None);
+        }
+
+        #[test]
+        fn self_stat_fields_survive_parens_and_spaces_in_comm() {
+            // comm contains a space and a ')': fields must still be
+            // counted from the last ')'.
+            let content = "4242 (ppm (test) proc) S 1 4242 4242 0 -1 4194304 100 0 0 0 111 222 0 0 20 0 1 0 33333 1000000 500";
+            assert_eq!(parse_self_stat(content), Some((111, 222, 33333)));
+            assert_eq!(parse_self_stat("no parens here"), None);
+        }
+
+        #[test]
+        fn meminfo_parses_kb_to_bytes() {
+            let content = "MemTotal:       16384000 kB\nMemFree:         1024000 kB\nMemAvailable:    8192000 kB\nSwapTotal:       2097152 kB\nSwapFree:        1048576 kB\n";
+            let m = parse_meminfo(content);
+            assert_eq!(m.total, 16384000 * 1024);
+            assert_eq!(m.available, 8192000 * 1024);
+            assert_eq!(m.swap_total, 2097152 * 1024);
+            assert_eq!(m.swap_free, 1048576 * 1024);
+            let empty = parse_meminfo("garbage line\n");
+            assert_eq!(empty.total, 0);
+        }
+
+        #[test]
+        fn loadavg_and_uptime_parse() {
+            assert_eq!(parse_loadavg("0.50 1.25 2.00 1/234 5678"), [0.5, 1.25, 2.0]);
+            assert_eq!(parse_loadavg(""), [0.0; 3]);
+            assert_eq!(parse_uptime("12345.67 8901.23"), 12345.67);
+            assert_eq!(parse_uptime("junk"), 0.0);
+        }
+
+        #[test]
+        fn status_rss_parses() {
+            let content = "Name:\tppm\nVmRSS:\t  123456 kB\nThreads:\t4\n";
+            assert_eq!(parse_status_rss(content), 123456 * 1024);
+            assert_eq!(parse_status_rss("Name:\tppm\n"), 0);
+        }
+
+        #[test]
+        fn cgroup_limit_parses_max_and_sentinel() {
+            assert_eq!(parse_cgroup_limit("max\n"), None);
+            assert_eq!(parse_cgroup_limit("536870912\n"), Some(536870912));
+            assert_eq!(parse_cgroup_limit("9223372036854771712\n"), None);
+            assert_eq!(parse_cgroup_limit("not-a-number"), None);
+        }
+    }
+}
 
 async fn users_list_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
     require_admin(&auth)?;
@@ -1595,6 +1923,40 @@ async fn proxy_host_logs_h(
     Ok(Json(json!({ "lines": lines })))
 }
 
+// ---------- request logs (advanced monitoring, see reqlog.rs) ----------
+
+async fn request_logs_h(
+    State(st): State<Arc<AppState>>,
+    _auth: AuthUser,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let query = crate::reqlog::RequestLogQuery::from_params(&q);
+    let (items, total) = st
+        .store
+        .request_logs_query(&query)
+        .map_err(|e| bad(&e))?;
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "page": query.page,
+        "page_size": query.page_size,
+    })))
+}
+
+async fn request_logs_stats_h(
+    State(st): State<Arc<AppState>>,
+    _auth: AuthUser,
+) -> ApiResult {
+    // "today" = since the current UTC day boundary (unix midnight).
+    let now = now_unix();
+    let day_start = now - now.rem_euclid(86_400);
+    let stats = st
+        .store
+        .request_logs_stats(day_start)
+        .map_err(|e| bad(&e))?;
+    Ok(Json(stats))
+}
+
 // ---------- audit + settings ----------
 
 async fn audit_h(
@@ -1722,6 +2084,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(twofa_recovery_regenerate_h),
         )
         .route("/api/dashboard", get(dashboard_h))
+        .route("/api/system", get(system_h))
         .route("/api/users", get(users_list_h).post(user_create_h))
         .route(
             "/api/users/{id}",
@@ -1745,7 +2108,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(cert_download_h).post(cert_download_h),
         )
         .route("/api/logs", get(logs_h))
-        .route("/api/proxy-hosts/{id}/logs", get(proxy_host_logs_h));
+        .route("/api/proxy-hosts/{id}/logs", get(proxy_host_logs_h))
+        .route("/api/request-logs", get(request_logs_h))
+        .route("/api/request-logs/stats", get(request_logs_stats_h));
     r = resource(r, "/api/proxy-hosts", Kind::ProxyHosts);
     r = resource(r, "/api/redirection-hosts", Kind::RedirectionHosts);
     r = resource(r, "/api/dead-hosts", Kind::DeadHosts);

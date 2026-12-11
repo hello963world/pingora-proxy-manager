@@ -1,10 +1,27 @@
-import { IconFileText, IconHistory, IconSettings } from "@tabler/icons-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Badge as CossBadge } from "@/components/ui/badge";
+import { IconFileText, IconHistory, IconSearch, IconSettings } from "@tabler/icons-react";
+import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Badge as CossBadge, type BadgeProps } from "@/components/ui/badge";
 import { Frame, FrameDescription, FrameFooter, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
+import {
+	Pagination,
+	PaginationContent,
+	PaginationEllipsis,
+	PaginationItem,
+	PaginationLink,
+} from "@/components/ui/pagination";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ApiError, api, resource } from "../api/client";
-import type { AuditLogEntry, PanelDomain, ProxyHost, SettingsData } from "../api/types";
+import type {
+	AuditLogEntry,
+	PanelDomain,
+	ProxyHost,
+	RequestLogEntry,
+	RequestLogStats,
+	SettingsData,
+} from "../api/types";
+import { CRUD_PAGE_SIZE } from "../components/CrudPage";
 import {
 	Alert,
 	Button,
@@ -12,6 +29,7 @@ import {
 	FieldError,
 	FieldLabel,
 	Input,
+	Segmented,
 	SelectField,
 	Switch,
 	Textarea,
@@ -22,6 +40,89 @@ import { useToast } from "../context/ToastContext";
 
 const auditRes = resource<AuditLogEntry>("audit-log");
 const proxyRes = resource<ProxyHost>("proxy-hosts");
+
+/* ---------- Shared pagination (same pattern as CrudPage) ---------- */
+
+/** Page-number sequence with ellipses: 1 … 4 5 6 … 12 (all pages when ≤ 7). */
+function pageItems(current: number, total: number): (number | "ellipsis")[] {
+	if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+	const keep = [...new Set([1, total, current - 1, current, current + 1])]
+		.filter((p) => p >= 1 && p <= total)
+		.sort((a, b) => a - b);
+	const out: (number | "ellipsis")[] = [];
+	keep.forEach((p, i) => {
+		if (i > 0 && p - keep[i - 1] > 1) out.push("ellipsis");
+		out.push(p);
+	});
+	return out;
+}
+
+/** Frame footer with the total count and coss Pagination, as in CrudPage. */
+function PaginationFooter({
+	total,
+	page,
+	totalPages,
+	onPage,
+}: {
+	total: number;
+	page: number;
+	totalPages: number;
+	onPage: (page: number) => void;
+}) {
+	const goTo = (p: number) => (e: React.MouseEvent) => {
+		e.preventDefault();
+		onPage(Math.min(Math.max(1, p), totalPages));
+	};
+	return (
+		<FrameFooter className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
+			<span className="text-[13px] text-muted-foreground tabular-nums">{total}</span>
+			{totalPages > 1 && (
+				<Pagination className="mx-0 w-auto justify-end">
+					<PaginationContent>
+						<PaginationItem>
+							<PaginationLink
+								href="#"
+								aria-label="Previous page"
+								onClick={goTo(page - 1)}
+								className={page <= 1 ? "pointer-events-none opacity-50" : undefined}
+							>
+								<ChevronLeftIcon className="rtl:rotate-180" />
+							</PaginationLink>
+						</PaginationItem>
+						{pageItems(page, totalPages).map((item, i) =>
+							item === "ellipsis" ? (
+								<PaginationItem key={`e${i}`}>
+									<PaginationEllipsis />
+								</PaginationItem>
+							) : (
+								<PaginationItem key={item}>
+									<PaginationLink
+										href="#"
+										isActive={item === page}
+										onClick={goTo(item)}
+										className="tabular-nums"
+									>
+										{item}
+									</PaginationLink>
+								</PaginationItem>
+							),
+						)}
+						<PaginationItem>
+							<PaginationLink
+								href="#"
+								aria-label="Next page"
+								onClick={goTo(page + 1)}
+								className={page >= totalPages ? "pointer-events-none opacity-50" : undefined}
+							>
+								<ChevronRightIcon className="rtl:rotate-180" />
+							</PaginationLink>
+						</PaginationItem>
+					</PaginationContent>
+				</Pagination>
+			)}
+		</FrameFooter>
+	);
+}
 
 /* ---------- Audit Log ---------- */
 
@@ -38,6 +139,7 @@ export function AuditLogPage() {
 	const [rows, setRows] = useState<AuditLogEntry[]>([]);
 	const [state, setState] = useState<"loading" | "error" | "ready">("loading");
 	const [filter, setFilter] = useState("");
+	const [page, setPage] = useState(1);
 	const load = useCallback(async () => {
 		setState("loading");
 		try {
@@ -57,6 +159,17 @@ export function AuditLogPage() {
 			`${r.user_name ?? ""} ${r.action} ${r.resource} ${r.user_id}`.toLowerCase().includes(q),
 		);
 	}, [rows, filter]);
+	/* Client-side pagination, identical in pattern to CrudPage: the page
+	   resets when the filter changes and is clamped when the filtered
+	   set shrinks below the current page. */
+	const totalPages = Math.max(1, Math.ceil(filtered.length / CRUD_PAGE_SIZE));
+	useEffect(() => {
+		setPage(1);
+	}, [filter]);
+	useEffect(() => {
+		if (page > totalPages) setPage(totalPages);
+	}, [page, totalPages]);
+	const paged = filtered.slice((page - 1) * CRUD_PAGE_SIZE, page * CRUD_PAGE_SIZE);
 	return (
 		<div className="ppm-page">
 			<PageHeader
@@ -81,48 +194,56 @@ export function AuditLogPage() {
 				) : filtered.length === 0 ? (
 					<EmptyState description={t("emptyHint")} />
 				) : (
-					<Table variant="card">
-						<TableHeader>
-							<TableRow>
-								<TableHead>{t("user")}</TableHead>
-								<TableHead>{t("action")}</TableHead>
-								<TableHead>{t("object")}</TableHead>
-								<TableHead>{t("time")}</TableHead>
-							</TableRow>
-						</TableHeader>
-						<TableBody>
-							{filtered.map((r) => (
-								<TableRow key={r.id}>
-									<TableCell className="leading-normal whitespace-normal">
-										<div className="font-medium">{r.user_name ?? `#${r.user_id}`}</div>
-										{r.user_name && (
-											<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums">#{r.user_id}</div>
-										)}
-									</TableCell>
-									<TableCell className="leading-normal whitespace-normal">
-										<ActionPill>
-											<span dir="ltr">{r.action}</span>
-										</ActionPill>
-									</TableCell>
-									<TableCell className="leading-normal whitespace-normal">
-										<div className="font-medium" dir="ltr">
-											{r.resource}
-										</div>
-										{r.resource_id != null && (
-											<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums" dir="ltr">
-												#{r.resource_id}
-											</div>
-										)}
-									</TableCell>
-									<TableCell className="leading-normal whitespace-normal">
-										<span className="text-muted-foreground tabular-nums" dir="ltr">
-											{new Date(r.created_at * 1000).toLocaleString()}
-										</span>
-									</TableCell>
+					<Frame className="w-full">
+						<Table variant="card">
+							<TableHeader>
+								<TableRow>
+									<TableHead>{t("user")}</TableHead>
+									<TableHead>{t("action")}</TableHead>
+									<TableHead>{t("object")}</TableHead>
+									<TableHead>{t("time")}</TableHead>
 								</TableRow>
-							))}
-						</TableBody>
-					</Table>
+							</TableHeader>
+							<TableBody>
+								{paged.map((r) => (
+									<TableRow key={r.id}>
+										<TableCell className="leading-normal whitespace-normal">
+											<div className="font-medium">{r.user_name ?? `#${r.user_id}`}</div>
+											{r.user_name && (
+												<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums">#{r.user_id}</div>
+											)}
+										</TableCell>
+										<TableCell className="leading-normal whitespace-normal">
+											<ActionPill>
+												<span dir="ltr">{r.action}</span>
+											</ActionPill>
+										</TableCell>
+										<TableCell className="leading-normal whitespace-normal">
+											<div className="font-medium" dir="ltr">
+												{r.resource}
+											</div>
+											{r.resource_id != null && (
+												<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums" dir="ltr">
+													#{r.resource_id}
+												</div>
+											)}
+										</TableCell>
+										<TableCell className="leading-normal whitespace-normal">
+											<span className="text-muted-foreground tabular-nums" dir="ltr">
+												{new Date(r.created_at * 1000).toLocaleString()}
+											</span>
+										</TableCell>
+									</TableRow>
+								))}
+							</TableBody>
+						</Table>
+						<PaginationFooter
+							total={filtered.length}
+							page={page}
+							totalPages={totalPages}
+							onPage={setPage}
+						/>
+					</Frame>
 				)}
 			</div>
 		</div>
@@ -169,7 +290,351 @@ function LogLine({ line }: { line: string }) {
 	);
 }
 
+/* ---------- Request log monitor ---------- */
+
+const REQUEST_LOG_PAGE_SIZE = 20;
+
+type BadgeVariant = NonNullable<BadgeProps["variant"]>;
+
+function statusVariant(status: number): BadgeVariant {
+	if (status >= 500) return "error";
+	if (status >= 400) return "warning";
+	if (status >= 300) return "info";
+	if (status >= 200) return "success";
+	return "secondary";
+}
+
+function methodVariant(method: string): BadgeVariant {
+	switch (method.toUpperCase()) {
+		case "POST":
+			return "info";
+		case "PUT":
+		case "PATCH":
+			return "warning";
+		case "DELETE":
+			return "error";
+		default:
+			return "secondary";
+	}
+}
+
+function formatBytes(n: number): string {
+	if (!Number.isFinite(n) || n < 0) return "0 B";
+	if (n < 1024) return `${n} B`;
+	if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+	return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function StatChip({ label, value, tone }: { label: string; value: ReactNode; tone?: string }) {
+	return (
+		<div className="min-w-[96px] rounded-lg border border-border bg-card px-3 py-2">
+			<div className="text-[11.5px] text-muted-foreground">{label}</div>
+			<div className={`mt-0.5 text-[16px] font-semibold tabular-nums ${tone ?? ""}`} dir="ltr">
+				{value}
+			</div>
+		</div>
+	);
+}
+
+function RequestLogMonitor() {
+	const { t } = useLocale();
+	const [items, setItems] = useState<RequestLogEntry[]>([]);
+	const [total, setTotal] = useState(0);
+	const [stats, setStats] = useState<RequestLogStats | null>(null);
+	const [state, setState] = useState<"loading" | "error" | "ready">("loading");
+	const [live, setLive] = useState(false);
+	const [expanded, setExpanded] = useState<number | null>(null);
+	const [qInput, setQInput] = useState("");
+	const [hostInput, setHostInput] = useState("");
+	const [query, setQuery] = useState({ page: 1, q: "", host: "", status: "", method: "" });
+	const queryRef = useRef(query);
+	queryRef.current = query;
+
+	/* Search and host filters are debounced; changing any filter returns
+	   to the first page and collapses the expanded row. */
+	useEffect(() => {
+		const id = setTimeout(() => {
+			setQuery((prev) =>
+				prev.q === qInput.trim() && prev.host === hostInput.trim()
+					? prev
+					: { ...prev, page: 1, q: qInput.trim(), host: hostInput.trim() },
+			);
+		}, 300);
+		return () => clearTimeout(id);
+	}, [qInput, hostInput]);
+	useEffect(() => {
+		setExpanded(null);
+	}, [query]);
+
+	const load = useCallback(async (silent = false) => {
+		if (!silent) setState("loading");
+		try {
+			const out = await api.getRequestLogs({ ...queryRef.current, page_size: REQUEST_LOG_PAGE_SIZE });
+			setItems(out.items);
+			setTotal(out.total);
+			setState("ready");
+		} catch {
+			setItems((prev) => {
+				if (prev.length === 0) setState("error");
+				return prev;
+			});
+		}
+		api.getRequestLogStats().then(setStats).catch(() => {});
+	}, []);
+
+	useEffect(() => {
+		load();
+	}, [query, load]);
+
+	/* Live tail: poll every 3s while enabled; ticks are skipped while
+	   the browser tab is hidden. */
+	useEffect(() => {
+		if (!live) return;
+		const id = setInterval(() => {
+			if (!document.hidden) load(true);
+		}, 3000);
+		return () => clearInterval(id);
+	}, [live, load]);
+
+	const totalPages = Math.max(1, Math.ceil(total / REQUEST_LOG_PAGE_SIZE));
+
+	const headerRow = (
+		<TableRow>
+			<TableHead>{t("time")}</TableHead>
+			<TableHead>{t("method")}</TableHead>
+			<TableHead>{t("domains")}</TableHead>
+			<TableHead>{t("path")}</TableHead>
+			<TableHead>{t("status")}</TableHead>
+			<TableHead>{t("latency")}</TableHead>
+			<TableHead>
+				<span className="font-mono text-[11px]" dir="ltr">
+					size
+				</span>
+			</TableHead>
+			<TableHead>{t("clientIp")}</TableHead>
+			<TableHead>{t("upstream")}</TableHead>
+		</TableRow>
+	);
+
+	return (
+		<div>
+			{stats && (
+				<div className="mb-[18px] flex flex-wrap gap-3">
+					<StatChip label={t("requestsToday")} value={stats.today} />
+					<StatChip label={t("requestLogs")} value={stats.total} />
+					<StatChip label="2xx" value={stats.s2xx} tone="text-success" />
+					<StatChip label="3xx" value={stats.s3xx} tone="text-info" />
+					<StatChip label="4xx" value={stats.s4xx} tone="text-warning" />
+					<StatChip label="5xx" value={stats.s5xx} tone="text-destructive" />
+					<StatChip label={t("avgLatency")} value={`${Math.round(stats.avg_latency_ms)} ms`} />
+				</div>
+			)}
+			<div className="mb-[18px] flex flex-wrap items-center gap-3">
+				<div className="relative w-full max-w-[270px]">
+					<IconSearch
+						size={16}
+						className="pointer-events-none absolute start-3 top-1/2 z-10 -translate-y-1/2 text-muted-foreground"
+					/>
+					<Input
+						className="ps-9"
+						type="search"
+						placeholder={t("search")}
+						value={qInput}
+						onChange={(e) => setQInput(e.target.value)}
+					/>
+				</div>
+				<Input
+					className="max-w-[180px] tabular-nums"
+					dir="ltr"
+					placeholder="example.com"
+					value={hostInput}
+					onChange={(e) => setHostInput(e.target.value)}
+				/>
+				<SelectField
+					className="min-w-[150px]"
+					value={query.status}
+					onChange={(v) => setQuery((prev) => ({ ...prev, page: 1, status: v }))}
+					options={[
+						{ value: "", label: t("allStatuses") },
+						{ value: "2xx", label: "2xx" },
+						{ value: "3xx", label: "3xx" },
+						{ value: "4xx", label: "4xx" },
+						{ value: "5xx", label: "5xx" },
+						...["200", "201", "204", "301", "302", "304", "400", "401", "403", "404", "500", "502", "503"].map(
+							(code) => ({ value: code, label: code }),
+						),
+					]}
+				/>
+				<SelectField
+					className="min-w-[120px]"
+					value={query.method}
+					onChange={(v) => setQuery((prev) => ({ ...prev, page: 1, method: v }))}
+					options={[
+						{ value: "", label: t("method") },
+						...["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].map((m) => ({
+							value: m,
+							label: m,
+						})),
+					]}
+				/>
+				<span className="ms-auto whitespace-nowrap">
+					<Switch checked={live} onChange={setLive} label={t("live")} />
+				</span>
+			</div>
+			<Frame className="w-full">
+				{state === "loading" ? (
+					<Table variant="card">
+						<TableHeader>{headerRow}</TableHeader>
+						<TableBody>
+							{Array.from({ length: 6 }, (_, r) => (
+								<TableRow key={r}>
+									{["w-3/4", "w-1/3", "w-2/3", "w-full", "w-1/3", "w-1/2", "w-1/3", "w-2/3", "w-1/2"].map(
+										(w, i) => (
+											<TableCell key={i}>
+												<Skeleton className={`h-4 ${w}`} />
+											</TableCell>
+										),
+									)}
+								</TableRow>
+							))}
+						</TableBody>
+					</Table>
+				) : state === "error" ? (
+					<FramePanel className="p-0">
+						<ErrorState onRetry={() => load()} />
+					</FramePanel>
+				) : items.length === 0 ? (
+					<FramePanel className="p-0">
+						<EmptyState text={t("noRequestLogs")} />
+					</FramePanel>
+				) : (
+					<>
+						<Table variant="card">
+							<TableHeader>{headerRow}</TableHeader>
+							<TableBody>
+								{items.map((r) => (
+									<Fragment key={r.id}>
+										<TableRow className="cursor-pointer" onClick={() => setExpanded((cur) => (cur === r.id ? null : r.id))}>
+											<TableCell className="leading-normal whitespace-nowrap">
+												<span className="text-muted-foreground tabular-nums" dir="ltr">
+													{new Date(r.created_at * 1000).toLocaleString()}
+												</span>
+											</TableCell>
+											<TableCell className="leading-normal whitespace-nowrap">
+												<CossBadge variant={methodVariant(r.method)} className="rounded-full">
+													<span dir="ltr">{r.method}</span>
+												</CossBadge>
+											</TableCell>
+											<TableCell className="leading-normal whitespace-nowrap">
+												<span dir="ltr">{r.host}</span>
+											</TableCell>
+											<TableCell className="max-w-[270px] leading-normal whitespace-nowrap">
+												<span className="block truncate" dir="ltr">
+													{r.path}
+												</span>
+											</TableCell>
+											<TableCell className="leading-normal whitespace-nowrap">
+												<CossBadge variant={statusVariant(r.status)} className="rounded-full">
+													<span className="tabular-nums" dir="ltr">
+														{r.status}
+													</span>
+												</CossBadge>
+											</TableCell>
+											<TableCell className="leading-normal whitespace-nowrap">
+												<span
+													className={`tabular-nums ${r.latency_ms > 1000 ? "font-medium text-warning" : ""}`}
+													dir="ltr"
+												>
+													{Math.round(r.latency_ms)} ms
+												</span>
+											</TableCell>
+											<TableCell className="leading-normal whitespace-nowrap">
+												<span className="tabular-nums" dir="ltr">
+													{formatBytes(r.response_bytes)}
+												</span>
+											</TableCell>
+											<TableCell className="leading-normal whitespace-nowrap">
+												<span className="tabular-nums" dir="ltr">
+													{r.client_ip}
+												</span>
+											</TableCell>
+											<TableCell className="leading-normal whitespace-nowrap">
+												<span dir="ltr">{r.upstream}</span>
+											</TableCell>
+										</TableRow>
+										{expanded === r.id && (
+											<TableRow>
+												<TableCell colSpan={9} className="leading-normal whitespace-normal">
+													<dl className="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-x-6 gap-y-2 py-1">
+														{(
+															[
+																["id", `#${r.id}`],
+																[t("time"), new Date(r.created_at * 1000).toLocaleString()],
+																[t("method"), r.method],
+																["host", r.host],
+																[t("path"), r.path],
+																[t("status"), String(r.status)],
+																[t("latency"), `${Math.round(r.latency_ms)} ms`],
+																["response_bytes", formatBytes(r.response_bytes)],
+																[t("clientIp"), r.client_ip],
+																[t("upstream"), r.upstream],
+																["user_agent", r.user_agent],
+															] as const
+														).map(([label, value]) => (
+															<div key={label} className="min-w-0">
+																<dt className="font-mono text-[11px] text-muted-foreground" dir="ltr">
+																	{label}
+																</dt>
+																<dd className="mt-0.5 text-[12.5px] break-all tabular-nums" dir="ltr">
+																	{value}
+																</dd>
+															</div>
+														))}
+													</dl>
+												</TableCell>
+											</TableRow>
+										)}
+									</Fragment>
+								))}
+							</TableBody>
+						</Table>
+						<PaginationFooter
+							total={total}
+							page={query.page}
+							totalPages={totalPages}
+							onPage={(p) => setQuery((prev) => ({ ...prev, page: p }))}
+						/>
+					</>
+				)}
+			</Frame>
+		</div>
+	);
+}
+
 export function LogsPage() {
+	const { t } = useLocale();
+	const [tab, setTab] = useState<"requests" | "text">("requests");
+	return (
+		<div className="ppm-page">
+			<PageHeader title={t("logs")} description={t("descLogs")} icon={<IconFileText size={20} />} />
+			<div className="ppm-page-body">
+				<div className="mb-[18px]">
+					<Segmented
+						value={tab}
+						onChange={setTab}
+						options={[
+							{ value: "requests", label: t("requestLogs") },
+							{ value: "text", label: t("textLogs") },
+						]}
+					/>
+				</div>
+				{tab === "requests" ? <RequestLogMonitor /> : <TextLogsView />}
+			</div>
+		</div>
+	);
+}
+
+function TextLogsView() {
 	const { t } = useLocale();
 	const [hosts, setHosts] = useState<ProxyHost[]>([]);
 	const [source, setSource] = useState("global");
@@ -212,12 +677,10 @@ export function LogsPage() {
 	}, [lines, query]);
 
 	return (
-		<div className="ppm-page">
-			<PageHeader title={t("logs")} description={t("descLogs")} icon={<IconFileText size={20} />} />
-			<div className="ppm-page-body">
-				{/* coss Frame composition: toolbar zone on the frame's muted
-				    header band, the code view inside the framed panel. */}
-				<Frame>
+		<>
+			{/* coss Frame composition: toolbar zone on the frame's muted
+			    header band, the code view inside the framed panel. */}
+			<Frame>
 					<FrameHeader className="flex-row flex-wrap items-center gap-[9px] py-3">
 						<SelectField
 							className="min-w-[180px]"
@@ -255,9 +718,8 @@ export function LogsPage() {
 							</div>
 						)}
 					</FramePanel>
-				</Frame>
-			</div>
-		</div>
+			</Frame>
+		</>
 	);
 }
 

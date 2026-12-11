@@ -74,31 +74,19 @@ The project always tracks the latest stable releases. Current pins
 | react-router-dom | 7.18.7 |
 | Tabler (`@tabler/core`) | 1.8.2 |
 
-## Frontends
+## Frontend
 
-Two independent admin frontends ship in this repo. Both talk to the same
-`/api` control plane and support the same 10 locales; they differ only in
-stack and design.
+The admin panel has a single frontend, in `web/`: React 19, TypeScript
+and Vite, built from the real coss components on Base UI + Tailwind, with
+Cloudflare's extracted design-system palette (light + dark) on the coss
+tokens. It talks to the same `/api` control plane and ships in the Docker
+image — the binary serves it via `PPM_WEB_DIR=/app/frontend`. Locales:
+Persian (fa) and English (en).
 
-| Frontend | Stack | Design |
-|---|---|---|
-| `web/` (default) | React 19, TypeScript, Vite; coss components on Base UI + Tailwind | Cloudflare palette on the coss design system |
-| `web2/` (alternative) | Astro 5.18.2 + `@astrojs/react` 4.4.2, React 19 | Cloudflare dashboard look — hand-written CSS tokens, no Tailwind/Base UI |
-
-`web2/` mirrors the cloudflare.com architecture: a static Astro shell
-(`web2/src/pages/index.astro`) mounts the whole panel as a single React
-island; the panel code lives in `web2/src/panel/`, with the design tokens
-in `web2/src/panel/cf.css` (primary blue `#0051C3`).
-
-The Docker image ships **`web/`** — the binary serves it via
-`PPM_WEB_DIR=/app/frontend`. `web2/` is built and hosted separately; see
-`DEPLOY.md` for the live preview setup.
-
-Build either frontend locally:
+Build the frontend locally:
 
 ```bash
 cd web  && npm ci && npm run build       # -> web/dist
-cd web2 && npm install && npm run build  # -> web2/dist
 ```
 
 ## Build
@@ -186,8 +174,7 @@ docker compose up -d
 |---|---|
 | Data plane | Pingora 0.9.1 (Rust, BoringSSL), in-memory route/cert snapshots |
 | Control plane | Rust, axum 0.8.9, SQLite (`/data/database.sqlite`) |
-| Frontend (default, in the image) | React 19, TypeScript, Vite, coss/Base UI (`web/`) |
-| Frontend (alternative) | Astro 5.18.2 + React 19 islands (`web2/`) |
+| Frontend (in the image) | React 19, TypeScript, Vite, coss/Base UI (`web/`) |
 | Certificates | Custom upload today; built-in ACME client (HTTP-01 first, DNS-01 later) and auto-renewal scheduler are designed in `ACME.md` and land with the ACME wave |
 
 ## Roadmap — planned, not yet implemented

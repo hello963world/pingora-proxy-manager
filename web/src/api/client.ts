@@ -127,6 +127,7 @@ export const api = {
 			body: JSON.stringify({ code }),
 		}),
 	dashboard: () => request<import("./types").DashboardData>("/dashboard"),
+	getSystem: () => request<import("./types").SystemInfo>("/system"),
 	getPanelDomain: () => request<import("./types").PanelDomain>("/panel-domain"),
 	setPanelDomain: (domain: string) =>
 		request<import("./types").PanelDomain>("/panel-domain", {
@@ -137,6 +138,25 @@ export const api = {
 	settings: () => request<import("./types").SettingsData>("/settings"),
 	updateSettings: (body: import("./types").SettingsData) =>
 		request<import("./types").SettingsData>("/settings", { method: "PUT", body: JSON.stringify(body) }),
+	getRequestLogs: (params: {
+		page?: number;
+		page_size?: number;
+		host?: string;
+		status?: string;
+		method?: string;
+		q?: string;
+	} = {}) => {
+		const qs = new URLSearchParams();
+		if (params.page) qs.set("page", String(params.page));
+		if (params.page_size) qs.set("page_size", String(params.page_size));
+		if (params.host) qs.set("host", params.host);
+		if (params.status) qs.set("status", params.status);
+		if (params.method) qs.set("method", params.method);
+		if (params.q) qs.set("q", params.q);
+		const s = qs.toString();
+		return request<import("./types").RequestLogPage>(`/request-logs${s ? `?${s}` : ""}`);
+	},
+	getRequestLogStats: () => request<import("./types").RequestLogStats>("/request-logs/stats"),
 	logs: (source: string) => request<{ lines: string[] } | string[]>(`/logs?source=${encodeURIComponent(source)}`),
 	proxyHostLogs: (id: number) => request<{ lines: string[] } | string[]>(`/proxy-hosts/${id}/logs`),
 };

@@ -2322,6 +2322,7 @@ dependencies = [
  "http",
  "instant-acme",
  "jsonwebtoken",
+ "libc",
  "log",
  "pingora",
  "qrcode",

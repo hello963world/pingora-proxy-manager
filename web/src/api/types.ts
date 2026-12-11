@@ -147,6 +147,67 @@ export interface DashboardData {
 	[key: string]: unknown;
 }
 
+export interface SystemHostStats {
+	cpu_percent: number;
+	cores: number;
+	mem_total_bytes: number;
+	mem_used_bytes: number;
+	mem_percent: number;
+	swap_total_bytes: number;
+	swap_used_bytes: number;
+	disk_total_bytes: number;
+	disk_used_bytes: number;
+	disk_percent: number;
+	load: [number, number, number];
+	uptime_seconds: number;
+}
+
+export interface SystemContainerStats {
+	cpu_percent: number;
+	mem_rss_bytes: number;
+	mem_limit_bytes: number | null;
+	mem_percent: number | null;
+	uptime_seconds: number;
+}
+
+export interface SystemInfo {
+	host: SystemHostStats;
+	container: SystemContainerStats;
+	version: string;
+}
+
+export interface RequestLogEntry {
+	id: number;
+	/** Unix seconds. */
+	created_at: number;
+	method: string;
+	host: string;
+	path: string;
+	status: number;
+	latency_ms: number;
+	response_bytes: number;
+	client_ip: string;
+	upstream: string;
+	user_agent: string;
+}
+
+export interface RequestLogPage {
+	items: RequestLogEntry[];
+	total: number;
+	page: number;
+	page_size: number;
+}
+
+export interface RequestLogStats {
+	total: number;
+	today: number;
+	s2xx: number;
+	s3xx: number;
+	s4xx: number;
+	s5xx: number;
+	avg_latency_ms: number;
+}
+
 export interface PanelDomain {
 	domain: string | null;
 	status: "unset" | "pending" | "active" | "failed";

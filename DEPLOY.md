@@ -172,45 +172,9 @@ docker rm pingora-proxy-manager
 State in `~/ppm/data` and `~/ppm/letsencrypt` is kept unless explicitly
 removed; removing it destroys the instance's database and certificates.
 
-## 8. The web2 preview (Cloudflare-style frontend)
+## 8. Removed: the second frontend
 
-The alternative frontend in `web2/` (Astro + React, see the README's
-Frontends section) is **not** part of the main image. On the test server
-it runs as its own static container, published through the manager
-itself:
-
-| Item | Value |
-|---|---|
-| Preview URL | `https://cf.13.62.45.102.sslip.io` |
-| Main panel (unchanged) | `https://13.62.45.102.sslip.io` |
-| Container | `ppm-web2` (image `ppm-web2:0.1.0`), host port `18091` → container `8080` |
-| Routing | Proxy host `cf.13.62.45.102.sslip.io` → `172.17.0.1:18091`, with a `/api` location → `172.17.0.1:81` (the panel API), Force SSL on, certificate issued by the panel's own ACME |
-
-The preview image is a minimal static file server (a small Go binary)
-with `web2/dist` baked in, assembled locally with `crane` — the same
-local-build / tarball / `docker load` flow as the main image, and the
-same server rules (never build on the server).
-
-Rebuild and redeploy after a `web2/` change:
-
-```bash
-# 1. Build the frontend locally
-cd web2 && npm install && npm run build && cd ..   # -> web2/dist
-
-# 2. Reassemble the static image locally (Go static server + new dist),
-#    transfer and load it like the main image (steps 1-2), then swap:
-docker stop ppm-web2
-docker rm ppm-web2
-docker run -d \
-  --name ppm-web2 \
-  --restart unless-stopped \
-  --memory 128m --cpus 0.5 \
-  --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
-  -p 18091:8080 \
-  ppm-web2:0.1.0
-
-# 3. Verify (the proxy host and its certificate persist in panel state;
-#    only the container is swapped)
-curl -fsS https://cf.13.62.45.102.sslip.io/ -o /dev/null -w "%{http_code}\n"
-curl -fsS https://cf.13.62.45.102.sslip.io/api/setup
-```
+This project previously carried a second, alternative frontend. It was
+removed completely on 2026-12-11 at the owner's order. The panel has a
+single frontend (`web/`, in the main image); there is no separate preview
+container or alternate build.

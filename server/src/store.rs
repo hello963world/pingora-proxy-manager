@@ -134,6 +134,20 @@ CREATE TABLE IF NOT EXISTS audit_log (
     resource_id INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS request_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    method TEXT NOT NULL DEFAULT '',
+    host TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '',
+    status INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    response_bytes INTEGER NOT NULL DEFAULT 0,
+    client_ip TEXT NOT NULL DEFAULT '',
+    upstream TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs (created_at);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS acme_requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -609,6 +623,156 @@ impl Store {
         Ok(out)
     }
 
+    // ---- request logs (data-plane traffic, see reqlog.rs) ----
+
+    /// Batch-insert captured requests in one transaction. Called only
+    /// by the reqlog writer task.
+    pub fn request_logs_insert(
+        &self,
+        rows: &[crate::reqlog::RequestLog],
+    ) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO request_logs
+                     (created_at, method, host, path, status, latency_ms,
+                      response_bytes, client_ip, upstream, user_agent)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                )
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                stmt.execute(params![
+                    r.created_at,
+                    r.method,
+                    r.host,
+                    r.path,
+                    r.status,
+                    r.latency_ms,
+                    r.response_bytes,
+                    r.client_ip,
+                    r.upstream,
+                    r.user_agent,
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Retention: delete the oldest rows (in chunks of 1000) until at
+    /// most `max_rows` remain.
+    pub fn request_logs_prune(&self, max_rows: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM request_logs", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let mut excess = total - max_rows;
+        while excess > 0 {
+            let chunk = excess.min(1000);
+            conn.execute(
+                "DELETE FROM request_logs WHERE id IN
+                 (SELECT id FROM request_logs ORDER BY id ASC LIMIT ?1)",
+                params![chunk],
+            )
+            .map_err(|e| e.to_string())?;
+            excess -= chunk;
+        }
+        Ok(())
+    }
+
+    /// One page of request logs (newest first) plus the total count for
+    /// the same filter set.
+    pub fn request_logs_query(
+        &self,
+        query: &crate::reqlog::RequestLogQuery,
+    ) -> Result<(Vec<Value>, i64), String> {
+        let (where_sql, values) = query.where_clause();
+        let conn = self.conn.lock().unwrap();
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM request_logs{where_sql}"),
+                rusqlite::params_from_iter(values.iter()),
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let offset = (query.page - 1) * query.page_size;
+        let mut all_values: Vec<rusqlite::types::Value> = values;
+        all_values.push(rusqlite::types::Value::Integer(query.page_size));
+        all_values.push(rusqlite::types::Value::Integer(offset));
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT id, created_at, method, host, path, status, latency_ms,
+                        response_bytes, client_ip, upstream, user_agent
+                 FROM request_logs{where_sql}
+                 ORDER BY id DESC LIMIT ? OFFSET ?"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(all_values.iter()), |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "created_at": r.get::<_, i64>(1)?,
+                    "method": r.get::<_, String>(2)?,
+                    "host": r.get::<_, String>(3)?,
+                    "path": r.get::<_, String>(4)?,
+                    "status": r.get::<_, i64>(5)?,
+                    "latency_ms": r.get::<_, i64>(6)?,
+                    "response_bytes": r.get::<_, i64>(7)?,
+                    "client_ip": r.get::<_, String>(8)?,
+                    "upstream": r.get::<_, String>(9)?,
+                    "user_agent": r.get::<_, String>(10)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok((out, total))
+    }
+
+    /// Aggregate counters over the retained rows. `today` counts rows
+    /// since the UTC day boundary `day_start` (unix seconds).
+    pub fn request_logs_stats(&self, day_start: i64) -> Result<Value, String> {
+        let conn = self.conn.lock().unwrap();
+        let one = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<i64, String> {
+            conn.query_row(sql, p, |r| r.get(0))
+                .map_err(|e| e.to_string())
+        };
+        let total = one("SELECT COUNT(*) FROM request_logs", &[])?;
+        let today = one(
+            "SELECT COUNT(*) FROM request_logs WHERE created_at >= ?1",
+            &[&day_start],
+        )?;
+        let class = |lo: i64, hi: i64| -> Result<i64, String> {
+            one(
+                "SELECT COUNT(*) FROM request_logs WHERE status >= ?1 AND status <= ?2",
+                &[&lo, &hi],
+            )
+        };
+        let avg: f64 = conn
+            .query_row(
+                "SELECT COALESCE(AVG(latency_ms), 0) FROM request_logs",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "total": total,
+            "today": today,
+            "s2xx": class(200, 299)?,
+            "s3xx": class(300, 399)?,
+            "s4xx": class(400, 499)?,
+            "s5xx": class(500, 599)?,
+            "avg_latency_ms": avg,
+        }))
+    }
+
     pub fn settings_get(&self) -> Result<Value, String> {
         let conn = self.conn.lock().unwrap();
         let v: Option<String> = conn
@@ -968,6 +1132,73 @@ mod tests {
         write_file_0600(&p, b"x").unwrap();
         let mode = std::fs::metadata(&p).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_logs_roundtrip_stats_and_prune() {
+        use crate::reqlog::{RequestLog, RequestLogQuery};
+        let (store, dir) = temp_store("reqlog");
+        let row = |status: i64, path: &str| RequestLog {
+            created_at: 1_700_000_000,
+            method: "GET".into(),
+            host: "example.com".into(),
+            path: path.into(),
+            status,
+            latency_ms: 10,
+            response_bytes: 123,
+            client_ip: "203.0.113.7".into(),
+            upstream: "127.0.0.1:3000".into(),
+            user_agent: "test".into(),
+        };
+        store
+            .request_logs_insert(&[row(200, "/a"), row(404, "/b"), row(500, "/a/x")])
+            .unwrap();
+
+        let (items, total) = store
+            .request_logs_query(&RequestLogQuery::default())
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(items.len(), 3);
+        // Newest first.
+        assert_eq!(items[0]["status"], 500);
+
+        let mut p = std::collections::HashMap::new();
+        p.insert("status".into(), "4xx".into());
+        let (items, total) = store
+            .request_logs_query(&RequestLogQuery::from_params(&p))
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(items[0]["status"], 404);
+
+        let mut p = std::collections::HashMap::new();
+        p.insert("q".into(), "/a".into());
+        let (_, total) = store
+            .request_logs_query(&RequestLogQuery::from_params(&p))
+            .unwrap();
+        assert_eq!(total, 2, "q matches path substring");
+
+        let stats = store.request_logs_stats(0).unwrap();
+        assert_eq!(stats["total"], 3);
+        assert_eq!(stats["today"], 3);
+        assert_eq!(stats["s2xx"], 1);
+        assert_eq!(stats["s4xx"], 1);
+        assert_eq!(stats["s5xx"], 1);
+        assert_eq!(stats["avg_latency_ms"], 10.0);
+        // Day boundary after all rows -> today is empty.
+        let stats = store.request_logs_stats(1_800_000_000).unwrap();
+        assert_eq!(stats["today"], 0);
+
+        store.request_logs_prune(2).unwrap();
+        let (_, total) = store
+            .request_logs_query(&RequestLogQuery::default())
+            .unwrap();
+        assert_eq!(total, 2, "prune keeps the newest rows");
+        let (items, _) = store
+            .request_logs_query(&RequestLogQuery::default())
+            .unwrap();
+        assert_eq!(items[0]["status"], 500);
+        assert_eq!(items[1]["status"], 404);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
