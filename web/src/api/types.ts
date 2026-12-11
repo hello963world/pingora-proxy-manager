@@ -1,0 +1,153 @@
+export interface HostLocation {
+	path: string;
+	forward_scheme: string;
+	forward_host: string;
+	forward_port: number;
+}
+
+export interface ProxyHost {
+	id: number;
+	domain_names: string[];
+	forward_scheme: string;
+	forward_host: string;
+	forward_port: number;
+	certificate_id: number | null;
+	ssl_forced: boolean;
+	http2_support: boolean;
+	hsts_enabled: boolean;
+	hsts_subdomains: boolean;
+	block_exploits: boolean;
+	websocket_support: boolean;
+	access_list_id: number | null;
+	locations: HostLocation[];
+	advanced_config: string;
+	enabled: boolean;
+	online?: boolean;
+	created_on?: string;
+	modified_on?: string;
+}
+
+export interface RedirectionHost {
+	id: number;
+	domain_names: string[];
+	forward_scheme: string;
+	forward_domain_name: string;
+	preserve_path: boolean;
+	forward_http_code: number;
+	certificate_id: number | null;
+	ssl_forced: boolean;
+	http2_support: boolean;
+	hsts_enabled: boolean;
+	block_exploits: boolean;
+	enabled: boolean;
+	created_on?: string;
+	modified_on?: string;
+}
+
+export interface DeadHost {
+	id: number;
+	domain_names: string[];
+	certificate_id: number | null;
+	ssl_forced: boolean;
+	http2_support: boolean;
+	hsts_enabled: boolean;
+	enabled: boolean;
+	created_on?: string;
+	modified_on?: string;
+}
+
+export interface Stream {
+	id: number;
+	incoming_port: number;
+	forwarding_host: string;
+	forwarding_port: number;
+	tcp_forwarding: boolean;
+	udp_forwarding: boolean;
+	certificate_id: number | null;
+	ssl_forced: boolean;
+	enabled: boolean;
+	created_on?: string;
+	modified_on?: string;
+}
+
+export interface Certificate {
+	id: number;
+	nice_name: string;
+	provider: string; // "letsencrypt" | "other"
+	domain_names: string[];
+	expires_on: string | null;
+	certificate?: string;
+	certificate_key?: string;
+	meta?: { dns_challenge?: boolean; email?: string };
+	enabled?: boolean;
+	created_on?: string;
+	modified_on?: string;
+}
+
+export interface AccessListAuthItem {
+	username: string;
+	password?: string;
+}
+
+export interface AccessListClient {
+	address: string;
+	directive: string; // "allow" | "deny"
+}
+
+export interface AccessList {
+	id: number;
+	name: string;
+	satisfy_any: boolean;
+	pass_auth: boolean;
+	items: AccessListAuthItem[];
+	clients: AccessListClient[];
+	proxy_host_count?: number;
+	enabled?: boolean;
+	created_on?: string;
+	modified_on?: string;
+}
+
+export interface User {
+	id: number;
+	name: string;
+	nickname: string;
+	email: string;
+	roles: string[];
+	is_disabled: boolean;
+	password?: string;
+	created_on?: string;
+	modified_on?: string;
+}
+
+export interface AuditLogEntry {
+	id: number;
+	user_id: number;
+	user_name?: string;
+	action: string;
+	object_type: string;
+	object_id: number | null;
+	meta?: Record<string, unknown>;
+	created_on: string;
+}
+
+export interface DashboardData {
+	proxy_hosts?: number;
+	redirection_hosts?: number;
+	dead_hosts?: number;
+	streams?: number;
+	certificates?: number;
+	users?: number;
+	expiring_certificates?: Certificate[];
+	upstreams?: { host: string; online: boolean }[];
+	version?: string;
+	[key: string]: unknown;
+}
+
+export interface SettingsData {
+	default_host?: string; // "404" | "redirect" | "custom"
+	default_redirect_url?: string;
+	default_custom_html?: string;
+	force_ssl_admin?: boolean;
+	session_timeout_minutes?: number;
+	[key: string]: unknown;
+}

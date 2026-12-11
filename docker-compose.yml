@@ -1,0 +1,42 @@
+# Pingora Proxy Manager — single-service compose file.
+# Kickoff R3 security decision: the admin port (81) is bound to localhost
+# only. Reach it via SSH tunnel or VPN, never publicly:
+#   ssh -L 81:127.0.0.1:81 <server>
+#
+# Host prerequisites (non-root image, uid 10001):
+#   mkdir -p data letsencrypt && sudo chown 10001:10001 data letsencrypt
+# If that is not possible on the host, uncomment `user: "0:0"` below to run
+# as root instead.
+#
+# Test-server note (TEST-SERVER.md): on the weak AWS test server do NOT use
+# these public ports for the first run. Use an override file that maps
+# 18080:80, 18443:443, 127.0.0.1:18081:81 and load the pre-built image
+# tarball there — building on that server is forbidden.
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pingora-proxy-manager:0.1.0
+    container_name: pingora-proxy-manager
+    restart: unless-stopped
+    # user: "0:0"   # fallback only, see header note
+    ports:
+      - "80:80"               # public HTTP (ACME HTTP-01 challenge + redirect)
+      - "443:443"             # public HTTPS (Pingora data plane)
+      - "127.0.0.1:81:81"     # admin UI + API, localhost only (kickoff R3)
+    environment:
+      PPM_DATA_DIR: "/data"
+      PPM_WEB_DIR: "/app/frontend"
+      TZ: "America/Chicago"
+      # Uncomment when the host has no IPv6 (data plane listen behaviour):
+      # PPM_DISABLE_IPV6: "true"
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

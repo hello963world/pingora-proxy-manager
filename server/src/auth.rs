@@ -1,0 +1,79 @@
+//! Password hashing (bcrypt) and JWT issue/verify.
+//! Passwords and hashes are never logged anywhere in this crate.
+
+use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use serde::{Deserialize, Serialize};
+
+pub const BCRYPT_COST: u32 = 12;
+/// Token lifetime: 9 hours (3-6-9 design numbers).
+pub const TOKEN_TTL_SECS: i64 = 9 * 3600;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Claims {
+    pub sub: i64,
+    pub email: String,
+    pub exp: i64,
+}
+
+pub fn hash_password(plain: &str) -> Result<String, String> {
+    bcrypt::hash(plain, BCRYPT_COST).map_err(|e| e.to_string())
+}
+
+pub fn verify_password(plain: &str, hash: &str) -> bool {
+    bcrypt::verify(plain, hash).unwrap_or(false)
+}
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn issue_token(secret: &str, user_id: i64, email: &str) -> Result<String, String> {
+    let claims = Claims {
+        sub: user_id,
+        email: email.to_string(),
+        exp: now_unix() + TOKEN_TTL_SECS,
+    };
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn verify_token(secret: &str, token: &str) -> Result<Claims, String> {
+    decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &Validation::default(),
+    )
+    .map(|d| d.claims)
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bcrypt_roundtrip() {
+        let h = hash_password("correct horse 9").unwrap();
+        assert!(h.starts_with("$2"));
+        assert!(verify_password("correct horse 9", &h));
+        assert!(!verify_password("wrong password", &h));
+    }
+
+    #[test]
+    fn jwt_roundtrip() {
+        let secret = "test-secret-36-bytes-0123456789abcdef";
+        let tok = issue_token(secret, 3, "a@b.com").unwrap();
+        let claims = verify_token(secret, &tok).unwrap();
+        assert_eq!(claims.sub, 3);
+        assert_eq!(claims.email, "a@b.com");
+        assert!(verify_token("other-secret", &tok).is_err());
+        assert!(verify_token(secret, "not-a-token").is_err());
+    }
+}
