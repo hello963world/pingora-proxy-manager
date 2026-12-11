@@ -1,7 +1,5 @@
 import {
-	IconAccessPoint,
 	IconAlertTriangle,
-	IconBell,
 	IconCheck,
 	IconCertificate,
 	IconFileText,
@@ -17,6 +15,7 @@ import { Dialog, DialogPopup } from "@/components/ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { cn } from "@/lib/utils";
 import { api, resource } from "../api/client";
+import { CfIcon } from "./CfIcon";
 import type { AuditLogEntry, Certificate, DeadHost, ProxyHost, RedirectionHost, Stream } from "../api/types";
 import { useLocale } from "../context/LocaleContext";
 
@@ -167,7 +166,7 @@ export function SearchPalette({ pages }: { pages: SearchPage[] }) {
 				hint: `${s.forwarding_host}:${s.forwarding_port}`,
 				ltr: true,
 				to: "/hosts/streams",
-				icon: <IconAccessPoint size={16} />,
+				icon: <CfIcon name="transmission-lte" size={16} />,
 			}));
 		if (streamItems.length) out.push({ title: t("streams"), items: streamItems.slice(0, GROUP_CAP) });
 		const certItems: SearchResult[] = [];
@@ -180,7 +179,7 @@ export function SearchPalette({ pages }: { pages: SearchPage[] }) {
 						hint: c.nice_name !== d ? c.nice_name : undefined,
 						ltr: true,
 						to: "/certificates",
-						icon: <IconCertificate size={16} />,
+						icon: <CfIcon name="product-ssl" size={16} />,
 					});
 			}
 		}
@@ -462,7 +461,7 @@ export function NotificationsBell() {
 					/>
 				}
 			>
-				<IconBell size={20} stroke={1.5} className="size-5 opacity-100" />
+				<CfIcon name="bell-ringing" size={20} className="opacity-100" />
 				{unreadCount > 0 && (
 					<span className="absolute -end-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-foreground">
 						{unreadCount}

@@ -5,103 +5,200 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>سایت تست — Pingora Proxy Manager</title>
 <style>
+  @font-face {
+    font-family: IRANSans;
+    src: url("/fonts/iransans.woff2") format("woff2");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+  }
   :root {
-    --bg: #FFFFFF;
-    --surface: #FFFFFF;
-    --surface-muted: #F3F3F3;
-    --fg: #1D1D1D;
-    --muted: #666666;
+    --bg: #FDFDFC;
+    --card: #FFFFFF;
     --border: #E5E5E5;
-    --primary: #F6821F;
-    --primary-hover: #DD7011;
-    --gradient: linear-gradient(135deg, #F6821F, #FBAD41);
-    --link: #0051C3;
-    --success: #17B169;
+    --fg: #171717;
+    --muted: #707070;
+    --primary: #FF5E1F;
+    --primary-hover: #D63C01;
+    --primary-fg: #FFFFFF;
+    --icon: #FF5E1F;
+    --success: #047857;
+    --success-tint: rgba(4, 120, 87, 0.09);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 9px 27px -12px rgba(0, 0, 0, 0.12);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #191817;
+      --card: #1A1A1A;
+      --border: #262626;
+      --fg: #F0E3DE;
+      --muted: #A3A3A3;
+      --primary: #FF5E1F;
+      --primary-hover: #FF7038;
+      --primary-fg: #FFFFFF;
+      --icon: #FF7038;
+      --success: #34D399;
+      --success-tint: rgba(52, 211, 153, 0.14);
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 9px 27px -12px rgba(0, 0, 0, 0.55);
+    }
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    font-family: IRANSans, Inter, "Segoe UI", Tahoma, sans-serif;
-    background: var(--surface-muted);
+    font-family: IRANSans, "Segoe UI", Tahoma, sans-serif;
+    background: var(--bg);
     color: var(--fg);
     min-height: 100vh;
+    padding: 36px 24px;
+  }
+  .page {
+    max-width: 1200px;
+    margin: 0 auto;
     display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 36px 18px;
+    flex-direction: column;
+    gap: 18px;
   }
   .card {
-    background: var(--surface);
+    background: var(--card);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    max-width: 612px;
-    width: 100%;
-    padding: 36px;
-    text-align: center;
+    border-radius: 9px;
+    box-shadow: var(--shadow);
+    padding: 27px;
   }
-  .logo { width: 72px; height: 72px; margin-bottom: 18px; }
-  h1 { font-size: 24px; font-weight: 700; margin-bottom: 9px; }
-  .subtitle { color: var(--muted); font-size: 15px; line-height: 1.9; margin-bottom: 18px; }
-  .badge {
-    display: inline-block;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 12px;
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+  }
+  .logo { width: 54px; height: 54px; flex: none; }
+  h1 { font-size: 21px; font-weight: 700; line-height: 1.5; }
+  .subtitle { color: var(--muted); font-size: 13px; line-height: 1.9; margin-top: 3px; }
+  .head .pill { margin-inline-start: auto; flex: none; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--success-tint);
+    color: var(--success);
+    border-radius: 999px;
+    padding: 3px 12px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--success); flex: none; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 18px;
+    align-items: stretch;
+  }
+  @media (max-width: 900px) {
+    .grid { grid-template-columns: 1fr; }
+    .head { flex-wrap: wrap; }
+  }
+  .grid .card { padding: 18px; display: flex; flex-direction: column; }
+  .card h2 {
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.6;
+    padding-bottom: 9px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 9px;
+  }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: right;
+    padding: 9px 6px;
     font-size: 13px;
-    color: var(--muted);
-    margin-bottom: 27px;
+    line-height: 1.8;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
   }
-  .badge b { color: var(--success); font-weight: 700; }
-  .actions { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  tr:last-child th, tr:last-child td { border-bottom: none; }
+  th { color: var(--muted); font-weight: 500; white-space: nowrap; width: 126px; }
+  td { color: var(--fg); }
+  td a { color: var(--icon); text-decoration: none; }
+  td a:hover { text-decoration: underline; }
+  .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: auto; padding-top: 18px; }
   .btn {
     display: inline-block;
     text-decoration: none;
-    border-radius: 6px;
+    border-radius: 9px;
     padding: 9px 18px;
     font-size: 14px;
     font-weight: 600;
+    border: 1px solid transparent;
   }
-  .btn-primary { background: var(--gradient); color: #1D1D1D; }
-  .btn-primary:hover { background: var(--primary-hover); color: #FFFFFF; }
-  .btn-secondary { border: 1px solid var(--border); color: var(--fg); background: var(--surface); }
-  .btn-secondary:hover { border-color: var(--primary); color: var(--primary); }
+  .btn-primary { background: var(--primary); color: var(--primary-fg); }
+  .btn-primary:hover { background: var(--primary-hover); }
+  .btn-secondary { border-color: var(--border); color: var(--fg); background: transparent; }
+  .btn-secondary:hover { border-color: var(--icon); color: var(--icon); }
   .en { direction: ltr; unicode-bidi: embed; }
-  .foot { margin-top: 27px; font-size: 12px; color: var(--muted); }
-  code { font-family: "Geist Mono", Consolas, monospace; font-size: 12px; }
+  .note { font-size: 13px; color: var(--muted); line-height: 1.9; }
+  code { font-family: Consolas, "Courier New", monospace; font-size: 12px; }
 </style>
 </head>
 <body>
-  <main class="card">
-    <svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Pingora Proxy Manager">
-      <defs>
-        <linearGradient id="ppm-g" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stop-color="#F6821F"/>
-          <stop offset="1" stop-color="#FBAD41"/>
-        </linearGradient>
-      </defs>
-      <rect x="3" y="3" width="42" height="42" rx="9" fill="url(#ppm-g)"/>
-      <g fill="#FFFFFF">
-        <circle cx="24" cy="19" r="6.5"/>
-        <circle cx="17.5" cy="23.5" r="4.5"/>
-        <circle cx="30.5" cy="23.5" r="4.5"/>
-        <rect x="13" y="23.5" width="22" height="5.5" rx="2.75"/>
-      </g>
-      <path d="M15 36.5 H33 M19.5 32 L15 36.5 L19.5 41 M28.5 32 L33 36.5 L28.5 41" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>
-    <h1>سایت تست — <span class="en">Pingora Proxy Manager</span></h1>
-    <p class="subtitle">
-      این سایت هیچ وب‌سرور داخلی ندارد؛ یک برنامهٔ ساده است که خودش روی پورت
-      <code>8080</code> گوش می‌دهد و فقط از طریق پنل
-      <span class="en">Pingora Proxy Manager</span>
-      به اینترنت سرو می‌شود.
-      <br>
-      <span class="en">This site has no built-in web server. It is a single small program listening on port 8080, published only through the Pingora Proxy Manager panel.</span>
-    </p>
-    <div class="badge">مسیر ترافیک: <b>دامنه ← PPM ← این برنامه</b></div>
-    <div class="actions">
-      <a class="btn btn-primary" href="/echo">مشاهدهٔ هدرهای دریافتی <span class="en">/echo</span></a>
-      <a class="btn btn-secondary" href="/health">سلامت سرویس <span class="en">/health</span></a>
+  <div class="page">
+    <header class="card head">
+      <svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Pingora Proxy Manager">
+        <defs>
+          <linearGradient id="ppm-g" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+            <stop offset="0" stop-color="#ff5e1f"/>
+            <stop offset="1" stop-color="#ff7038"/>
+          </linearGradient>
+        </defs>
+        <rect x="3" y="3" width="42" height="42" rx="9" fill="url(#ppm-g)"/>
+        <path transform="translate(7 7) scale(1.416667)" fill="#FFFFFF" d="M16.5088 16.8447c.1475-.5068.0908-.9707-.1553-1.3154-.2246-.3164-.6045-.499-1.0615-.5205l-8.6592-.1123a.1559.1559 0 0 1-.1333-.0713c-.0283-.042-.0351-.0986-.021-.1553.0278-.084.1123-.1484.2036-.1562l8.7359-.1123c1.0351-.0489 2.1601-.8868 2.5537-1.9136l.499-1.3013c.0215-.0561.0293-.1128.0147-.168-.5625-2.5463-2.835-4.4453-5.5499-4.4453-2.5039 0-4.6284 1.6177-5.3876 3.8614-.4927-.3658-1.1187-.5625-1.794-.499-1.2026.119-2.1665 1.083-2.2861 2.2856-.0283.31-.0069.6128.0635.894C1.5683 13.171 0 14.7754 0 16.752c0 .1748.0142.3515.0352.5273.0141.083.0844.1475.1689.1475h15.9814c.0909 0 .1758-.0645.2032-.1553l.12-.4268zm2.7568-5.5634c-.0771 0-.1611 0-.2383.0112-.0566 0-.1054.0415-.127.0976l-.3378 1.1744c-.1475.5068-.0918.9707.1543 1.3164.2256.3164.6055.498 1.0625.5195l1.8437.1133c.0557 0 .1055.0263.1329.0703.0283.043.0351.1074.0214.1562-.0283.084-.1132.1485-.204.1553l-1.921.1123c-1.041.0488-2.1582.8867-2.5527 1.914l-.1406.3585c-.0283.0713.0215.1416.0986.1416h6.5977c.0771 0 .1474-.0489.169-.126.1122-.4082.1757-.837.1757-1.2803 0-2.6025-2.125-4.727-4.7344-4.727"/>
+      </svg>
+      <div>
+        <h1>سایت تست — <span class="en">Pingora Proxy Manager</span></h1>
+        <p class="subtitle">
+          این سایت هیچ وب‌سرور داخلی ندارد؛ یک برنامهٔ ساده است که خودش روی پورت
+          <code>8080</code> گوش می‌دهد و فقط از طریق پنل
+          <span class="en">Pingora Proxy Manager</span>
+          به اینترنت سرو می‌شود.
+          <br>
+          <span class="en">This site has no built-in web server. It is a single small program listening on port 8080, published only through the Pingora Proxy Manager panel.</span>
+        </p>
+      </div>
+      <span class="pill"><span class="dot"></span>فعال</span>
+    </header>
+    <div class="grid">
+      <section class="card">
+        <h2>اطلاعات سرویس</h2>
+        <table>
+          <tr>
+            <th>مسیر ترافیک</th>
+            <td>دامنه ← <span class="en">PPM</span> ← این برنامه</td>
+          </tr>
+          <tr>
+            <th>پورت سرویس‌دهی</th>
+            <td><code>8080</code></td>
+          </tr>
+        </table>
+      </section>
+      <section class="card">
+        <h2>نقاط پایانی</h2>
+        <table>
+          <tr>
+            <th>هدرهای دریافتی</th>
+            <td><a class="en" href="/echo">/echo</a> — هدرهای <span class="en">X-Forwarded-For / Proto / Host</span> که <span class="en">PPM</span> پاس کرده است</td>
+          </tr>
+          <tr>
+            <th>سلامت سرویس</th>
+            <td><a class="en" href="/health">/health</a> — پاسخ <code>{"status":"ok"}</code></td>
+          </tr>
+        </table>
+        <div class="actions">
+          <a class="btn btn-primary" href="/echo">مشاهدهٔ هدرهای دریافتی <span class="en">/echo</span></a>
+          <a class="btn btn-secondary" href="/health">سلامت سرویس <span class="en">/health</span></a>
+        </div>
+      </section>
+      <section class="card">
+        <h2>هدرهای پاس‌شده</h2>
+        <p class="note">در صفحهٔ <span class="en">/echo</span> هدرهای <span class="en">X-Forwarded-For / Proto / Host</span> که PPM پاس کرده دیده می‌شود.</p>
+      </section>
     </div>
-    <p class="foot">در صفحهٔ <span class="en">/echo</span> هدرهای <span class="en">X-Forwarded-For / Proto / Host</span> که PPM پاس کرده دیده می‌شود.</p>
-  </main>
+  </div>
 </body>
 </html>

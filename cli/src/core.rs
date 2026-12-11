@@ -1,0 +1,493 @@
+//! Core commands: authentication, dashboard, system, settings,
+//! panel-domain, profile and version — everything that is not a CRUD
+//! resource (resources.rs) or Cloudflare (cloudflare_cmd.rs).
+
+use anyhow::{anyhow, Context, Result};
+use clap::{Arg, Command};
+use serde_json::{json, Value};
+
+use crate::client::Client;
+use crate::config;
+use crate::output as out;
+use crate::Ctx;
+
+/// Read one line from stdin after printing `label` to stderr (used for
+/// password / 2FA prompts when the value was not passed as a flag).
+fn prompt(label: &str) -> Result<String> {
+    eprint!("{label}");
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("failed to read from stdin")?;
+    Ok(line.trim().to_string())
+}
+
+/// The URL a command should talk to: `--url` (global) wins, then the
+/// stored config / environment.
+fn effective_url(m: &clap::ArgMatches) -> String {
+    if let Some(u) = m.get_one::<String>("url") {
+        return u.clone();
+    }
+    config::load().url
+}
+
+fn user_kv(user: &Value) -> Vec<(&'static str, String)> {
+    let roles = user["roles"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    vec![
+        ("id", out::s(&user["id"])),
+        ("email", out::s(&user["email"])),
+        ("name", out::s(&user["name"])),
+        ("roles", roles),
+        ("enabled", out::s(&user["enabled"])),
+        ("totp_enabled", out::s(&user["totp_enabled"])),
+        ("created_at", out::s(&user["created_at"])),
+    ]
+}
+
+// ---------- login / logout / whoami ----------
+
+fn login(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
+    let url = effective_url(m);
+    let email = m.get_one::<String>("email").expect("required by clap");
+    let password = match m.get_one::<String>("password") {
+        Some(p) => p.clone(),
+        None => prompt("Password: ")?,
+    };
+    let client = Client::new(url.clone(), None);
+    let mut resp = client.post_no_auth(
+        "/api/auth/login",
+        json!({ "email": email, "password": password }),
+    )?;
+    if resp["requires_2fa"].as_bool() == Some(true) {
+        let challenge = resp["challenge"]
+            .as_str()
+            .ok_or_else(|| anyhow!("server sent a 2FA challenge without a token"))?
+            .to_string();
+        let code = prompt("2FA code: ")?;
+        resp = client.post_no_auth(
+            "/api/auth/login/2fa",
+            json!({ "challenge": challenge, "code": code }),
+        )?;
+    }
+    let token = resp["token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("server response did not include a token"))?
+        .to_string();
+    let mut cfg = config::load();
+    cfg.url = url;
+    cfg.token = Some(token);
+    config::save(&cfg)?;
+    if ctx.json {
+        out::print_json(&resp);
+    } else {
+        println!("Logged in to {}", cfg.url);
+        out::kv(user_kv(&resp["user"]));
+        println!("Config saved to {}", config::config_path().display());
+    }
+    Ok(())
+}
+
+fn logout(ctx: &Ctx, _m: &clap::ArgMatches) -> Result<()> {
+    config::clear_token()?;
+    if ctx.json {
+        out::print_json(&json!({ "ok": true }));
+    } else {
+        println!("Logged out (stored token cleared).");
+    }
+    Ok(())
+}
+
+fn whoami(ctx: &Ctx, _m: &clap::ArgMatches) -> Result<()> {
+    let me = ctx.client.get("/api/auth/me")?;
+    if ctx.json {
+        out::print_json(&me);
+    } else {
+        out::kv(user_kv(&me));
+    }
+    Ok(())
+}
+
+// ---------- dashboard ----------
+
+fn dashboard(ctx: &Ctx, _m: &clap::ArgMatches) -> Result<()> {
+    let d = ctx.client.get("/api/dashboard")?;
+    if ctx.json {
+        out::print_json(&d);
+        return Ok(());
+    }
+    out::kv(vec![
+        ("proxy_hosts", out::s(&d["proxy_hosts"])),
+        ("redirection_hosts", out::s(&d["redirection_hosts"])),
+        ("dead_hosts", out::s(&d["dead_hosts"])),
+        ("streams", out::s(&d["streams"])),
+        ("certificates", out::s(&d["certificates"])),
+        (
+            "certificates_expiring_soon",
+            out::s(&d["certificates_expiring_soon"]),
+        ),
+        ("access_lists", out::s(&d["access_lists"])),
+        ("users", out::s(&d["users"])),
+        ("version", out::s(&d["version"])),
+    ]);
+    Ok(())
+}
+
+// ---------- system ----------
+
+fn system_current(ctx: &Ctx) -> Result<()> {
+    let v = ctx.client.get("/api/system")?;
+    if ctx.json {
+        out::print_json(&v);
+        return Ok(());
+    }
+    let h = &v["host"];
+    let mem = format!(
+        "{} / {} ({}%)",
+        out::bytes(h["mem_used_bytes"].as_u64().unwrap_or(0)),
+        out::bytes(h["mem_total_bytes"].as_u64().unwrap_or(0)),
+        out::f1(out::f(&h["mem_percent"]))
+    );
+    let disk = format!(
+        "{} / {} ({}%)",
+        out::bytes(h["disk_used_bytes"].as_u64().unwrap_or(0)),
+        out::bytes(h["disk_total_bytes"].as_u64().unwrap_or(0)),
+        out::f1(out::f(&h["disk_percent"]))
+    );
+    let load = h["load"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| format!("{:.2}", out::f(x)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    println!("Host");
+    out::kv(vec![
+        ("cpu", format!("{}%", out::f1(out::f(&h["cpu_percent"])))),
+        ("cores", out::s(&h["cores"])),
+        ("memory", mem),
+        (
+            "swap",
+            format!(
+                "{} / {}",
+                out::bytes(h["swap_used_bytes"].as_u64().unwrap_or(0)),
+                out::bytes(h["swap_total_bytes"].as_u64().unwrap_or(0))
+            ),
+        ),
+        ("disk", disk),
+        ("load", load),
+        (
+            "uptime",
+            format!("{}s", out::s(&h["uptime_seconds"])),
+        ),
+    ]);
+    let c = &v["container"];
+    println!("Container");
+    out::kv(vec![
+        ("cpu", format!("{}%", out::f1(out::f(&c["cpu_percent"])))),
+        (
+            "memory_rss",
+            out::bytes(c["mem_rss_bytes"].as_u64().unwrap_or(0)),
+        ),
+        (
+            "memory_limit",
+            match c["mem_limit_bytes"].as_u64() {
+                Some(n) => out::bytes(n),
+                None => "—".to_string(),
+            },
+        ),
+        (
+            "memory",
+            match c["mem_percent"].as_f64() {
+                Some(p) => format!("{}%", out::f1(p)),
+                None => "—".to_string(),
+            },
+        ),
+        (
+            "uptime",
+            format!("{}s", out::s(&c["uptime_seconds"])),
+        ),
+    ]);
+    println!("version  {}", out::s(&v["version"]));
+    Ok(())
+}
+
+fn system_history(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
+    let minutes = m.get_one::<u32>("minutes").copied().unwrap_or(30);
+    let v = ctx
+        .client
+        .get(&format!("/api/system/history?minutes={minutes}"))?;
+    if ctx.json {
+        out::print_json(&v);
+        return Ok(());
+    }
+    let empty: Vec<Value> = Vec::new();
+    let samples = v["samples"].as_array().unwrap_or(&empty);
+    let rows: Vec<Vec<String>> = samples
+        .iter()
+        .map(|sm| {
+            vec![
+                out::ts_hms(sm["ts"].as_i64().unwrap_or(0)),
+                out::f1(out::f(&sm["host_cpu"])),
+                out::f1(out::f(&sm["host_mem_pct"])),
+                out::f1(out::f(&sm["disk_pct"])),
+                format!("{:.2}", out::f(&sm["load1"])),
+                out::f1(out::f(&sm["cont_cpu"])),
+                out::f1(out::f(&sm["cont_rss_mb"])),
+                match sm["cont_mem_pct"].as_f64() {
+                    Some(p) => out::f1(p),
+                    None => "—".to_string(),
+                },
+                out::bps(out::f(&sm["net_in_bps"])),
+                out::bps(out::f(&sm["net_out_bps"])),
+            ]
+        })
+        .collect();
+    out::table(
+        &[
+            "time", "host cpu %", "host mem %", "disk %", "load1", "cont cpu %", "cont rss MB",
+            "cont mem %", "net in", "net out",
+        ],
+        rows,
+    );
+    Ok(())
+}
+
+fn system(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
+    match m.subcommand() {
+        Some(("history", sm)) => system_history(ctx, sm),
+        _ => system_current(ctx),
+    }
+}
+
+// ---------- settings ----------
+
+fn settings(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
+    match m.subcommand() {
+        Some(("get", _)) => {
+            let doc = ctx.client.get("/api/settings")?;
+            out::print_json(&doc);
+            Ok(())
+        }
+        Some(("set", sm)) => {
+            let key = sm.get_one::<String>("key").expect("required by clap");
+            let raw = sm.get_one::<String>("value").expect("required by clap");
+            let value: Value = serde_json::from_str(raw)
+                .unwrap_or_else(|_| Value::String(raw.clone()));
+            let mut doc = ctx.client.get("/api/settings")?;
+            if !doc.is_object() {
+                return Err(anyhow!("settings document is not a JSON object"));
+            }
+            doc[key] = value;
+            let saved = ctx.client.put("/api/settings", doc)?;
+            if ctx.json {
+                out::print_json(&saved);
+            } else {
+                println!("{key} updated.");
+            }
+            Ok(())
+        }
+        _ => Err(anyhow!("usage: ppm settings get|set <key> <json-value>")),
+    }
+}
+
+// ---------- panel-domain ----------
+
+fn panel_domain(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
+    match m.subcommand() {
+        Some(("get", _)) => {
+            let v = ctx.client.get("/api/panel-domain")?;
+            if ctx.json {
+                out::print_json(&v);
+            } else {
+                out::kv(vec![
+                    ("domain", out::s(&v["domain"])),
+                    ("status", out::s(&v["status"])),
+                    ("proxy_host_id", out::s(&v["proxy_host_id"])),
+                    ("certificate_id", out::s(&v["certificate_id"])),
+                    ("expires_at", out::s(&v["expires_at"])),
+                    ("error", out::s(&v["error"])),
+                ]);
+            }
+            Ok(())
+        }
+        Some(("set", sm)) => {
+            let domain = sm.get_one::<String>("domain").expect("required by clap");
+            let v = ctx
+                .client
+                .put("/api/panel-domain", json!({ "domain": domain }))?;
+            if ctx.json {
+                out::print_json(&v);
+            } else {
+                println!("Panel domain set: {} ({})", out::s(&v["domain"]), out::s(&v["status"]));
+            }
+            Ok(())
+        }
+        Some(("remove", _)) => {
+            let v = ctx.client.delete("/api/panel-domain")?;
+            if ctx.json {
+                out::print_json(&v);
+            } else {
+                println!("Panel domain removed.");
+            }
+            Ok(())
+        }
+        _ => Err(anyhow!("usage: ppm panel-domain get|set <domain>|remove")),
+    }
+}
+
+// ---------- profile ----------
+
+fn profile(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
+    match m.subcommand() {
+        Some(("password", _)) => {
+            let current = prompt("Current password: ")?;
+            let new = prompt("New password: ")?;
+            let v = ctx.client.put(
+                "/api/auth/password",
+                json!({ "current_password": current, "new_password": new }),
+            )?;
+            if ctx.json {
+                out::print_json(&v);
+            } else {
+                println!("Password changed.");
+            }
+            Ok(())
+        }
+        _ => whoami(ctx, m),
+    }
+}
+
+// ---------- version ----------
+
+fn version(ctx: &Ctx, _m: &clap::ArgMatches) -> Result<()> {
+    let cli = env!("CARGO_PKG_VERSION");
+    match ctx.client.get("/api/health") {
+        Ok(h) => {
+            if ctx.json {
+                out::print_json(&json!({
+                    "cli": cli,
+                    "server": h["version"],
+                    "status": h["status"],
+                }));
+            } else {
+                println!("ppm {cli}");
+                println!("server {} ({})", out::s(&h["version"]), out::s(&h["status"]));
+            }
+        }
+        Err(e) => {
+            if ctx.json {
+                out::print_json(&json!({ "cli": cli, "server": Value::Null }));
+            } else {
+                println!("ppm {cli}");
+                println!("server unreachable: {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------- registration / dispatch ----------
+
+pub fn register(app: Command) -> Command {
+    app.subcommand(
+        Command::new("login")
+            .about("Log in to a panel and store the session token")
+            .arg(
+                Arg::new("email")
+                    .long("email")
+                    .value_name("EMAIL")
+                    .required(true)
+                    .help("Account email"),
+            )
+            .arg(
+                Arg::new("password")
+                    .long("password")
+                    .value_name("PASSWORD")
+                    .help("Account password (prompted when omitted)"),
+            ),
+    )
+    .subcommand(Command::new("logout").about("Clear the stored session token"))
+    .subcommand(Command::new("whoami").about("Show the current account"))
+    .subcommand(Command::new("dashboard").about("Panel dashboard summary"))
+    .subcommand(
+        Command::new("system")
+            .about("Host and container resource usage")
+            .subcommand(
+                Command::new("history")
+                    .about("Resource history samples")
+                    .arg(
+                        Arg::new("minutes")
+                            .long("minutes")
+                            .value_name("N")
+                            .value_parser(clap::value_parser!(u32))
+                            .default_value("30")
+                            .help("Window in minutes (5..1440)"),
+                    ),
+            ),
+    )
+    .subcommand(
+        Command::new("settings")
+            .about("Panel settings")
+            .subcommand_required(true)
+            .arg_required_else_help(true)
+            .subcommand(Command::new("get").about("Print the settings document"))
+            .subcommand(
+                Command::new("set")
+                    .about("Set one settings key and save the document")
+                    .arg(Arg::new("key").value_name("KEY").required(true))
+                    .arg(
+                        Arg::new("value")
+                            .value_name("JSON")
+                            .required(true)
+                            .help("JSON value (a bare word is stored as a string)"),
+                    ),
+            ),
+    )
+    .subcommand(
+        Command::new("panel-domain")
+            .about("Manage the panel's own domain")
+            .subcommand_required(true)
+            .arg_required_else_help(true)
+            .subcommand(Command::new("get").about("Show panel domain status"))
+            .subcommand(
+                Command::new("set")
+                    .about("Set the panel domain")
+                    .arg(Arg::new("domain").value_name("DOMAIN").required(true)),
+            )
+            .subcommand(Command::new("remove").about("Remove the panel domain")),
+    )
+    .subcommand(
+        Command::new("profile")
+            .about("Your account profile")
+            .subcommand(
+                Command::new("password").about("Change your password (prompted)"),
+            ),
+    )
+    .subcommand(Command::new("version").about("CLI and server versions"))
+}
+
+pub fn dispatch(ctx: &Ctx, name: &str, m: &clap::ArgMatches) -> Option<Result<()>> {
+    let r = match name {
+        "login" => login(ctx, m),
+        "logout" => logout(ctx, m),
+        "whoami" => whoami(ctx, m),
+        "dashboard" => dashboard(ctx, m),
+        "system" => system(ctx, m),
+        "settings" => settings(ctx, m),
+        "panel-domain" => panel_domain(ctx, m),
+        "profile" => profile(ctx, m),
+        "version" => version(ctx, m),
+        _ => return None,
+    };
+    Some(r)
+}

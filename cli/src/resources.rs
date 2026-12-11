@@ -1,0 +1,1359 @@
+//! `ppm <resource> ...` — CRUD and inspection commands for the panel's
+//! REST resources: proxy hosts, redirection hosts, dead hosts, streams,
+//! certificates, access lists and users, plus the audit log and the
+//! request/text log viewers.
+//!
+//! Everything goes through the admin API under /api (see
+//! server/src/api.rs for the route table and server/src/model.rs for
+//! the contractual field names — this module mirrors both exactly).
+//!
+//! Semantics worth knowing:
+//! - The generic resources (proxy-hosts, redirection-hosts, dead-hosts,
+//!   streams, certificates, access-lists) share one server-side CRUD
+//!   router with list / get / create / update / delete / toggle.
+//! - Server-side PUT is a FULL replace (the body is deserialized on its
+//!   own), so `update` here first GETs the current document, applies
+//!   the flag overrides and the --data merge on top of it, then PUTs
+//!   the merged document — the same round-trip the panel performs.
+//!   Access-list auth passwords come back from GET masked as
+//!   "********", and the server explicitly round-trips that mask, so
+//!   the merge is safe. Users are the exception: their PUT merges
+//!   server-side, so `users update` sends only the fields given.
+//! - Create payloads need no id/timestamps: the server defaults them.
+
+use crate::{Ctx, output};
+use anyhow::{Context, Result, bail};
+use clap::{Arg, ArgAction, ArgMatches, Command};
+use serde_json::{Value, json};
+
+/* ================= small helpers ================= */
+
+/// Format a unix-seconds timestamp as `YYYY-MM-DD HH:MM:SS` (UTC).
+/// Pure arithmetic (Howard Hinnant's civil-from-days) so the CLI
+/// needs no date crate. Non-positive values render as "—".
+fn fmt_ts(secs: i64) -> String {
+    if secs <= 0 {
+        return "—".to_string();
+    }
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, mi, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    if mo <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{sec:02}")
+}
+
+/// Percent-encode one query-string value (unreserved bytes pass).
+fn enc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Render one field for a detail (kv) view: timestamps become dates,
+/// string arrays join with ", ", anything structured falls back to
+/// compact JSON.
+fn detail_value(field: &str, v: &Value) -> String {
+    match field {
+        "created_at" | "updated_at" => v
+            .as_i64()
+            .map(fmt_ts)
+            .unwrap_or_else(|| output::s(v)),
+        _ => match v {
+            Value::Array(items) => {
+                if items.iter().all(|i| !i.is_object() && !i.is_array()) {
+                    items
+                        .iter()
+                        .map(output::s)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    v.to_string()
+                }
+            }
+            Value::Object(_) => v.to_string(),
+            _ => output::s(v),
+        },
+    }
+}
+
+/// Detail view over a fixed, ordered field list.
+fn detail(v: &Value, fields: &[&str]) {
+    output::kv(
+        fields
+            .iter()
+            .map(|f| (*f, detail_value(f, &v[f])))
+            .collect(),
+    );
+}
+
+/// Detail view over every top-level entry of an object (used for
+/// report-shaped responses whose field set is not fixed: certificate
+/// validate / acme status).
+fn kv_dynamic(v: &Value) {
+    match v.as_object() {
+        Some(map) => {
+            let pairs: Vec<(&str, String)> = map
+                .iter()
+                .map(|(k, val)| (k.as_str(), detail_value(k, val)))
+                .collect();
+            output::kv(pairs);
+        }
+        None => output::print_json(v),
+    }
+}
+
+/// The `domain_names` array of an entity as one ", "-joined cell.
+fn domains(v: &Value) -> String {
+    detail_value("domain_names", &v["domain_names"])
+}
+
+/// Length of a JSON array field (0 when absent/not an array).
+fn arr_len(v: &Value, field: &str) -> String {
+    v[field]
+        .as_array()
+        .map(|a| a.len().to_string())
+        .unwrap_or_else(|| "0".to_string())
+}
+
+/* ================= argument builders ================= */
+
+fn id_arg() -> Arg {
+    Arg::new("id")
+        .value_name("ID")
+        .required(true)
+        .value_parser(clap::value_parser!(i64))
+        .help("Resource id")
+}
+
+fn data_arg() -> Arg {
+    Arg::new("data")
+        .long("data")
+        .value_name("JSON")
+        .help("Raw JSON object merged over the flag values (wins on conflicts)")
+}
+
+fn a_str(id: &'static str, long: &'static str, name: &'static str, help: &'static str) -> Arg {
+    Arg::new(id).long(long).value_name(name).help(help)
+}
+
+fn a_u16(id: &'static str, long: &'static str, name: &'static str, help: &'static str) -> Arg {
+    Arg::new(id)
+        .long(long)
+        .value_name(name)
+        .value_parser(clap::value_parser!(u16))
+        .help(help)
+}
+
+fn a_i64(id: &'static str, long: &'static str, name: &'static str, help: &'static str) -> Arg {
+    Arg::new(id)
+        .long(long)
+        .value_name(name)
+        .value_parser(clap::value_parser!(i64))
+        .help(help)
+}
+
+fn a_append(
+    id: &'static str,
+    long: &'static str,
+    name: &'static str,
+    help: &'static str,
+) -> Arg {
+    Arg::new(id)
+        .long(long)
+        .value_name(name)
+        .action(ArgAction::Append)
+        .help(help)
+}
+
+/// A `--flag` / `--no-flag` boolean pair (set-true / set-false).
+/// Both ids are always registered together so `flag_bool` can read
+/// them unconditionally on create/update matches.
+fn a_bool_pair(
+    pos_id: &'static str,
+    pos_long: &'static str,
+    neg_id: &'static str,
+    neg_long: &'static str,
+    help: &'static str,
+) -> Vec<Arg> {
+    vec![
+        Arg::new(pos_id)
+            .long(pos_long)
+            .action(ArgAction::SetTrue)
+            .conflicts_with(neg_id)
+            .help(help),
+        Arg::new(neg_id)
+            .long(neg_long)
+            .action(ArgAction::SetTrue)
+            .conflicts_with(pos_id)
+            .help("Unset the field above"),
+    ]
+}
+
+/* ================= flag readers ================= */
+
+fn get_str<'a>(m: &'a ArgMatches, id: &str) -> Option<&'a String> {
+    m.get_one::<String>(id)
+}
+
+fn get_u16(m: &ArgMatches, id: &str) -> Option<u16> {
+    m.get_one::<u16>(id).copied()
+}
+
+fn get_i64(m: &ArgMatches, id: &str) -> Option<i64> {
+    m.get_one::<i64>(id).copied()
+}
+
+fn get_many(m: &ArgMatches, id: &str) -> Vec<String> {
+    m.get_many::<String>(id)
+        .map(|vs| vs.cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Some(true) when the positive flag was passed, Some(false) for the
+/// negative one, None when neither was passed.
+fn flag_bool(m: &ArgMatches, pos_id: &str, neg_id: &str) -> Option<bool> {
+    if m.get_flag(pos_id) {
+        Some(true)
+    } else if m.get_flag(neg_id) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn set_str(m: &ArgMatches, obj: &mut Value, arg: &str, field: &str) {
+    if let Some(v) = get_str(m, arg) {
+        obj[field] = json!(v);
+    }
+}
+
+fn set_u16(m: &ArgMatches, obj: &mut Value, arg: &str, field: &str) {
+    if let Some(v) = get_u16(m, arg) {
+        obj[field] = json!(v);
+    }
+}
+
+fn set_i64(m: &ArgMatches, obj: &mut Value, arg: &str, field: &str) {
+    if let Some(v) = get_i64(m, arg) {
+        obj[field] = json!(v);
+    }
+}
+
+fn set_bool(m: &ArgMatches, obj: &mut Value, pos: &str, neg: &str, field: &str) {
+    if let Some(v) = flag_bool(m, pos, neg) {
+        obj[field] = json!(v);
+    }
+}
+
+/// Parse --data (must be a JSON object) and shallow-merge it over
+/// `obj`. --data is applied last everywhere, so it wins over flags.
+fn apply_data(m: &ArgMatches, obj: &mut Value) -> Result<()> {
+    let Some(raw) = get_str(m, "data") else {
+        return Ok(());
+    };
+    let over: Value =
+        serde_json::from_str(raw).with_context(|| "--data is not valid JSON".to_string())?;
+    let Some(over) = over.as_object() else {
+        bail!("--data must be a JSON object");
+    };
+    let Some(base) = obj.as_object_mut() else {
+        bail!("internal error: payload is not an object");
+    };
+    for (k, v) in over {
+        base.insert(k.clone(), v.clone());
+    }
+    Ok(())
+}
+
+fn sub_id(m: &ArgMatches) -> i64 {
+    *m.get_one::<i64>("id").expect("id is a required argument")
+}
+
+/* ================= shared command implementations ================= */
+
+fn print_entity(ctx: &Ctx, resp: &Value, fields: &[&str]) {
+    if ctx.json {
+        output::print_json(resp);
+    } else {
+        detail(resp, fields);
+    }
+}
+
+fn list_table(
+    ctx: &Ctx,
+    path: &str,
+    headers: &[&str],
+    row: fn(&Value) -> Vec<String>,
+) -> Result<()> {
+    let resp = ctx.client.get(path)?;
+    if ctx.json {
+        output::print_json(&resp);
+        return Ok(());
+    }
+    let items = resp.as_array().cloned().unwrap_or_default();
+    let rows: Vec<Vec<String>> = items.iter().map(row).collect();
+    output::table(headers, rows);
+    Ok(())
+}
+
+fn get_detail(ctx: &Ctx, path: &str, id: i64, fields: &[&str]) -> Result<()> {
+    let resp = ctx.client.get(&format!("{path}/{id}"))?;
+    print_entity(ctx, &resp, fields);
+    Ok(())
+}
+
+fn delete_cmd(ctx: &Ctx, path: &str, id: i64, singular: &str) -> Result<()> {
+    let resp = ctx.client.delete(&format!("{path}/{id}"))?;
+    if ctx.json {
+        output::print_json(&resp);
+    } else {
+        println!("{singular} {id} deleted");
+    }
+    Ok(())
+}
+
+fn toggle_cmd(ctx: &Ctx, path: &str, id: i64) -> Result<()> {
+    let resp = ctx.client.post(&format!("{path}/{id}/toggle"), json!({}))?;
+    if ctx.json {
+        output::print_json(&resp);
+    } else {
+        output::kv(vec![
+            ("id", output::s(&resp["id"])),
+            ("enabled", output::s(&resp["enabled"])),
+        ]);
+    }
+    Ok(())
+}
+
+/* ================= generic resource engine ================= */
+
+struct Spec {
+    cmd: &'static str,
+    path: &'static str,
+    singular: &'static str,
+    about: &'static str,
+    headers: &'static [&'static str],
+    row: fn(&Value) -> Vec<String>,
+    detail: &'static [&'static str],
+    field_args: fn() -> Vec<Arg>,
+    apply: fn(&ArgMatches, &mut Value) -> Result<()>,
+    /// Users only: the server merges PUT bodies itself, so update
+    /// sends just the given fields instead of a GET-merge round-trip.
+    partial_update: bool,
+    /// Extra client-side validation of the merged create payload.
+    create_hook: Option<fn(&Value) -> Result<()>>,
+}
+
+fn resource_cmd(spec: &Spec) -> Command {
+    let mut create = Command::new("create").about("Create a new entry");
+    for a in (spec.field_args)() {
+        create = create.arg(a);
+    }
+    let mut update = Command::new("update").about("Update an existing entry").arg(id_arg());
+    for a in (spec.field_args)() {
+        update = update.arg(a);
+    }
+    Command::new(spec.cmd)
+        .about(spec.about)
+        .subcommand(Command::new("list").about("List all entries"))
+        .subcommand(
+            Command::new("get")
+                .about("Show one entry")
+                .arg(id_arg()),
+        )
+        .subcommand(create.arg(data_arg()))
+        .subcommand(update.arg(data_arg()))
+        .subcommand(
+            Command::new("delete")
+                .about("Delete an entry")
+                .arg(id_arg()),
+        )
+        .subcommand(
+            Command::new("toggle")
+                .about("Enable/disable an entry")
+                .arg(id_arg()),
+        )
+}
+
+fn spec_dispatch(ctx: &Ctx, spec: &Spec, m: &ArgMatches) -> Result<()> {
+    match m.subcommand() {
+        Some(("get", sm)) => get_detail(ctx, spec.path, sub_id(sm), spec.detail),
+        Some(("create", sm)) => {
+            let mut obj = json!({});
+            (spec.apply)(sm, &mut obj)?;
+            apply_data(sm, &mut obj)?;
+            if let Some(hook) = spec.create_hook {
+                hook(&obj)?;
+            }
+            let resp = ctx.client.post(spec.path, obj)?;
+            print_entity(ctx, &resp, spec.detail);
+            Ok(())
+        }
+        Some(("update", sm)) => {
+            let id = sub_id(sm);
+            let mut obj = if spec.partial_update {
+                json!({})
+            } else {
+                // Full-replace PUT: start from the stored document so
+                // fields the caller did not mention keep their values.
+                ctx.client.get(&format!("{}/{}", spec.path, id))?
+            };
+            (spec.apply)(sm, &mut obj)?;
+            apply_data(sm, &mut obj)?;
+            if spec.partial_update
+                && obj.as_object().map(|o| o.is_empty()).unwrap_or(true)
+            {
+                bail!("nothing to update: pass at least one field flag or --data");
+            }
+            let resp = ctx.client.put(&format!("{}/{}", spec.path, id), obj)?;
+            print_entity(ctx, &resp, spec.detail);
+            Ok(())
+        }
+        Some(("delete", sm)) => delete_cmd(ctx, spec.path, sub_id(sm), spec.singular),
+        Some(("toggle", sm)) => toggle_cmd(ctx, spec.path, sub_id(sm)),
+        // Bare `ppm <resource>` (and explicit `list`) lists.
+        _ => list_table(ctx, spec.path, spec.headers, spec.row),
+    }
+}
+
+/// Create hook shared by the three host kinds: at least one domain.
+fn require_domains(obj: &Value) -> Result<()> {
+    match obj["domain_names"].as_array() {
+        Some(a) if !a.is_empty() => Ok(()),
+        _ => bail!("at least one --domain is required (or pass domain_names via --data)"),
+    }
+}
+
+/* ---------- proxy-hosts ---------- */
+
+fn proxy_row(v: &Value) -> Vec<String> {
+    vec![
+        output::s(&v["id"]),
+        domains(v),
+        format!(
+            "{}://{}:{}",
+            output::s(&v["forward_scheme"]),
+            output::s(&v["forward_host"]),
+            output::s(&v["forward_port"])
+        ),
+        output::s(&v["certificate_id"]),
+        output::s(&v["ssl_forced"]),
+        output::s(&v["enabled"]),
+    ]
+}
+
+fn proxy_args() -> Vec<Arg> {
+    let mut args = vec![
+        a_append("domain", "domain", "DOMAIN", "Domain name (repeatable)"),
+        a_str("scheme", "scheme", "SCHEME", "Forward scheme: http or https"),
+        a_str("host", "host", "HOST", "Forward host (IP or hostname)"),
+        a_u16("port", "port", "PORT", "Forward port"),
+        a_i64("certificate-id", "certificate-id", "ID", "Certificate id"),
+        a_i64("access-list-id", "access-list-id", "ID", "Access list id"),
+    ];
+    args.extend(a_bool_pair(
+        "ssl-forced", "ssl-forced", "no-ssl-forced", "no-ssl-forced",
+        "Force SSL (redirect HTTP to HTTPS)",
+    ));
+    args.extend(a_bool_pair(
+        "http2", "http2", "no-http2", "no-http2", "HTTP/2 support",
+    ));
+    args.extend(a_bool_pair(
+        "hsts", "hsts", "no-hsts", "no-hsts", "HSTS",
+    ));
+    args.extend(a_bool_pair(
+        "block-exploits", "block-exploits", "no-block-exploits", "no-block-exploits",
+        "Block common exploit patterns",
+    ));
+    args.extend(a_bool_pair(
+        "websocket", "websocket", "no-websocket", "no-websocket",
+        "WebSocket support",
+    ));
+    args
+}
+
+fn proxy_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
+    let ds = get_many(m, "domain");
+    if !ds.is_empty() {
+        obj["domain_names"] = json!(ds);
+    }
+    set_str(m, obj, "scheme", "forward_scheme");
+    set_str(m, obj, "host", "forward_host");
+    set_u16(m, obj, "port", "forward_port");
+    set_i64(m, obj, "certificate-id", "certificate_id");
+    set_i64(m, obj, "access-list-id", "access_list_id");
+    set_bool(m, obj, "ssl-forced", "no-ssl-forced", "ssl_forced");
+    set_bool(m, obj, "http2", "no-http2", "http2_support");
+    set_bool(m, obj, "hsts", "no-hsts", "hsts_enabled");
+    set_bool(m, obj, "block-exploits", "no-block-exploits", "block_exploits");
+    set_bool(m, obj, "websocket", "no-websocket", "websocket_support");
+    Ok(())
+}
+
+const PROXY_SPEC: Spec = Spec {
+    cmd: "proxy-hosts",
+    path: "/api/proxy-hosts",
+    singular: "proxy host",
+    about: "Proxy hosts (domain -> upstream forwarding)",
+    headers: &["ID", "DOMAINS", "FORWARD", "CERT", "SSL FORCED", "ENABLED"],
+    row: proxy_row,
+    detail: &[
+        "id", "domain_names", "forward_scheme", "forward_host", "forward_port",
+        "certificate_id", "ssl_forced", "http2_support", "hsts_enabled",
+        "block_exploits", "websocket_support", "access_list_id", "locations",
+        "enabled", "created_at", "updated_at",
+    ],
+    field_args: proxy_args,
+    apply: proxy_apply,
+    partial_update: false,
+    create_hook: Some(require_domains),
+};
+
+/* ---------- redirection-hosts ---------- */
+
+fn redirection_row(v: &Value) -> Vec<String> {
+    vec![
+        output::s(&v["id"]),
+        domains(v),
+        format!(
+            "{}://{}",
+            output::s(&v["forward_scheme"]),
+            output::s(&v["forward_domain"])
+        ),
+        output::s(&v["status_code"]),
+        output::s(&v["preserve_path"]),
+        output::s(&v["enabled"]),
+    ]
+}
+
+fn redirection_args() -> Vec<Arg> {
+    let mut args = vec![
+        a_append("domain", "domain", "DOMAIN", "Domain name (repeatable)"),
+        a_str("scheme", "scheme", "SCHEME", "Redirect scheme: http or https"),
+        a_str("target", "target", "DOMAIN", "Target domain (forward_domain)"),
+        a_u16("http-code", "http-code", "CODE", "HTTP status code: 301, 302, 307 or 308"),
+        a_i64("certificate-id", "certificate-id", "ID", "Certificate id"),
+    ];
+    args.extend(a_bool_pair(
+        "preserve-path", "preserve-path", "no-preserve-path", "no-preserve-path",
+        "Preserve the request path on redirect",
+    ));
+    args.extend(a_bool_pair(
+        "ssl-forced", "ssl-forced", "no-ssl-forced", "no-ssl-forced",
+        "Force SSL (redirect HTTP to HTTPS)",
+    ));
+    args
+}
+
+fn redirection_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
+    let ds = get_many(m, "domain");
+    if !ds.is_empty() {
+        obj["domain_names"] = json!(ds);
+    }
+    set_str(m, obj, "scheme", "forward_scheme");
+    set_str(m, obj, "target", "forward_domain");
+    set_u16(m, obj, "http-code", "status_code");
+    set_i64(m, obj, "certificate-id", "certificate_id");
+    set_bool(m, obj, "preserve-path", "no-preserve-path", "preserve_path");
+    set_bool(m, obj, "ssl-forced", "no-ssl-forced", "ssl_forced");
+    Ok(())
+}
+
+const REDIRECTION_SPEC: Spec = Spec {
+    cmd: "redirection-hosts",
+    path: "/api/redirection-hosts",
+    singular: "redirection host",
+    about: "Redirection hosts (domain -> domain redirects)",
+    headers: &["ID", "DOMAINS", "TARGET", "CODE", "PRESERVE PATH", "ENABLED"],
+    row: redirection_row,
+    detail: &[
+        "id", "domain_names", "forward_scheme", "forward_domain", "status_code",
+        "preserve_path", "certificate_id", "ssl_forced", "enabled",
+        "created_at", "updated_at",
+    ],
+    field_args: redirection_args,
+    apply: redirection_apply,
+    partial_update: false,
+    create_hook: Some(require_domains),
+};
+
+/* ---------- dead-hosts ---------- */
+
+fn dead_row(v: &Value) -> Vec<String> {
+    vec![
+        output::s(&v["id"]),
+        domains(v),
+        output::s(&v["certificate_id"]),
+        output::s(&v["ssl_forced"]),
+        output::s(&v["enabled"]),
+    ]
+}
+
+fn dead_args() -> Vec<Arg> {
+    let mut args = vec![
+        a_append("domain", "domain", "DOMAIN", "Domain name (repeatable)"),
+        a_i64("certificate-id", "certificate-id", "ID", "Certificate id"),
+    ];
+    args.extend(a_bool_pair(
+        "ssl-forced", "ssl-forced", "no-ssl-forced", "no-ssl-forced",
+        "Force SSL (redirect HTTP to HTTPS)",
+    ));
+    args
+}
+
+fn dead_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
+    let ds = get_many(m, "domain");
+    if !ds.is_empty() {
+        obj["domain_names"] = json!(ds);
+    }
+    set_i64(m, obj, "certificate-id", "certificate_id");
+    set_bool(m, obj, "ssl-forced", "no-ssl-forced", "ssl_forced");
+    Ok(())
+}
+
+const DEAD_SPEC: Spec = Spec {
+    cmd: "dead-hosts",
+    path: "/api/dead-hosts",
+    singular: "dead host",
+    about: "Dead hosts (domains answered with 404)",
+    headers: &["ID", "DOMAINS", "CERT", "SSL FORCED", "ENABLED"],
+    row: dead_row,
+    detail: &[
+        "id", "domain_names", "certificate_id", "ssl_forced", "enabled",
+        "created_at", "updated_at",
+    ],
+    field_args: dead_args,
+    apply: dead_apply,
+    partial_update: false,
+    create_hook: Some(require_domains),
+};
+
+/* ---------- streams ---------- */
+
+fn stream_row(v: &Value) -> Vec<String> {
+    vec![
+        output::s(&v["id"]),
+        output::s(&v["incoming_port"]),
+        output::s(&v["protocol"]),
+        format!(
+            "{}:{}",
+            output::s(&v["forward_host"]),
+            output::s(&v["forward_port"])
+        ),
+        output::s(&v["ssl_enabled"]),
+        output::s(&v["enabled"]),
+    ]
+}
+
+fn stream_args() -> Vec<Arg> {
+    let mut args = vec![
+        a_u16("listen-port", "listen-port", "PORT", "Incoming (listen) port"),
+        a_str("protocol", "protocol", "PROTO", "Protocol: tcp (udp is refused by the data plane)"),
+        a_str("host", "host", "HOST", "Forward host (IP or hostname)"),
+        a_u16("port", "port", "PORT", "Forward port"),
+        a_i64("certificate-id", "certificate-id", "ID", "Certificate id (TLS termination)"),
+    ];
+    args.extend(a_bool_pair(
+        "ssl", "ssl", "no-ssl", "no-ssl", "Terminate TLS on the incoming port",
+    ));
+    args
+}
+
+fn stream_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
+    set_u16(m, obj, "listen-port", "incoming_port");
+    set_str(m, obj, "protocol", "protocol");
+    set_str(m, obj, "host", "forward_host");
+    set_u16(m, obj, "port", "forward_port");
+    set_i64(m, obj, "certificate-id", "certificate_id");
+    set_bool(m, obj, "ssl", "no-ssl", "ssl_enabled");
+    Ok(())
+}
+
+fn require_stream_target(obj: &Value) -> Result<()> {
+    if obj["incoming_port"].as_u64().unwrap_or(0) == 0
+        || obj["forward_host"].as_str().unwrap_or("").is_empty()
+        || obj["forward_port"].as_u64().unwrap_or(0) == 0
+    {
+        bail!("--listen-port, --host and --port are required (or pass them via --data)");
+    }
+    Ok(())
+}
+
+const STREAM_SPEC: Spec = Spec {
+    cmd: "streams",
+    path: "/api/streams",
+    singular: "stream",
+    about: "Streams (TCP port forwarding)",
+    headers: &["ID", "LISTEN", "PROTOCOL", "FORWARD", "SSL", "ENABLED"],
+    row: stream_row,
+    detail: &[
+        "id", "incoming_port", "protocol", "forward_host", "forward_port",
+        "certificate_id", "ssl_enabled", "enabled", "created_at", "updated_at",
+    ],
+    field_args: stream_args,
+    apply: stream_apply,
+    partial_update: false,
+    create_hook: Some(require_stream_target),
+};
+
+/* ---------- access-lists ---------- */
+
+fn access_row(v: &Value) -> Vec<String> {
+    vec![
+        output::s(&v["id"]),
+        output::s(&v["name"]),
+        output::s(&v["satisfy_any"]),
+        output::s(&v["pass_auth"]),
+        arr_len(v, "clients"),
+        arr_len(v, "auth_items"),
+    ]
+}
+
+fn access_args() -> Vec<Arg> {
+    let mut args = vec![a_str(
+        "name",
+        "name",
+        "NAME",
+        "List name (clients / auth items are managed via --data)",
+    )];
+    args.extend(a_bool_pair(
+        "satisfy-any", "satisfy-any", "no-satisfy-any", "no-satisfy-any",
+        "Satisfy any: one matching rule is enough",
+    ));
+    args.extend(a_bool_pair(
+        "pass-auth", "pass-auth", "no-pass-auth", "no-pass-auth",
+        "Pass the Authorization header to the upstream",
+    ));
+    args
+}
+
+fn access_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
+    set_str(m, obj, "name", "name");
+    set_bool(m, obj, "satisfy-any", "no-satisfy-any", "satisfy_any");
+    set_bool(m, obj, "pass-auth", "no-pass-auth", "pass_auth");
+    Ok(())
+}
+
+fn require_name(obj: &Value) -> Result<()> {
+    if obj["name"].as_str().unwrap_or("").trim().is_empty() {
+        bail!("--name is required (or pass name via --data)");
+    }
+    Ok(())
+}
+
+const ACCESS_SPEC: Spec = Spec {
+    cmd: "access-lists",
+    path: "/api/access-lists",
+    singular: "access list",
+    about: "Access lists (IP allow/deny + basic auth)",
+    headers: &["ID", "NAME", "SATISFY ANY", "PASS AUTH", "CLIENTS", "AUTH USERS"],
+    row: access_row,
+    detail: &[
+        "id", "name", "satisfy_any", "pass_auth", "clients", "auth_items",
+        "created_at", "updated_at",
+    ],
+    field_args: access_args,
+    apply: access_apply,
+    partial_update: false,
+    create_hook: Some(require_name),
+};
+
+/* ---------- users ---------- */
+
+fn user_row(v: &Value) -> Vec<String> {
+    vec![
+        output::s(&v["id"]),
+        output::s(&v["email"]),
+        output::s(&v["name"]),
+        detail_value("roles", &v["roles"]),
+        output::s(&v["enabled"]),
+        output::s(&v["totp_enabled"]),
+    ]
+}
+
+fn user_args() -> Vec<Arg> {
+    vec![
+        a_str("name", "name", "NAME", "Display name"),
+        a_str("email", "email", "EMAIL", "Login email"),
+        a_str(
+            "password",
+            "password",
+            "PASSWORD",
+            "Password (create: required; update: set a new one)",
+        ),
+        a_append(
+            "roles",
+            "roles",
+            "ROLE",
+            "Role: admin, user or viewer (repeatable or comma-separated)",
+        ),
+    ]
+}
+
+fn user_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
+    set_str(m, obj, "name", "name");
+    set_str(m, obj, "email", "email");
+    set_str(m, obj, "password", "password");
+    let raw = get_many(m, "roles");
+    if !raw.is_empty() {
+        let roles: Vec<String> = raw
+            .iter()
+            .flat_map(|r| r.split(','))
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+        if !roles.is_empty() {
+            obj["roles"] = json!(roles);
+        }
+    }
+    Ok(())
+}
+
+fn require_user_create(obj: &Value) -> Result<()> {
+    // Mirrors user_create_h in server/src/api.rs: email and password
+    // are validated server-side; roles default to ["user"] there.
+    if obj["email"].as_str().unwrap_or("").is_empty()
+        || obj["password"].as_str().unwrap_or("").is_empty()
+    {
+        bail!("--email and --password are required to create a user");
+    }
+    Ok(())
+}
+
+const USER_SPEC: Spec = Spec {
+    cmd: "users",
+    path: "/api/users",
+    singular: "user",
+    about: "Panel users (admin only)",
+    headers: &["ID", "EMAIL", "NAME", "ROLES", "ENABLED", "2FA"],
+    row: user_row,
+    detail: &[
+        "id", "email", "name", "roles", "enabled", "totp_enabled",
+        "created_at", "updated_at",
+    ],
+    field_args: user_args,
+    apply: user_apply,
+    partial_update: true,
+    create_hook: Some(require_user_create),
+};
+
+/* ================= certificates ================= */
+
+const CERT_PATH: &str = "/api/certificates";
+const CERT_DETAIL: &[&str] = &[
+    "id", "domain_names", "provider", "expires_at", "auto_renew", "enabled",
+    "created_at", "updated_at",
+];
+
+fn cert_row(v: &Value) -> Vec<String> {
+    vec![
+        output::s(&v["id"]),
+        domains(v),
+        output::s(&v["provider"]),
+        output::s(&v["expires_at"]),
+        output::s(&v["auto_renew"]),
+        output::s(&v["enabled"]),
+    ]
+}
+
+fn cert_args() -> Vec<Arg> {
+    let mut args = vec![
+        a_append("domain", "domain", "DOMAIN", "Domain name (repeatable)"),
+        a_str(
+            "provider",
+            "provider",
+            "PROVIDER",
+            "letsencrypt or custom (default: custom when --cert-file is given, else letsencrypt)",
+        ),
+        a_str("cert-file", "cert-file", "FILE", "PEM certificate file (custom provider)"),
+        a_str("key-file", "key-file", "FILE", "PEM private key file (custom provider)"),
+    ];
+    args.extend(a_bool_pair(
+        "auto-renew", "auto-renew", "no-auto-renew", "no-auto-renew",
+        "Auto-renew (letsencrypt)",
+    ));
+    args
+}
+
+fn cert_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
+    let ds = get_many(m, "domain");
+    if !ds.is_empty() {
+        obj["domain_names"] = json!(ds);
+    }
+    if let Some(p) = get_str(m, "provider") {
+        obj["provider"] = json!(p);
+    }
+    if let Some(f) = get_str(m, "cert-file") {
+        let pem = std::fs::read_to_string(f)
+            .with_context(|| format!("cannot read certificate file {f}"))?;
+        obj["cert_pem"] = json!(pem);
+    }
+    if let Some(f) = get_str(m, "key-file") {
+        let pem = std::fs::read_to_string(f)
+            .with_context(|| format!("cannot read key file {f}"))?;
+        obj["key_pem"] = json!(pem);
+    }
+    set_bool(m, obj, "auto-renew", "no-auto-renew", "auto_renew");
+    Ok(())
+}
+
+fn cert_cmd() -> Command {
+    let mut create = Command::new("create").about("Create a certificate");
+    for a in cert_args() {
+        create = create.arg(a);
+    }
+    let mut update = Command::new("update")
+        .about("Update a certificate (omitted PEM files keep the stored ones)")
+        .arg(id_arg());
+    for a in cert_args() {
+        update = update.arg(a);
+    }
+    let action = |name: &'static str, about: &'static str| {
+        Command::new(name).about(about).arg(id_arg())
+    };
+    Command::new("certificates")
+        .about("Certificates (Let's Encrypt and custom uploads)")
+        .subcommand(Command::new("list").about("List all certificates"))
+        .subcommand(Command::new("get").about("Show one certificate").arg(id_arg()))
+        .subcommand(create.arg(data_arg()))
+        .subcommand(update.arg(data_arg()))
+        .subcommand(Command::new("delete").about("Delete a certificate").arg(id_arg()))
+        .subcommand(Command::new("toggle").about("Enable/disable a certificate").arg(id_arg()))
+        .subcommand(action("renew", "Queue an ACME renewal (letsencrypt only)"))
+        .subcommand(action("validate", "Inspect the stored certificate file"))
+        .subcommand(action("test-http", "Probe every domain of the certificate over plain HTTP"))
+        .subcommand(action("acme", "Show the latest ACME request and queue status"))
+        .subcommand(
+            Command::new("download")
+                .about("Download certificate + private key (admin only)")
+                .arg(id_arg())
+                .arg(
+                    Arg::new("out")
+                        .long("out")
+                        .value_name("FILE")
+                        .help("Write the certificate to FILE and the key to FILE.key (default: print to stdout)"),
+                ),
+        )
+}
+
+fn cert_create(ctx: &Ctx, sm: &ArgMatches) -> Result<()> {
+    let mut obj = json!({});
+    cert_apply(sm, &mut obj)?;
+    apply_data(sm, &mut obj)?;
+    if obj.get("provider").is_none() {
+        // Mirror the panel default: an upload is a custom certificate,
+        // anything else goes through ACME.
+        obj["provider"] = if obj.get("cert_pem").is_some() {
+            json!("custom")
+        } else {
+            json!("letsencrypt")
+        };
+    }
+    require_domains(&obj)?;
+    if obj["provider"].as_str() == Some("custom")
+        && (obj["cert_pem"].as_str().unwrap_or("").is_empty()
+            || obj["key_pem"].as_str().unwrap_or("").is_empty())
+    {
+        bail!("custom certificates require --cert-file and --key-file");
+    }
+    let resp = ctx.client.post(CERT_PATH, obj)?;
+    print_entity(ctx, &resp, CERT_DETAIL);
+    Ok(())
+}
+
+fn cert_update(ctx: &Ctx, sm: &ArgMatches) -> Result<()> {
+    let id = sub_id(sm);
+    // Full-replace PUT, same GET-merge round-trip as the other
+    // resources; write_cert_files on the server keeps the stored PEM
+    // files when the update carries none.
+    let mut obj = ctx.client.get(&format!("{CERT_PATH}/{id}"))?;
+    cert_apply(sm, &mut obj)?;
+    apply_data(sm, &mut obj)?;
+    let resp = ctx.client.put(&format!("{CERT_PATH}/{id}"), obj)?;
+    print_entity(ctx, &resp, CERT_DETAIL);
+    Ok(())
+}
+
+fn cert_action(ctx: &Ctx, sm: &ArgMatches, action: &str) -> Result<()> {
+    let id = sub_id(sm);
+    let resp = ctx
+        .client
+        .post(&format!("{CERT_PATH}/{id}/{action}"), json!({}))?;
+    if ctx.json {
+        output::print_json(&resp);
+    } else if action == "renew" {
+        detail(&resp, &["id", "status", "acme_request_id", "detail"]);
+    } else {
+        kv_dynamic(&resp);
+    }
+    Ok(())
+}
+
+fn cert_download(ctx: &Ctx, sm: &ArgMatches) -> Result<()> {
+    let id = sub_id(sm);
+    let resp = ctx.client.get(&format!("{CERT_PATH}/{id}/download"))?;
+    let cert = resp["certificate"].as_str().unwrap_or("");
+    let key = resp["certificate_key"].as_str();
+    match get_str(sm, "out") {
+        Some(out) => {
+            std::fs::write(out, cert)
+                .with_context(|| format!("cannot write certificate to {out}"))?;
+            let key_file = match key {
+                Some(k) if !k.is_empty() => {
+                    let kf = format!("{out}.key");
+                    std::fs::write(&kf, k)
+                        .with_context(|| format!("cannot write private key to {kf}"))?;
+                    Some(kf)
+                }
+                _ => None,
+            };
+            if ctx.json {
+                output::print_json(&json!({
+                    "certificate_file": out,
+                    "key_file": key_file,
+                }));
+            } else {
+                println!("certificate written to {out}");
+                match &key_file {
+                    Some(kf) => println!("private key written to {kf}"),
+                    None => println!("no private key stored for this certificate"),
+                }
+            }
+        }
+        None => {
+            if ctx.json {
+                output::print_json(&resp);
+            } else {
+                print!("{cert}");
+                if !cert.ends_with('\n') {
+                    println!();
+                }
+                if let Some(k) = key {
+                    if !k.is_empty() {
+                        print!("{k}");
+                        if !k.ends_with('\n') {
+                            println!();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cert_dispatch(ctx: &Ctx, m: &ArgMatches) -> Result<()> {
+    match m.subcommand() {
+        Some(("get", sm)) => get_detail(ctx, CERT_PATH, sub_id(sm), CERT_DETAIL),
+        Some(("create", sm)) => cert_create(ctx, sm),
+        Some(("update", sm)) => cert_update(ctx, sm),
+        Some(("delete", sm)) => delete_cmd(ctx, CERT_PATH, sub_id(sm), "certificate"),
+        Some(("toggle", sm)) => toggle_cmd(ctx, CERT_PATH, sub_id(sm)),
+        Some(("renew", sm)) => cert_action(ctx, sm, "renew"),
+        Some(("validate", sm)) => cert_action(ctx, sm, "validate"),
+        Some(("test-http", sm)) => cert_action(ctx, sm, "test-http"),
+        Some(("acme", sm)) => {
+            let id = sub_id(sm);
+            let resp = ctx.client.get(&format!("{CERT_PATH}/{id}/acme"))?;
+            if ctx.json {
+                output::print_json(&resp);
+            } else {
+                kv_dynamic(&resp);
+            }
+            Ok(())
+        }
+        Some(("download", sm)) => cert_download(ctx, sm),
+        _ => list_table(
+            ctx,
+            CERT_PATH,
+            &["ID", "DOMAINS", "PROVIDER", "EXPIRES", "AUTO-RENEW", "ENABLED"],
+            cert_row,
+        ),
+    }
+}
+
+/* ================= audit log ================= */
+
+/// The panel paginates the audit view client-side too: the API takes
+/// only `limit` (newest first), so a page is a slice of a wide fetch.
+const AUDIT_PAGE_SIZE: i64 = 25;
+
+fn audit_cmd() -> Command {
+    Command::new("audit-log")
+        .about("Audit log (who changed what)")
+        .subcommand(
+            Command::new("list")
+                .about("List audit entries, newest first")
+                .arg(
+                    Arg::new("page")
+                        .long("page")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Page number (25 entries per page, default 1)"),
+                )
+                .arg(
+                    Arg::new("limit")
+                        .long("limit")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Fetch at most N entries and show them all (overrides --page)"),
+                ),
+        )
+}
+
+fn audit_list(ctx: &Ctx, sm: Option<&ArgMatches>) -> Result<()> {
+    // `sm` is None for a bare `ppm audit-log`, whose matches carry no
+    // page/limit args at all — read them only when present.
+    let limit_arg = sm.and_then(|m| m.get_one::<u64>("limit").copied());
+    let page = sm
+        .and_then(|m| m.get_one::<u64>("page").copied())
+        .unwrap_or(1)
+        .max(1) as i64;
+    let fetch = match limit_arg {
+        Some(n) => (n as i64).clamp(1, 900),
+        None => (page * AUDIT_PAGE_SIZE).clamp(1, 900),
+    };
+    let resp = ctx.client.get(&format!("/api/audit-log?limit={fetch}"))?;
+    if ctx.json {
+        output::print_json(&resp);
+        return Ok(());
+    }
+    let items = resp.as_array().cloned().unwrap_or_default();
+    let page_items: Vec<&Value> = match limit_arg {
+        Some(_) => items.iter().collect(),
+        None => items
+            .iter()
+            .skip(((page - 1) * AUDIT_PAGE_SIZE) as usize)
+            .take(AUDIT_PAGE_SIZE as usize)
+            .collect(),
+    };
+    let rows: Vec<Vec<String>> = page_items
+        .iter()
+        .map(|e| {
+            vec![
+                e["created_at"]
+                    .as_i64()
+                    .map(fmt_ts)
+                    .unwrap_or_else(|| output::s(&e["created_at"])),
+                output::s(&e["user_id"]),
+                output::s(&e["action"]),
+                output::s(&e["resource"]),
+                output::s(&e["resource_id"]),
+            ]
+        })
+        .collect();
+    output::table(&["TIME", "USER", "ACTION", "RESOURCE", "ID"], rows);
+    if limit_arg.is_none() {
+        println!("page {page} · {} entries fetched", items.len());
+    }
+    Ok(())
+}
+
+/* ================= logs ================= */
+
+fn logs_cmd() -> Command {
+    Command::new("logs")
+        .about("Request log monitor and data-plane text logs")
+        .subcommand(
+            Command::new("requests")
+                .about("Search the request log")
+                .arg(
+                    Arg::new("page")
+                        .long("page")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Page number (default 1)"),
+                )
+                .arg(
+                    Arg::new("page-size")
+                        .long("page-size")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Entries per page (default 20, max 200)"),
+                )
+                .arg(a_str("host", "host", "HOST", "Exact host filter"))
+                .arg(a_str(
+                    "status",
+                    "status",
+                    "STATUS",
+                    "Status filter: exact code (200) or class (2xx, 4xx, 5xx)",
+                ))
+                .arg(a_str("method", "method", "METHOD", "HTTP method filter"))
+                .arg(a_str("q", "q", "TEXT", "Free text matched against path and host")),
+        )
+        .subcommand(Command::new("stats").about("Request log totals"))
+        .subcommand(
+            Command::new("text")
+                .about("Tail the data-plane access log")
+                .arg(a_str(
+                    "source",
+                    "source",
+                    "SOURCE",
+                    "global (default) or a proxy host id",
+                ))
+                .arg(
+                    Arg::new("limit")
+                        .long("limit")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Number of lines (default 300, max 1000)"),
+                ),
+        )
+}
+
+fn logs_requests(ctx: &Ctx, sm: &ArgMatches) -> Result<()> {
+    let mut params: Vec<String> = Vec::new();
+    let page = sm.get_one::<u64>("page").copied().unwrap_or(1).max(1);
+    params.push(format!("page={page}"));
+    if let Some(n) = sm.get_one::<u64>("page-size") {
+        params.push(format!("page_size={n}"));
+    }
+    for (arg, key) in [
+        ("host", "host"),
+        ("status", "status"),
+        ("method", "method"),
+        ("q", "q"),
+    ] {
+        if let Some(v) = get_str(sm, arg) {
+            params.push(format!("{key}={}", enc(v)));
+        }
+    }
+    let resp = ctx
+        .client
+        .get(&format!("/api/request-logs?{}", params.join("&")))?;
+    if ctx.json {
+        output::print_json(&resp);
+        return Ok(());
+    }
+    let items = resp["items"].as_array().cloned().unwrap_or_default();
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|r| {
+            vec![
+                r["created_at"]
+                    .as_i64()
+                    .map(fmt_ts)
+                    .unwrap_or_else(|| output::s(&r["created_at"])),
+                output::s(&r["method"]),
+                output::s(&r["host"]),
+                output::s(&r["path"]),
+                output::s(&r["status"]),
+                format!("{} ms", output::s(&r["latency_ms"])),
+                output::bytes(r["response_bytes"].as_u64().unwrap_or(0)),
+                output::s(&r["client_ip"]),
+                output::s(&r["upstream"]),
+            ]
+        })
+        .collect();
+    output::table(
+        &[
+            "TIME", "METHOD", "HOST", "PATH", "STATUS", "LATENCY", "SIZE",
+            "CLIENT", "UPSTREAM",
+        ],
+        rows,
+    );
+    let total = resp["total"].as_i64().unwrap_or(0);
+    let size = resp["page_size"].as_i64().unwrap_or(20).max(1);
+    let pages = (total + size - 1) / size;
+    println!("page {} of {} · {} requests", resp["page"], pages, total);
+    Ok(())
+}
+
+fn logs_stats(ctx: &Ctx) -> Result<()> {
+    let resp = ctx.client.get("/api/request-logs/stats")?;
+    if ctx.json {
+        output::print_json(&resp);
+        return Ok(());
+    }
+    output::kv(vec![
+        ("total", output::s(&resp["total"])),
+        ("today", output::s(&resp["today"])),
+        ("2xx", output::s(&resp["s2xx"])),
+        ("3xx", output::s(&resp["s3xx"])),
+        ("4xx", output::s(&resp["s4xx"])),
+        ("5xx", output::s(&resp["s5xx"])),
+        (
+            "avg latency",
+            format!("{} ms", output::f1(output::f(&resp["avg_latency_ms"]))),
+        ),
+    ]);
+    Ok(())
+}
+
+fn logs_text(ctx: &Ctx, sm: &ArgMatches) -> Result<()> {
+    let source = get_str(sm, "source").map(|s| s.as_str()).unwrap_or("global");
+    let limit = sm.get_one::<u64>("limit").copied().unwrap_or(300);
+    let resp = ctx.client.get(&format!(
+        "/api/logs?source={}&limit={limit}",
+        enc(source)
+    ))?;
+    if ctx.json {
+        output::print_json(&resp);
+        return Ok(());
+    }
+    if let Some(lines) = resp["lines"].as_array() {
+        for line in lines {
+            println!("{}", output::s(line));
+        }
+    }
+    Ok(())
+}
+
+fn logs_dispatch(ctx: &Ctx, m: &ArgMatches) -> Result<()> {
+    match m.subcommand() {
+        Some(("requests", sm)) => logs_requests(ctx, sm),
+        Some(("stats", _)) => logs_stats(ctx),
+        Some(("text", sm)) => logs_text(ctx, sm),
+        _ => bail!("usage: ppm logs <requests|stats|text>"),
+    }
+}
+
+/* ================= registration / dispatch ================= */
+
+pub fn register(app: Command) -> Command {
+    app.subcommand(resource_cmd(&PROXY_SPEC))
+        .subcommand(resource_cmd(&REDIRECTION_SPEC))
+        .subcommand(resource_cmd(&DEAD_SPEC))
+        .subcommand(resource_cmd(&STREAM_SPEC))
+        .subcommand(cert_cmd())
+        .subcommand(resource_cmd(&ACCESS_SPEC))
+        .subcommand(resource_cmd(&USER_SPEC))
+        .subcommand(audit_cmd())
+        .subcommand(logs_cmd())
+}
+
+pub fn dispatch(ctx: &Ctx, name: &str, m: &ArgMatches) -> Option<Result<()>> {
+    match name {
+        "proxy-hosts" => Some(spec_dispatch(ctx, &PROXY_SPEC, m)),
+        "redirection-hosts" => Some(spec_dispatch(ctx, &REDIRECTION_SPEC, m)),
+        "dead-hosts" => Some(spec_dispatch(ctx, &DEAD_SPEC, m)),
+        "streams" => Some(spec_dispatch(ctx, &STREAM_SPEC, m)),
+        "certificates" => Some(cert_dispatch(ctx, m)),
+        "access-lists" => Some(spec_dispatch(ctx, &ACCESS_SPEC, m)),
+        "users" => Some(spec_dispatch(ctx, &USER_SPEC, m)),
+        "audit-log" => Some(match m.subcommand() {
+            Some(("list", sm)) => audit_list(ctx, Some(sm)),
+            _ => audit_list(ctx, None),
+        }),
+        "logs" => Some(logs_dispatch(ctx, m)),
+        _ => None,
+    }
+}

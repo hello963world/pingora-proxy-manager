@@ -1,0 +1,137 @@
+//! Minimal JSON-over-HTTP client for the panel API.
+//!
+//! Wraps a shared `ureq` agent. Every method returns the decoded JSON
+//! body on 2xx; on any other status the server's flat `{"error": msg}`
+//! text becomes the error message. Authenticated calls send the session
+//! token as a Bearer header; `post_no_auth` is for login/setup.
+
+use anyhow::{anyhow, Context, Result};
+use serde_json::Value;
+use std::time::Duration;
+use ureq::Agent;
+
+pub struct Client {
+    base: String,
+    token: Option<String>,
+    agent: Agent,
+}
+
+impl Client {
+    /// `base` is normalized: trailing slashes are stripped so paths can
+    /// always be joined as `{base}/api/...`.
+    pub fn new(base: String, token: Option<String>) -> Client {
+        let agent: Agent = Agent::config_builder()
+            // Status handling is done here so the server's error body
+            // can be read and surfaced.
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        Client {
+            base: base.trim_end_matches('/').to_string(),
+            token,
+            agent,
+        }
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        auth: bool,
+    ) -> Result<Value> {
+        let url = format!("{}{}", self.base, path);
+        let bearer = if auth {
+            self.token.as_deref().map(|t| format!("Bearer {t}"))
+        } else {
+            None
+        };
+        // ureq has two builder types: WithBody (POST/PUT) and
+        // WithoutBody (GET/DELETE). This client's callers only ever
+        // pair POST/PUT with a body and GET/DELETE without one.
+        let mut resp = match (method, body) {
+            ("POST", Some(b)) | ("PUT", Some(b)) | ("PATCH", Some(b)) => {
+                let mut req = match method {
+                    "POST" => self.agent.post(&url),
+                    "PUT" => self.agent.put(&url),
+                    _ => self.agent.patch(&url),
+                };
+                if let Some(h) = &bearer {
+                    req = req.header("Authorization", h);
+                }
+                req.header("Content-Type", "application/json")
+                    .send(b.to_string())
+                    .with_context(|| format!("cannot reach {} at {}", path, self.base))?
+            }
+            ("GET", None) | ("DELETE", None) => {
+                let mut req = if method == "GET" {
+                    self.agent.get(&url)
+                } else {
+                    self.agent.delete(&url)
+                };
+                if let Some(h) = &bearer {
+                    req = req.header("Authorization", h);
+                }
+                req.call()
+                    .with_context(|| format!("cannot reach {} at {}", path, self.base))?
+            }
+            (other, _) => return Err(anyhow!("unsupported HTTP method {other}")),
+        };
+        let status = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
+        if (200..300).contains(&status) {
+            if text.trim().is_empty() {
+                return Ok(Value::Null);
+            }
+            return serde_json::from_str(&text)
+                .with_context(|| format!("invalid JSON in response from {path}"));
+        }
+        let msg = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or_else(|| {
+                if text.trim().is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    text.trim().to_string()
+                }
+            });
+        Err(anyhow!("{msg} (HTTP {status})"))
+    }
+
+    pub fn get(&self, path: &str) -> Result<Value> {
+        self.request("GET", path, None, true)
+    }
+
+    pub fn post(&self, path: &str, body: Value) -> Result<Value> {
+        self.request("POST", path, Some(body), true)
+    }
+
+    pub fn put(&self, path: &str, body: Value) -> Result<Value> {
+        self.request("PUT", path, Some(body), true)
+    }
+
+    /// PATCH — used by the Cloudflare settings endpoints, which the
+    /// server exposes as HTTP PATCH.
+    pub fn patch(&self, path: &str, body: Value) -> Result<Value> {
+        self.request("PATCH", path, Some(body), true)
+    }
+
+    pub fn delete(&self, path: &str) -> Result<Value> {
+        self.request("DELETE", path, None, true)
+    }
+
+    /// POST without the Authorization header (login, setup).
+    pub fn post_no_auth(&self, path: &str, body: Value) -> Result<Value> {
+        self.request("POST", path, Some(body), false)
+    }
+}

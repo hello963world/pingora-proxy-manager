@@ -13,6 +13,9 @@ import (
 //go:embed index.html
 var indexHTML []byte
 
+//go:embed iransans.woff2
+var iransansFont []byte
+
 func withCommonHeaders(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("%s %s host=%s", r.Method, r.URL.Path, r.Host)
@@ -51,6 +54,12 @@ func handleEcho(w http.ResponseWriter, r *http.Request) {
 	_ = enc.Encode(out)
 }
 
+func handleFont(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "font/woff2")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	_, _ = w.Write(iransansFont)
+}
+
 func handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
@@ -59,6 +68,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", withCommonHeaders(handleIndex))
+	mux.HandleFunc("/fonts/iransans.woff2", withCommonHeaders(handleFont))
 	mux.HandleFunc("/echo", withCommonHeaders(handleEcho))
 	mux.HandleFunc("/health", withCommonHeaders(handleHealth))
 

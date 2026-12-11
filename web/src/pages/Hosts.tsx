@@ -1,7 +1,8 @@
-import { IconAccessPoint, IconArrowsExchange, IconFileText, IconRoute } from "@tabler/icons-react";
+import { IconArrowsExchange, IconFileText, IconRoute } from "@tabler/icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { resource, type Resource } from "../api/client";
 import type { AccessList, Certificate, DeadHost, ProxyHost, RedirectionHost, Stream } from "../api/types";
+import { CfIcon } from "../components/CfIcon";
 import { CrudPage, type Column } from "../components/CrudPage";
 import type { FieldDef } from "../components/Form";
 import { Badge } from "../components/ui";
@@ -256,7 +257,7 @@ export function StreamsPage() {
 	return (
 		<CrudPage<Stream>
 			title="streams"
-			icon={<IconAccessPoint size={20} />}
+			icon={<CfIcon name="transmission-lte" size={20} />}
 			description="descStreams"
 			resource={res}
 			columns={columns}

@@ -1,8 +1,9 @@
-import { IconCertificate, IconDownload, IconKey, IconListCheck, IconRefresh, IconShieldCheck, IconUsers, IconWorldWww } from "@tabler/icons-react";
+import { IconDownload, IconKey, IconShieldCheck, IconUsers, IconWorldWww } from "@tabler/icons-react";
 import { useMemo, type ReactNode } from "react";
 import { Badge as CossBadge, type BadgeProps } from "@/components/ui/badge";
 import { ApiError, resource, type Resource } from "../api/client";
 import type { AccessList, Certificate, User } from "../api/types";
+import { CfIcon } from "../components/CfIcon";
 import { CrudPage, type Column } from "../components/CrudPage";
 import type { FieldDef } from "../components/Form";
 import { Button } from "../components/primitives";
@@ -122,7 +123,7 @@ export function CertificatesPage() {
 					title={<span dir="ltr">{r.domain_names.join(", ")}</span>}
 					sub={
 						<>
-							{r.provider === "letsencrypt" ? <IconCertificate size={14} /> : <IconKey size={14} />}
+							{r.provider === "letsencrypt" ? <CfIcon name="product-ssl" size={14} /> : <IconKey size={14} />}
 							{r.provider === "letsencrypt" ? t("letsencrypt") : t("customCert")}
 						</>
 					}
@@ -135,7 +136,7 @@ export function CertificatesPage() {
 	return (
 		<CrudPage<Certificate>
 			title="certificates"
-			icon={<IconCertificate size={20} />}
+			icon={<CfIcon name="product-ssl" size={20} />}
 			description="descCertificates"
 			resource={certRes}
 			columns={columns}
@@ -146,7 +147,7 @@ export function CertificatesPage() {
 			extraActions={(row) => (
 				<>
 					<Button variant="ghost" iconOnly title={t("renew")} onClick={() => run("renew")(row)}>
-						<IconRefresh size={18} />
+						<CfIcon name="clock-refresh" size={18} />
 					</Button>
 					<Button variant="ghost" iconOnly title={t("validate")} onClick={() => run("validate")(row)}>
 						<IconShieldCheck size={18} />
@@ -196,7 +197,7 @@ export function AccessListsPage() {
 	return (
 		<CrudPage<AccessList>
 			title="accessLists"
-			icon={<IconListCheck size={20} />}
+			icon={<CfIcon name="product-access" size={20} />}
 			description="descAccessLists"
 			resource={accessRes}
 			columns={columns}

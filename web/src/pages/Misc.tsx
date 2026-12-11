@@ -42,6 +42,7 @@ import type {
 	RequestLogStats,
 	SettingsData,
 } from "../api/types";
+import { CfIcon } from "../components/CfIcon";
 import { CRUD_PAGE_SIZE } from "../components/CrudPage";
 import {
 	Alert,
@@ -723,7 +724,7 @@ export function LogsPage() {
 								value: "text",
 								label: (
 									<span className="flex items-center gap-2">
-										<IconFileText size={18} stroke={1.5} className="shrink-0 text-icon" />
+										<CfIcon name="product-logs" size={18} className="shrink-0 text-icon" />
 										{t("textLogs")}
 									</span>
 								),
@@ -940,7 +941,7 @@ function PanelDomainSection() {
 			<FrameHeader className="flex-row flex-wrap items-center justify-between gap-3">
 				<div>
 					<FrameTitle className="flex items-center gap-2">
-						<IconWorldWww size={18} stroke={1.5} className="shrink-0 text-icon" />
+						<CfIcon name="globe-pin" size={18} className="shrink-0 text-icon" />
 						{t("panelDomain")}
 					</FrameTitle>
 					<FrameDescription>{t("panelDomainDesc")}</FrameDescription>
@@ -965,7 +966,7 @@ function PanelDomainSection() {
 								<SettingRow
 									title={
 										<span className="flex items-center gap-2">
-											<IconWorldWww size={16} stroke={1.5} className="shrink-0 text-icon" />
+											<CfIcon name="globe-pin" size={16} className="shrink-0 text-icon" />
 											{t("domains")}
 										</span>
 									}
@@ -1094,10 +1095,13 @@ export function SettingsPage() {
 		<div className="ppm-page">
 			<PageHeader title={t("settings")} description={t("descSettings")} icon={<IconSettings size={20} />} />
 			<div className="ppm-page-body">
-				{/* coss framed settings: constrained 768px column, one Frame
-				    per group (header + settings rows), save in the frame footer. */}
-				<div className="mx-auto flex w-full max-w-[768px] flex-col gap-[18px]">
-					<form onSubmit={submit} className="flex flex-col gap-[18px]">
+				{/* coss framed settings: full-width 2-column grid, one Frame
+				    per group (header + settings rows), save in the security
+				    frame footer. The form is display:contents so its two
+				    Frames stay direct grid items while the submit flow
+				    remains a single form with a single save button. */}
+				<div className="grid w-full grid-cols-1 items-start gap-[18px] xl:grid-cols-2">
+					<form onSubmit={submit} className="contents">
 						<Frame>
 							<FrameHeader>
 								<FrameTitle className="flex items-center gap-2">

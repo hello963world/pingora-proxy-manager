@@ -13,13 +13,13 @@ import {
 	IconDatabase,
 	IconGauge,
 	IconMemory,
-	IconNetwork,
 } from "@tabler/icons-react";
 import { Card, CardDescription, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "../api/client";
 import type { SystemHistoryPoint, SystemInfo } from "../api/types";
+import { CfIcon } from "../components/CfIcon";
 import { Button, Segmented } from "../components/primitives";
 import { PageHeader } from "../components/ui";
 import { localeMeta, useLocale } from "../context/LocaleContext";
@@ -835,7 +835,7 @@ export function MonitoringPage() {
 					<ChartCard
 						className="col-span-full"
 						title={t("networkTraffic")}
-						icon={<IconNetwork size={18} stroke={1.5} className="shrink-0 text-icon" />}
+						icon={<CfIcon name="product-network" size={18} className="shrink-0 text-icon" />}
 						series={netInSeries}
 						series2={netOutSeries}
 						color2="var(--info)"

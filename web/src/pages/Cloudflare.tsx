@@ -4,7 +4,6 @@ import {
 	IconBolt,
 	IconCheck,
 	IconClock,
-	IconCloud,
 	IconCloudOff,
 	IconDatabase,
 	IconEdit,
@@ -36,6 +35,7 @@ import {
 	type CfZone,
 	type CfZoneSettings,
 } from "../api/client";
+import { CfIcon } from "../components/CfIcon";
 import {
 	Alert,
 	Button,
@@ -106,38 +106,41 @@ function ConnectFrame({ onConnected }: { onConnected: (s: CfStatus) => void }) {
 	};
 
 	return (
-		<div className="mx-auto w-full max-w-[768px]">
-			<Frame>
-				<FrameHeader>
-					<FrameTitle className="flex items-center gap-2">
-						<IconCloud size={18} stroke={1.5} className="shrink-0 text-icon" />
-						{t("cfConnectTitle")}
-					</FrameTitle>
-					<FrameDescription>{t("cfConnectDesc")}</FrameDescription>
-				</FrameHeader>
-				<FramePanel>
-					{error && <Alert>{error}</Alert>}
-					<RowFieldLabel htmlFor="cf-token">{t("cfApiToken")}</RowFieldLabel>
-					<div className="flex items-center gap-2">
-						<Input
-							id="cf-token"
-							type="password"
-							dir="ltr"
-							autoComplete="off"
-							className="flex-1"
-							value={token}
-							onChange={(e) => setToken(e.target.value)}
-							onKeyDown={(e) => {
-								if (e.key === "Enter") void connect();
-							}}
-						/>
-						<Button variant="primary" loading={saving} disabled={saving} onClick={() => void connect()}>
-							{t("cfConnect")}
-						</Button>
+		<Frame>
+			<FrameHeader>
+				<FrameTitle className="flex items-center gap-2">
+					<CfIcon name="cloud" size={18} className="shrink-0 text-icon" />
+					{t("cfConnectTitle")}
+				</FrameTitle>
+			</FrameHeader>
+			<FramePanel>
+				{/* Wide screens: explanation and connect form side by side. */}
+				<div className="grid grid-cols-1 gap-[18px] lg:grid-cols-2">
+					<FrameDescription className="leading-relaxed">{t("cfConnectDesc")}</FrameDescription>
+					<div>
+						{error && <Alert>{error}</Alert>}
+						<RowFieldLabel htmlFor="cf-token">{t("cfApiToken")}</RowFieldLabel>
+						<div className="flex items-center gap-2">
+							<Input
+								id="cf-token"
+								type="password"
+								dir="ltr"
+								autoComplete="off"
+								className="flex-1"
+								value={token}
+								onChange={(e) => setToken(e.target.value)}
+								onKeyDown={(e) => {
+									if (e.key === "Enter") void connect();
+								}}
+							/>
+							<Button variant="primary" loading={saving} disabled={saving} onClick={() => void connect()}>
+								{t("cfConnect")}
+							</Button>
+						</div>
 					</div>
-				</FramePanel>
-			</Frame>
-		</div>
+				</div>
+			</FramePanel>
+		</Frame>
 	);
 }
 
@@ -291,9 +294,9 @@ function DnsTab({ zoneId }: { zoneId: string }) {
 									</TableCell>
 									<TableCell>
 										{r.proxied ? (
-											<IconCloud size={18} stroke={1.5} className="text-icon" aria-label={t("proxied")} />
+											<CfIcon name="cloud" size={18} className="text-icon" aria-label={t("proxied")} />
 										) : (
-											<IconCloudOff size={18} stroke={1.5} className="text-muted-foreground" />
+											<CfIcon name="cloud" size={18} className="text-muted-foreground" />
 										)}
 									</TableCell>
 									<TableCell>
@@ -435,7 +438,7 @@ function DnsRecordForm({
 		<Modal
 			title={
 				<span className="flex items-center gap-2">
-					<IconCloud size={18} stroke={1.5} className="shrink-0 text-icon" />
+					<CfIcon name="product-dns" size={18} className="shrink-0 text-icon" />
 					{`${record ? t("edit") : t("create")} · ${t("cfTabDns")}`}
 				</span>
 			}
@@ -574,7 +577,7 @@ function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 		() => [
 			{
 				title: "cfSslGroup",
-				icon: <IconLock size={18} stroke={1.5} className="shrink-0 text-icon" />,
+				icon: <CfIcon name="product-ssl" size={18} className="shrink-0 text-icon" />,
 				defs: [
 					{
 						key: "ssl",
@@ -613,7 +616,7 @@ function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 			},
 			{
 				title: "cfSecurityGroup",
-				icon: <IconShieldLock size={18} stroke={1.5} className="shrink-0 text-icon" />,
+				icon: <CfIcon name="product-waf" size={18} className="shrink-0 text-icon" />,
 				defs: [
 					{
 						key: "security_level",
@@ -644,7 +647,7 @@ function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 			},
 			{
 				title: "cfSpeedGroup",
-				icon: <IconGauge size={18} stroke={1.5} className="shrink-0 text-icon" />,
+				icon: <CfIcon name="product-speed" size={18} className="shrink-0 text-icon" />,
 				defs: [
 					{
 						key: "cache_level",
@@ -844,14 +847,19 @@ function CacheTab({ zoneId }: { zoneId: string }) {
 			<Frame>
 				<FrameHeader>
 					<FrameTitle className="flex items-center gap-2">
-						<IconTrash size={18} stroke={1.5} className="shrink-0 text-icon" />
+						<CfIcon name="clock-refresh" size={18} className="shrink-0 text-icon" />
 						{t("cfPurgeTitle")}
 					</FrameTitle>
 				</FrameHeader>
 				<FramePanel>
 					<div className="divide-y divide-border">
 						<SettingRow
-							title={<RowTitle icon={<IconTrash {...rowIconProps} />} label={t("cfPurgeEverything")} />}
+							title={
+								<RowTitle
+									icon={<CfIcon name="clock-refresh" size={16} className="shrink-0 text-icon" />}
+									label={t("cfPurgeEverything")}
+								/>
+							}
 						>
 							<Button
 								variant="outline-danger"
@@ -890,7 +898,7 @@ function CacheTab({ zoneId }: { zoneId: string }) {
 			<Frame>
 				<FrameHeader>
 					<FrameTitle className="flex items-center gap-2">
-						<IconDatabase size={18} stroke={1.5} className="shrink-0 text-icon" />
+						<CfIcon name="product-cache" size={18} className="shrink-0 text-icon" />
 						{t("cfCacheSettingsTitle")}
 					</FrameTitle>
 				</FrameHeader>
@@ -1029,7 +1037,7 @@ export function CloudflarePage() {
 			<PageHeader
 				title={t("cloudflare")}
 				description={t("descCloudflare")}
-				icon={<IconCloud size={20} />}
+				icon={<CfIcon name="cloudflare" width={30} height={14} />}
 				actions={
 					connected ? (
 						<>
@@ -1067,7 +1075,7 @@ export function CloudflarePage() {
 					<>
 						<div className="flex flex-wrap items-center gap-3">
 							<span className="flex items-center gap-2 text-[13.5px] font-medium">
-								<IconWorldWww size={16} stroke={1.5} className="shrink-0 text-icon" />
+								<CfIcon name="earth" size={16} className="shrink-0 text-icon" />
 								{t("cfZones")}
 							</span>
 							<div className="w-[240px]">
@@ -1093,7 +1101,7 @@ export function CloudflarePage() {
 											value: "dns",
 											label: (
 												<span className="flex items-center gap-1.5">
-													<IconWorldWww size={16} stroke={1.5} />
+													<CfIcon name="product-dns" size={16} />
 													{t("cfTabDns")}
 												</span>
 											),
@@ -1111,7 +1119,7 @@ export function CloudflarePage() {
 											value: "cache",
 											label: (
 												<span className="flex items-center gap-1.5">
-													<IconDatabase size={16} stroke={1.5} />
+													<CfIcon name="product-cache" size={16} />
 													{t("cfTabCache")}
 												</span>
 											),

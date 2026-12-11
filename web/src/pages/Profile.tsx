@@ -1,4 +1,4 @@
-import { IconCalendar, IconCheck, IconCopy, IconLock, IconShield, IconShieldCheck, IconShieldLock, IconUser, IconUserCircle } from "@tabler/icons-react";
+import { IconCalendar, IconCheck, IconCopy, IconShield, IconShieldCheck, IconUser, IconUserCircle } from "@tabler/icons-react";
 import { useCallback, useEffect, useState } from "react";
 import { sfx } from "../lib/sfx";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -9,6 +9,7 @@ import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { Frame, FrameDescription, FrameFooter, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
 import { api, ApiError } from "../api/client";
 import type { User } from "../api/types";
+import { CfIcon } from "../components/CfIcon";
 import { Alert, Button, Input } from "../components/primitives";
 import { ErrorState, Modal, PageHeader, Spinner } from "../components/ui";
 import { localeMeta, useLocale } from "../context/LocaleContext";
@@ -229,7 +230,7 @@ function ChangePasswordFrame() {
 		<Frame>
 			<FrameHeader>
 				<FrameTitle className="flex items-center gap-2">
-					<IconLock size={18} stroke={1.5} className="shrink-0 text-icon" />
+					<CfIcon name="password-lock" size={18} className="shrink-0 text-icon" />
 					{t("changePassword")}
 				</FrameTitle>
 			</FrameHeader>
@@ -523,7 +524,7 @@ function TwoFactorFrame({ enabled, onChanged }: { enabled: boolean; onChanged: (
 			<FrameHeader className="flex-row flex-wrap items-center justify-between gap-3">
 				<div>
 					<FrameTitle className="flex items-center gap-2">
-						<IconShieldLock size={18} stroke={1.5} className="shrink-0 text-icon" />
+						<CfIcon name="password-lock" size={18} className="shrink-0 text-icon" />
 						{t("twoFactor")}
 					</FrameTitle>
 					<FrameDescription>{t("twoFactorDesc")}</FrameDescription>
@@ -636,7 +637,7 @@ export function ProfilePage() {
 		<div className="ppm-page">
 			<PageHeader title={t("profile")} icon={<IconUserCircle size={20} />} />
 			<div className="ppm-page-body">
-				<div className="mx-auto flex w-full max-w-[768px] flex-col gap-[36px]">
+				<div className="grid w-full grid-cols-1 items-start gap-[18px] xl:grid-cols-2">
 					<div className="flex flex-col gap-[18px]">
 						<SummaryCard user={me} />
 						<PersonalInfoFrame user={me} onSaved={setMe} />

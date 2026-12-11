@@ -1,12 +1,8 @@
 import {
-	IconAccessPoint,
-	IconCertificate,
-	IconCloud,
 	IconDashboard,
 	IconFileText,
 	IconGauge,
 	IconHistory,
-	IconListCheck,
 	IconLogout,
 	IconArrowsExchange,
 	IconRoute,
@@ -44,6 +40,7 @@ import {
 import { api, ApiError, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
 import { AppBackground } from "./components/AppBackground";
+import { CfIcon } from "./components/CfIcon";
 import { Button } from "./components/primitives";
 import { NotificationsBell, SearchPalette } from "./components/HeaderExtras";
 import { FullPageSpinner, GitHubButton, LangSwitch, PageSpinner, ThemeSwitch } from "./components/ui";
@@ -202,14 +199,14 @@ function Shell({
 				{ to: "/hosts/proxy", icon: <IconRoute size={16} />, label: t("proxyHosts") },
 				{ to: "/hosts/redirection", icon: <IconArrowsExchange size={16} />, label: t("redirectionHosts") },
 				{ to: "/hosts/404", icon: <IconFileText size={16} />, label: t("deadHosts") },
-				{ to: "/hosts/streams", icon: <IconAccessPoint size={16} />, label: t("streams") },
+				{ to: "/hosts/streams", icon: <CfIcon name="transmission-lte" size={16} />, label: t("streams") },
 			],
 		},
 		{
 			label: t("navSecurity"),
 			items: [
-				{ to: "/certificates", icon: <IconCertificate size={16} />, label: t("certificates") },
-				{ to: "/access", icon: <IconListCheck size={16} />, label: t("accessLists") },
+				{ to: "/certificates", icon: <CfIcon name="product-ssl" size={16} />, label: t("certificates") },
+				{ to: "/access", icon: <CfIcon name="product-access" size={16} />, label: t("accessLists") },
 			],
 		},
 		{
@@ -219,7 +216,7 @@ function Shell({
 				{ to: "/audit-log", icon: <IconHistory size={16} />, label: t("auditLog") },
 				{ to: "/logs", icon: <IconFileText size={16} />, label: t("logs") },
 				{ to: "/settings", icon: <IconSettings size={16} />, label: t("settings") },
-				{ to: "/cloudflare", icon: <IconCloud size={16} />, label: t("cloudflare") },
+				{ to: "/cloudflare", icon: <CfIcon name="cloud" size={16} />, label: t("cloudflare") },
 			],
 		},
 	];
