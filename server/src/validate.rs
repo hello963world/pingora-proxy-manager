@@ -61,6 +61,69 @@ pub fn forward_host(raw: &str) -> VResult {
     domain_name(host)
 }
 
+/// SSRF guard: is this IP in a range the data plane must never connect to
+/// unless the operator explicitly opted in (`allow_private_upstreams`)?
+/// Covers loopback, RFC1918 private, link-local (including the cloud
+/// metadata address 169.254.169.254), CGNAT shared space, IPv6 ULA and
+/// link-local, and the unspecified addresses.
+pub fn ip_is_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                // 100.64.0.0/10 — CGNAT shared address space (RFC 6598).
+                || (o[0] == 100 && (o[1] & 0xC0) == 0x40)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // fe80::/10 — link-local.
+                || (seg[0] & 0xFFC0) == 0xFE80
+                // fc00::/7 — unique local.
+                || (seg[0] & 0xFE00) == 0xFC00
+        }
+    }
+}
+
+/// Full forward-target check used at validation time (and mirrored at
+/// connect time in the data plane). A literal IP is checked directly; a
+/// DNS name is resolved and rejected when *any* resolved address is
+/// blocked (a name that returns both public and private addresses must
+/// not smuggle the private one through). Unresolvable names pass here —
+/// they fail at connect time, where the same check runs again.
+/// Returns Some(error message) when the target is rejected.
+pub fn forward_target_error(host: &str, allow_private: bool) -> Option<String> {
+    if allow_private {
+        return None;
+    }
+    let host = host.trim();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip_is_blocked(ip) {
+            return Some(format!(
+                "forward_host: {host} is a loopback/private/link-local address; \
+                 enable allow_private_upstreams in settings to permit internal targets"
+            ));
+        }
+        return None;
+    }
+    use std::net::ToSocketAddrs;
+    if let Ok(addrs) = (host, 0u16).to_socket_addrs() {
+        for addr in addrs {
+            if ip_is_blocked(addr.ip()) {
+                return Some(format!(
+                    "forward_host: {host} resolves to a loopback/private/link-local address; \
+                     enable allow_private_upstreams in settings to permit internal targets"
+                ));
+            }
+        }
+    }
+    None
+}
+
 pub fn port(p: u32) -> VResult {
     if (1..=65535).contains(&p) {
         Ok(())
@@ -216,5 +279,47 @@ mod tests {
         assert!(forward_host("::1").is_ok());
         assert!(forward_host("*.example.com").is_err());
         assert!(forward_host("http://x.com").is_err());
+    }
+
+    #[test]
+    fn ssrf_blocked_ranges() {
+        for s in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.3.4",
+            "192.168.1.1",
+            "169.254.169.254",
+            "169.254.0.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::",
+        ] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(ip_is_blocked(ip), "{s} must be blocked");
+        }
+        for s in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!ip_is_blocked(ip), "{s} must be allowed");
+        }
+    }
+
+    #[test]
+    fn forward_target_guard() {
+        // Literal private/metadata addresses are rejected by default...
+        assert!(forward_target_error("169.254.169.254", false).is_some());
+        assert!(forward_target_error("127.0.0.1", false).is_some());
+        assert!(forward_target_error("10.1.2.3", false).is_some());
+        assert!(forward_target_error("::1", false).is_some());
+        // ...and permitted only with the explicit opt-in.
+        assert!(forward_target_error("169.254.169.254", true).is_none());
+        assert!(forward_target_error("127.0.0.1", true).is_none());
+        // Public literals pass.
+        assert!(forward_target_error("8.8.8.8", false).is_none());
+        // "localhost" resolves to loopback on any sane host -> rejected.
+        assert!(forward_target_error("localhost", false).is_some());
+        assert!(forward_target_error("localhost", true).is_none());
     }
 }

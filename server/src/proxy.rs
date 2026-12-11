@@ -65,7 +65,18 @@ const EXPLOIT_PATTERNS: &[&str] = &[
 ];
 
 pub fn is_exploit_uri(uri: &str) -> bool {
-    let decoded = percent_decode(uri).to_lowercase();
+    // Decode up to two levels of percent-encoding before matching, so a
+    // double-encoded payload ("%252e%252e%252f") cannot slip past the
+    // filter as "%2e%2e%2f" (SECURITY-REVIEW #11).
+    let mut decoded = uri.to_string();
+    for _ in 0..2 {
+        let next = percent_decode(&decoded);
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    let decoded = decoded.to_lowercase();
     EXPLOIT_PATTERNS.iter().any(|p| decoded.contains(p))
 }
 
@@ -106,13 +117,42 @@ fn basic_credentials(session: &Session) -> Option<(String, String)> {
 async fn respond(
     session: &mut Session,
     status: StatusCode,
-    headers: &[(&str, String)],
+    headers: &[(&'static str, String)],
 ) -> Result<bool> {
     let mut resp = ResponseHeader::build(status, Some(headers.len()))?;
     for (k, v) in headers {
         resp.insert_header(*k, v.clone())?;
     }
     session.write_response_header(Box::new(resp), true).await?;
+    Ok(true)
+}
+
+/// ACME HTTP-01 challenge decision for the port-80 service (ACME.md
+/// §5): `None` = not a challenge path (route normally), `Some(None)` =
+/// challenge path with an unknown/expired token (404 — the CA must not
+/// be redirected or proxied), `Some(Some(_))` = serve this
+/// key_authorization as text/plain.
+fn acme_challenge_answer(
+    store: &crate::acme::ChallengeStore,
+    path: &str,
+) -> Option<Option<String>> {
+    let token = crate::acme::challenge_token(path)?;
+    Some(store.get(token))
+}
+
+async fn respond_text(
+    session: &mut Session,
+    status: StatusCode,
+    content_type: &str,
+    body: &str,
+) -> Result<bool> {
+    let mut resp = ResponseHeader::build(status, Some(2))?;
+    resp.insert_header("Content-Type", content_type)?;
+    resp.insert_header("Content-Length", body.len().to_string())?;
+    session.write_response_header(Box::new(resp), false).await?;
+    session
+        .write_response_body(Some(bytes::Bytes::copy_from_slice(body.as_bytes())), true)
+        .await?;
     Ok(true)
 }
 
@@ -132,10 +172,78 @@ pub struct Ctx {
     strip_auth: bool,
 }
 
+/// Client-supplied forwarding/identity headers are spoofable and must
+/// never reach the upstream (SECURITY-REVIEW #12). Strip them all, then
+/// set our own values from the actual connection.
+const SPOOFABLE_HEADERS: &[&str] = &[
+    "forwarded",
+    "x-real-ip",
+    "x-client-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+];
+
+fn sanitize_upstream_headers(
+    req: &mut RequestHeader,
+    proto: &str,
+    host: &str,
+    ip: Option<IpAddr>,
+    strip_auth: bool,
+) -> Result<()> {
+    for h in SPOOFABLE_HEADERS {
+        let _ = req.remove_header(*h);
+    }
+    req.insert_header("X-Forwarded-Proto", proto)?;
+    req.insert_header("X-Forwarded-Host", host.to_string())?;
+    if let Some(ip) = ip {
+        req.insert_header("X-Forwarded-For", ip.to_string())?;
+        req.insert_header("X-Real-IP", ip.to_string())?;
+    }
+    if strip_auth {
+        let _ = req.remove_header("authorization");
+    }
+    Ok(())
+}
+
 pub struct ManagerProxy {
     pub snapshot: SharedSnapshot,
     /// true for the TLS-terminating (443) instance, false for port 80.
     pub tls: bool,
+    /// Data dir; the access log lives at <data_dir>/logs/access.log.
+    pub data_dir: PathBuf,
+    /// Live ACME HTTP-01 challenges; consulted on port 80 before any
+    /// routing or redirect (ACME.md §5).
+    pub challenges: Arc<crate::acme::ChallengeStore>,
+}
+
+/// Append one line to <data_dir>/logs/access.log. Simple rotation: once
+/// the file passes 3 MiB it is renamed to access.log.1 (overwritten).
+/// Writes are serialized through a process-wide lock shared by the HTTP
+/// and HTTPS instances. Failures are silent on purpose: logging must
+/// never break proxying.
+fn write_access_log(data_dir: &std::path::Path, line: &str) {
+    use std::io::Write;
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap();
+    let dir = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("access.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 3 * 1024 * 1024 {
+            let _ = std::fs::rename(&path, dir.join("access.log.1"));
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 impl ManagerProxy {
@@ -180,6 +288,22 @@ impl ProxyHttp for ManagerProxy {
         let uri = session.req_header().uri.to_string();
         let path = session.req_header().uri.path().to_string();
         let snap = self.snapshot.read().unwrap().clone();
+
+        // ACME HTTP-01 challenges come before everything else on plain
+        // HTTP (ACME.md §5): the CA arrives over HTTP, a redirect would
+        // fail validation, and a domain mid-issuance usually has no
+        // route yet — routing first would 404 the challenge.
+        if !self.tls {
+            if let Some(answer) = acme_challenge_answer(&self.challenges, &path) {
+                return match answer {
+                    Some(key_authorization) => {
+                        respond_text(session, StatusCode::OK, "text/plain", &key_authorization)
+                            .await
+                    }
+                    None => respond(session, StatusCode::NOT_FOUND, &[]).await,
+                };
+            }
+        }
 
         // Redirection hosts.
         if let Some(redir) = snap.redirection_host_for(&host) {
@@ -265,6 +389,18 @@ impl ProxyHttp for ManagerProxy {
             .upstream
             .clone()
             .ok_or_else(|| Error::new_str("no route resolved"))?;
+        // SSRF guard at connect time (SECURITY-REVIEW #6): re-check the
+        // target against the live snapshot's opt-in on every new
+        // connection, so a DNS name that has started resolving to a
+        // loopback/private/link-local address since validation is still
+        // refused (the API validates at write time as well).
+        let allow_private = self.snapshot.read().unwrap().allow_private_upstreams;
+        if !allow_private {
+            if let Some(msg) = crate::validate::forward_target_error(&host, false) {
+                log::warn!("refusing upstream connection: {msg}");
+                return Err(Error::new_str("upstream target blocked by SSRF guard"));
+            }
+        }
         let use_tls = scheme == "https";
         let sni = if use_tls { host.clone() } else { String::new() };
         let mut peer = Box::new(HttpPeer::new(format!("{host}:{port}"), use_tls, sni));
@@ -283,18 +419,13 @@ impl ProxyHttp for ManagerProxy {
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        upstream_request.insert_header(
-            "X-Forwarded-Proto",
+        sanitize_upstream_headers(
+            upstream_request,
             if self.tls { "https" } else { "http" },
-        )?;
-        upstream_request.insert_header("X-Forwarded-Host", request_host(session))?;
-        if let Some(ip) = client_ip(session) {
-            upstream_request.insert_header("X-Forwarded-For", ip.to_string())?;
-        }
-        if ctx.strip_auth {
-            let _ = upstream_request.remove_header("authorization");
-        }
-        Ok(())
+            &request_host(session),
+            client_ip(session),
+            ctx.strip_auth,
+        )
     }
 
     async fn response_filter(
@@ -311,6 +442,35 @@ impl ProxyHttp for ManagerProxy {
         }
         Ok(())
     }
+
+    async fn logging(
+        &self,
+        session: &mut Session,
+        _e: Option<&Error>,
+        _ctx: &mut Self::CTX,
+    ) {
+        let host = request_host(session);
+        let method = session.req_header().method.to_string();
+        let uri = session.req_header().uri.to_string();
+        let status = session
+            .response_written()
+            .map(|r| r.status.as_u16())
+            .unwrap_or(0);
+        let ip = client_ip(session)
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        let line = format!(
+            "ts={} host={} ip={} method={} uri={} status={} tls={}\n",
+            crate::auth::now_unix(),
+            host,
+            ip,
+            method,
+            uri,
+            status,
+            self.tls
+        );
+        write_access_log(&self.data_dir, &line);
+    }
 }
 
 /// Dynamic per-SNI certificate store: resolves the certificate id for the
@@ -318,10 +478,22 @@ impl ProxyHttp for ManagerProxy {
 /// caches the parsed chain. Follows the proven BoringSSL callback pattern:
 /// the servername is copied into an owned String before the SslRef is
 /// mutated, and chain certificates go through add_chain_cert.
+/// A cached certificate plus the on-disk modification times it was
+/// loaded from. The cache entry is only reused while both files keep
+/// those mtimes; a replaced or deleted certificate is picked up on the
+/// next handshake instead of being served until restart
+/// (SECURITY-REVIEW #10).
+struct CachedCert {
+    chain: Vec<X509>,
+    key: PKey<Private>,
+    crt_mtime: Option<std::time::SystemTime>,
+    key_mtime: Option<std::time::SystemTime>,
+}
+
 pub struct DynamicCertStore {
     pub snapshot: SharedSnapshot,
     pub data_dir: PathBuf,
-    cache: Mutex<HashMap<i64, (Vec<X509>, PKey<Private>)>>,
+    cache: Mutex<HashMap<i64, CachedCert>>,
 }
 
 impl DynamicCertStore {
@@ -334,21 +506,44 @@ impl DynamicCertStore {
     }
 
     fn load(&self, id: i64) -> Option<(Vec<X509>, PKey<Private>)> {
-        if let Some(hit) = self.cache.lock().unwrap().get(&id) {
-            // Clone of X509/PKey is refcounted in the boring backend.
-            return Some((hit.0.clone(), hit.1.clone()));
+        let crt_path = self.data_dir.join(format!("certs/{id}.crt"));
+        let key_path = self.data_dir.join(format!("certs/{id}.key"));
+        let crt_mtime = std::fs::metadata(&crt_path)
+            .and_then(|m| m.modified())
+            .ok();
+        let key_mtime = std::fs::metadata(&key_path)
+            .and_then(|m| m.modified())
+            .ok();
+        if crt_mtime.is_none() || key_mtime.is_none() {
+            // Files gone (certificate deleted): drop any stale entry.
+            self.cache.lock().unwrap().remove(&id);
+            return None;
         }
-        let crt = std::fs::read(self.data_dir.join(format!("certs/{id}.crt"))).ok()?;
-        let key = std::fs::read(self.data_dir.join(format!("certs/{id}.key"))).ok()?;
+        {
+            let cache = self.cache.lock().unwrap();
+            if let Some(hit) = cache.get(&id) {
+                if hit.crt_mtime == crt_mtime && hit.key_mtime == key_mtime {
+                    // Clone of X509/PKey is refcounted in the boring backend.
+                    return Some((hit.chain.clone(), hit.key.clone()));
+                }
+            }
+        }
+        let crt = std::fs::read(&crt_path).ok()?;
+        let key = std::fs::read(&key_path).ok()?;
         let chain = X509::stack_from_pem(&crt).ok()?;
         if chain.is_empty() {
             return None;
         }
         let pkey = PKey::private_key_from_pem(&key).ok()?;
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(id, (chain.clone(), pkey.clone()));
+        self.cache.lock().unwrap().insert(
+            id,
+            CachedCert {
+                chain: chain.clone(),
+                key: pkey.clone(),
+                crt_mtime,
+                key_mtime,
+            },
+        );
         Some((chain, pkey))
     }
 }
@@ -447,6 +642,31 @@ mod tests {
     }
 
     #[test]
+    fn acme_challenge_answer_decision() {
+        let store = crate::acme::ChallengeStore::new();
+        store.insert("tok123", "tok123.thumbprint");
+        // Registered token -> serve its key authorization.
+        assert_eq!(
+            acme_challenge_answer(&store, "/.well-known/acme-challenge/tok123"),
+            Some(Some("tok123.thumbprint".to_string()))
+        );
+        // Challenge-shaped path, unknown token -> 404 decision.
+        assert_eq!(
+            acme_challenge_answer(&store, "/.well-known/acme-challenge/nope"),
+            Some(None)
+        );
+        // Anything else is not a challenge at all (routes normally) —
+        // including nested/empty token shapes.
+        assert_eq!(acme_challenge_answer(&store, "/index.html"), None);
+        assert_eq!(acme_challenge_answer(&store, "/.well-known/acme-challenge/"), None);
+        assert_eq!(
+            acme_challenge_answer(&store, "/.well-known/acme-challenge/a/b"),
+            None
+        );
+        assert_eq!(acme_challenge_answer(&store, "/.well-known/other/tok123"), None);
+    }
+
+    #[test]
     fn exploit_detection() {
         assert!(is_exploit_uri("/../etc/passwd"));
         assert!(is_exploit_uri("/%2e%2e/etc/passwd"));
@@ -454,6 +674,86 @@ mod tests {
         assert!(is_exploit_uri("/search?q=1 union select * from users"));
         assert!(!is_exploit_uri("/normal/path?x=1"));
         assert!(!is_exploit_uri("/script.js"));
+    }
+
+    #[test]
+    fn exploit_detection_double_encoded() {
+        // SECURITY-REVIEW #11: double percent-encoding must not bypass.
+        assert!(is_exploit_uri("/%252e%252e%252fetc/passwd"));
+        assert!(is_exploit_uri("/%252e%252e/etc/passwd"));
+        assert!(is_exploit_uri("/foo/%252eenv"));
+        assert!(!is_exploit_uri("/normal/%41%42"));
+    }
+
+    #[test]
+    fn upstream_headers_are_sanitized() {
+        // SECURITY-REVIEW #12: spoofed identity headers are stripped and
+        // replaced with values from the real connection.
+        let mut req = RequestHeader::build(http::Method::GET, b"/", None).unwrap();
+        req.insert_header("X-Real-IP", "6.6.6.6").unwrap();
+        req.insert_header("Forwarded", "for=6.6.6.6").unwrap();
+        req.insert_header("X-Forwarded-For", "6.6.6.6").unwrap();
+        req.insert_header("X-Forwarded-Port", "9999").unwrap();
+        req.insert_header("Authorization", "Basic abc").unwrap();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        sanitize_upstream_headers(&mut req, "https", "app.example.com", Some(ip), true)
+            .unwrap();
+        let get = |n: &str| {
+            req.headers
+                .get(n)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        };
+        assert_eq!(get("x-real-ip"), Some("203.0.113.7".to_string()));
+        assert_eq!(get("x-forwarded-for"), Some("203.0.113.7".to_string()));
+        assert_eq!(get("x-forwarded-proto"), Some("https".to_string()));
+        assert_eq!(get("x-forwarded-host"), Some("app.example.com".to_string()));
+        assert_eq!(get("forwarded"), None);
+        assert_eq!(get("x-forwarded-port"), None);
+        assert_eq!(get("authorization"), None, "strip_auth must drop it");
+    }
+
+    #[test]
+    fn cert_cache_invalidates_on_file_change() {
+        // SECURITY-REVIEW #10: replacing the cert files on disk must be
+        // picked up without a restart; deleting them must evict.
+        use crate::fixtures::{CERT_A, CERT_B, KEY_A, KEY_B};
+        let dir = std::env::temp_dir().join(format!(
+            "ppm-certcache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("certs")).unwrap();
+        let crt = dir.join("certs/3.crt");
+        let key = dir.join("certs/3.key");
+        std::fs::write(&crt, CERT_A).unwrap();
+        std::fs::write(&key, KEY_A).unwrap();
+
+        let snap: SharedSnapshot = Arc::new(RwLock::new(Snapshot::default()));
+        let store = DynamicCertStore::new(snap, dir.clone());
+        let leaf_der = |s: &DynamicCertStore| {
+            let (chain, _) = s.load(3).expect("cert must load");
+            chain[0].to_der().unwrap()
+        };
+        let der_a = leaf_der(&store);
+        // Second load is a cache hit with identical output.
+        assert_eq!(leaf_der(&store), der_a);
+
+        // Replace the pair and force a distinct mtime.
+        std::fs::write(&crt, CERT_B).unwrap();
+        std::fs::write(&key, KEY_B).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        for p in [&crt, &key] {
+            std::fs::File::open(p).unwrap().set_modified(later).unwrap();
+        }
+        let der_b = leaf_der(&store);
+        assert_ne!(der_a, der_b, "replaced certificate must be reloaded");
+
+        // Deleting the files evicts the entry.
+        std::fs::remove_file(&crt).unwrap();
+        std::fs::remove_file(&key).unwrap();
+        assert!(store.load(3).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

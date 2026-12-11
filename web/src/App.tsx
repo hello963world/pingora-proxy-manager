@@ -13,7 +13,7 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { api, ApiError, getToken, setToken } from "./api/client";
-import { Spinner } from "./components/ui";
+import { LangSwitch, Spinner, ThemeSwitch } from "./components/ui";
 import { useLocale } from "./context/LocaleContext";
 import { LoginPage, SetupPage } from "./pages/Auth";
 import { DashboardPage } from "./pages/Dashboard";
@@ -64,7 +64,7 @@ function NavItem({ to, icon, label }: { to: string; icon: ReactNode; label: stri
 }
 
 function Layout({ children }: { children: ReactNode }) {
-	const { t, lang, setLang } = useLocale();
+	const { t } = useLocale();
 	const navigate = useNavigate();
 	const logout = () => {
 		setToken(null);
@@ -73,7 +73,10 @@ function Layout({ children }: { children: ReactNode }) {
 	return (
 		<div className="ppm-shell">
 			<aside className="ppm-sidebar">
-				<div className="ppm-brand">{t("appName")}</div>
+				<div className="ppm-brand">
+					<img className="ppm-logo" src="/logo.svg" alt="" width="36" height="36" />
+					<span>{t("appName")}</span>
+				</div>
 				<nav className="ppm-nav">
 					<NavItem to="/" icon={<IconDashboard size={21} />} label={t("dashboard")} />
 					<NavItem to="/hosts/proxy" icon={<IconRoute size={21} />} label={t("proxyHosts")} />
@@ -88,15 +91,8 @@ function Layout({ children }: { children: ReactNode }) {
 					<NavItem to="/settings" icon={<IconSettings size={21} />} label={t("settings")} />
 				</nav>
 				<div className="ppm-sidebar-foot">
-					<select
-						className="form-select"
-						aria-label={t("language")}
-						value={lang}
-						onChange={(e) => setLang(e.target.value as "fa" | "en")}
-					>
-						<option value="fa">فارسی</option>
-						<option value="en">English</option>
-					</select>
+					<LangSwitch />
+					<ThemeSwitch />
 					<button type="button" className="btn btn-ghost-danger w-100" onClick={logout}>
 						<IconLogout size={18} /> {t("logout")}
 					</button>
@@ -112,6 +108,7 @@ function NotFoundPage() {
 	const { t } = useLocale();
 	return (
 		<div className="ppm-state ppm-notfound">
+			<img className="ppm-logo-lg" src="/logo.svg" alt="" width="54" height="54" />
 			<div className="ppm-notfound-code" dir="ltr">
 				404
 			</div>

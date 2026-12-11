@@ -40,6 +40,37 @@ pub struct Store {
     pub data_dir: PathBuf,
 }
 
+/// One row of the ACME work queue (issuance / renewal requests).
+#[derive(Debug, Clone)]
+pub struct AcmeRequest {
+    pub id: i64,
+    pub certificate_id: i64,
+    pub action: String,
+    /// queued | processing | retry | done | failed
+    pub status: String,
+    pub detail: String,
+    pub attempts: i64,
+    pub next_attempt_at: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl AcmeRequest {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "id": self.id,
+            "certificate_id": self.certificate_id,
+            "action": self.action,
+            "status": self.status,
+            "detail": self.detail,
+            "attempts": self.attempts,
+            "next_attempt_at": self.next_attempt_at,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        })
+    }
+}
+
 pub struct UserRow {
     pub id: i64,
     pub email: String,
@@ -71,7 +102,7 @@ CREATE TABLE IF NOT EXISTS users (
     email TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL DEFAULT '',
     password_hash TEXT NOT NULL,
-    roles TEXT NOT NULL DEFAULT '[\"admin\"]',
+    roles TEXT NOT NULL DEFAULT '[\"user\"]',
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0
@@ -91,14 +122,39 @@ CREATE TABLE IF NOT EXISTS audit_log (
     created_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS acme_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    certificate_id INTEGER NOT NULL,
+    action TEXT NOT NULL DEFAULT 'renew',
+    status TEXT NOT NULL DEFAULT 'queued',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
 ";
 
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Store, String> {
         std::fs::create_dir_all(data_dir.join("certs")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(data_dir.join("logs")).map_err(|e| e.to_string())?;
         let conn = Connection::open(data_dir.join("database.sqlite"))
             .map_err(|e| e.to_string())?;
         conn.execute_batch(MIGRATION).map_err(|e| e.to_string())?;
+        // Columns added after the original acme_requests CREATE TABLE;
+        // CREATE TABLE IF NOT EXISTS never alters an existing table, so
+        // upgrade in place (idempotent via the pragma check).
+        ensure_column(
+            &conn,
+            "acme_requests",
+            "attempts",
+            "ALTER TABLE acme_requests ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "acme_requests",
+            "next_attempt_at",
+            "ALTER TABLE acme_requests ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0",
+        )?;
         Ok(Store {
             conn: Mutex::new(conn),
             data_dir: data_dir.to_path_buf(),
@@ -215,6 +271,40 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
             .map_err(|e| e.to_string())
+    }
+
+    /// Atomically create the very first user (setup). The emptiness check
+    /// and the insert happen under a single lock acquisition, so two
+    /// concurrent setup calls cannot both succeed (SECURITY-REVIEW #7).
+    /// Returns Ok(None) when a user already exists.
+    pub fn create_first_user(
+        &self,
+        email: &str,
+        name: &str,
+        password_hash: &str,
+        roles: &[String],
+    ) -> Result<Option<i64>, String> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if count > 0 {
+            return Ok(None);
+        }
+        let now = now_unix();
+        conn.execute(
+            "INSERT INTO users (email, name, password_hash, roles, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            params![
+                email,
+                name,
+                password_hash,
+                serde_json::to_string(roles).unwrap(),
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Some(conn.last_insert_rowid()))
     }
 
     pub fn create_user(
@@ -419,6 +509,174 @@ impl Store {
         Ok(())
     }
 
+    // ---- ACME request queue ----
+
+    /// Record an ACME work request (e.g. a renewal) for immediate
+    /// processing by the ACME worker (see acme.rs).
+    pub fn acme_enqueue(
+        &self,
+        certificate_id: i64,
+        action: &str,
+        detail: &str,
+    ) -> Result<i64, String> {
+        self.acme_enqueue_at(certificate_id, action, detail, 0)
+    }
+
+    /// Same as `acme_enqueue`, but the request only becomes claimable at
+    /// `next_attempt_at` (used by the renewal scheduler for its jitter).
+    pub fn acme_enqueue_at(
+        &self,
+        certificate_id: i64,
+        action: &str,
+        detail: &str,
+        next_attempt_at: i64,
+    ) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_unix();
+        conn.execute(
+            "INSERT INTO acme_requests (certificate_id, action, status, detail, attempts, next_attempt_at, created_at, updated_at)
+             VALUES (?1, ?2, 'queued', ?3, 0, ?4, ?5, ?5)",
+            params![certificate_id, action, detail, next_attempt_at, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Claim the oldest due request: a fresh `queued` row whose scheduled
+    /// time has arrived, or a `retry` row whose backoff has elapsed. The
+    /// row is flipped to `processing` and its attempt counter incremented
+    /// in the same lock hold, so a second worker could never double-claim
+    /// (there is exactly one worker by design; this keeps it that way).
+    pub fn acme_claim_next(&self, now: i64) -> Result<Option<AcmeRequest>, String> {
+        let conn = self.conn.lock().unwrap();
+        let found = conn.query_row(
+            "SELECT id FROM acme_requests
+             WHERE (status = 'queued' OR status = 'retry') AND next_attempt_at <= ?1
+             ORDER BY id LIMIT 1",
+            params![now],
+            |r| r.get::<_, i64>(0),
+        );
+        let id = match found {
+            Ok(id) => id,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        conn.execute(
+            "UPDATE acme_requests
+             SET status = 'processing', attempts = attempts + 1, updated_at = ?2
+             WHERE id = ?1",
+            params![id, now],
+        )
+        .map_err(|e| e.to_string())?;
+        self.acme_get_locked(&conn, id)
+    }
+
+    fn acme_get_locked(
+        &self,
+        conn: &Connection,
+        id: i64,
+    ) -> Result<Option<AcmeRequest>, String> {
+        let r = conn.query_row(
+            "SELECT id, certificate_id, action, status, detail, attempts, next_attempt_at, created_at, updated_at
+             FROM acme_requests WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(AcmeRequest {
+                    id: r.get(0)?,
+                    certificate_id: r.get(1)?,
+                    action: r.get(2)?,
+                    status: r.get(3)?,
+                    detail: r.get(4)?,
+                    attempts: r.get(5)?,
+                    next_attempt_at: r.get(6)?,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            },
+        );
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn acme_get(&self, id: i64) -> Result<Option<AcmeRequest>, String> {
+        let conn = self.conn.lock().unwrap();
+        self.acme_get_locked(&conn, id)
+    }
+
+    /// Set a request's status/detail and (for retries) its next due time.
+    pub fn acme_set(
+        &self,
+        id: i64,
+        status: &str,
+        detail: &str,
+        next_attempt_at: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE acme_requests SET status = ?2, detail = ?3, next_attempt_at = ?4, updated_at = ?5
+             WHERE id = ?1",
+            params![id, status, detail, next_attempt_at, now_unix()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// True while any request for this certificate is still in flight
+    /// (queued, processing or awaiting retry) — the renewal scheduler
+    /// uses this to avoid stacking duplicates.
+    pub fn acme_has_active(&self, certificate_id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM acme_requests
+                 WHERE certificate_id = ?1 AND status IN ('queued', 'processing', 'retry')",
+                params![certificate_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    /// Request counts grouped by status, for the health endpoint.
+    pub fn acme_status_counts(&self) -> Result<Vec<(String, i64)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT status, COUNT(*) FROM acme_requests GROUP BY status")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn acme_latest(&self, certificate_id: i64) -> Result<Option<Value>, String> {
+        match self.acme_latest_row(certificate_id)? {
+            Some(r) => Ok(Some(r.to_json())),
+            None => Ok(None),
+        }
+    }
+
+    pub fn acme_latest_row(&self, certificate_id: i64) -> Result<Option<AcmeRequest>, String> {
+        let conn = self.conn.lock().unwrap();
+        let id = conn.query_row(
+            "SELECT id FROM acme_requests WHERE certificate_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![certificate_id],
+            |r| r.get::<_, i64>(0),
+        );
+        match id {
+            Ok(id) => self.acme_get_locked(&conn, id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     // ---- snapshot ----
 
     fn docs_as<T: serde::de::DeserializeOwned>(&self, kind: Kind) -> Vec<T> {
@@ -430,24 +688,83 @@ impl Store {
     }
 
     pub fn build_snapshot(&self) -> Snapshot {
+        // The SSRF opt-in travels inside the snapshot so the data plane
+        // (which only ever sees this document) enforces the same setting
+        // as the API. Missing/invalid setting -> false (deny by default).
+        let allow_private = self
+            .settings_get()
+            .ok()
+            .and_then(|s| s["allow_private_upstreams"].as_bool())
+            .unwrap_or(false);
         Snapshot {
             proxy_hosts: self.docs_as(Kind::ProxyHosts),
             redirection_hosts: self.docs_as(Kind::RedirectionHosts),
             dead_hosts: self.docs_as(Kind::DeadHosts),
             certificates: self.docs_as(Kind::Certificates),
             access_lists: self.docs_as(Kind::AccessLists),
+            allow_private_upstreams: allow_private,
         }
     }
 
     /// Regenerate /data/snapshot.json atomically (tmp file + rename).
+    /// The document carries access-list bcrypt hashes, so it is written
+    /// with mode 600 (SECURITY-REVIEW #14).
     pub fn write_snapshot(&self) -> Result<(), String> {
         let snap = self.build_snapshot();
         let body = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
         let tmp = self.data_dir.join("snapshot.json.tmp");
-        std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+        write_file_0600(&tmp, body.as_bytes())?;
         std::fs::rename(&tmp, self.data_dir.join("snapshot.json"))
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+/// Add `column` to `table` via `ddl` unless it already exists
+/// (checked through PRAGMA table_info). Used for post-hoc schema growth
+/// on tables created by earlier phases.
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| e.to_string())?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    for col in cols {
+        if col.map_err(|e| e.to_string())? == column {
+            return Ok(());
+        }
+    }
+    conn.execute(ddl, []).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Write `bytes` to `path` with owner-only permissions from the moment of
+/// creation (mode 0600 via OpenOptions, never create-then-chmod — the
+/// create-first window would briefly expose secrets; SECURITY-REVIEW #9).
+/// The mode is also re-asserted afterwards so a pre-existing file with
+/// wider permissions gets normalized.
+pub fn write_file_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        drop(f);
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes).map_err(|e| e.to_string())
     }
 }
 
@@ -469,11 +786,71 @@ pub fn load_or_create_jwt_secret(data_dir: &Path) -> Result<String, String> {
     }
     use base64::Engine;
     let secret = base64::engine::general_purpose::STANDARD.encode(&buf);
-    std::fs::write(&path, &secret).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    // Created with mode 0600 from the start (SECURITY-REVIEW #9).
+    write_file_0600(&path, secret.as_bytes())?;
     Ok(secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(tag: &str) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ppm-store-test-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (Store::open(&dir).unwrap(), dir)
+    }
+
+    #[test]
+    fn first_user_creation_is_atomic() {
+        // SECURITY-REVIEW #7: only the first setup call may succeed.
+        let (store, dir) = temp_store("first-user");
+        let first = store
+            .create_first_user("a@b.com", "A", "hash", &["admin".to_string()])
+            .unwrap();
+        assert!(first.is_some());
+        let second = store
+            .create_first_user("c@d.com", "C", "hash", &["admin".to_string()])
+            .unwrap();
+        assert_eq!(second, None, "second setup must be refused");
+        assert_eq!(store.user_count().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_are_created_0600() {
+        // SECURITY-REVIEW #9: jwt.secret must be 0600 from creation.
+        use std::os::unix::fs::PermissionsExt;
+        let (_store, dir) = temp_store("secret-mode");
+        let secret = load_or_create_jwt_secret(&dir).unwrap();
+        assert!(secret.len() >= 36);
+        let mode = std::fs::metadata(dir.join("jwt.secret"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "jwt.secret mode was {mode:o}");
+        // write_file_0600 itself, on a fresh path.
+        let p = dir.join("plain.secret");
+        write_file_0600(&p, b"x").unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_carries_ssrf_opt_in() {
+        let (store, dir) = temp_store("snapshot-flag");
+        assert!(!store.build_snapshot().allow_private_upstreams);
+        store
+            .settings_put(&serde_json::json!({ "allow_private_upstreams": true }))
+            .unwrap();
+        assert!(store.build_snapshot().allow_private_upstreams);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

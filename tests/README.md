@@ -24,7 +24,7 @@ test server never builds):
 BASE=13.62.45.102 ./tests/integration.sh
 ```
 
-### Scenarios (10)
+### Scenarios (13)
 
 1. Health endpoint returns 200
 2. Setup creates the first admin (idempotent: already-done is accepted)
@@ -35,7 +35,15 @@ BASE=13.62.45.102 ./tests/integration.sh
 7. HTTP redirects to HTTPS for a known host
 8. Access list denying the client IP returns 403
 9. Disabled proxy host returns 404 or 503
-10. Cleanup deletes everything the script created
+10. Certificate actions on a letsencrypt cert: renew queues an ACME
+    request (200, `status: "queued"`), validate is 422 and download is
+    404 while no certificate file exists, test-http returns a report
+11. Certificate actions on a custom cert (embedded self-signed fixture):
+    validate parses the PEM and persists `expires_at` from the
+    certificate itself, renew is 409, download returns the PEM
+12. Access-log endpoints: global log, per-host log (both shapes), 404
+    for an unknown host id, 400 for an invalid `source`
+13. Cleanup deletes everything the script created
 
 ### Configuration (env)
 
@@ -47,32 +55,60 @@ BASE=13.62.45.102 ./tests/integration.sh
 | `TEST_HOST` / `DENY_HOST` | `ppm-test.local` / `ppm-deny.local` | Virtual hosts created by the script |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | throwaway test values | First-admin credentials for a fresh instance |
 | `UPSTREAM_HOST` / `UPSTREAM_PORT` | `127.0.0.1` / `81` | Proxy target, addressed container-internally (defaults to the admin service itself) |
+| `*_PATH` (`HEALTH_PATH`, `PROXY_HOSTS_PATH`, `CERTIFICATES_PATH`, `LOGS_PATH`, ...) | `/api/...` | API route overrides, one per resource; defaults match the verified contract below |
 
-## Registered assumptions (infra track)
+## API contract (verified against server/src/api.rs, 2026-12-11)
 
-These assumptions are owned by the infrastructure track and must be checked
-against the API track's final contract before the first real run; every one
-of them is a single default in `integration.sh` or in the `Dockerfile`, not
-spread through the code:
+The script's defaults were reconciled line-by-line with the backend on
+2026-12-11; this section is the contract as implemented, not assumed:
 
-1. **Health endpoint**: `GET /api/health` on the admin port returns HTTP 200
-   when the service is healthy. The Dockerfile `HEALTHCHECK` depends on this
-   exact path.
+1. **Health endpoint**: `GET /api/health` on the admin port, no auth,
+   returns 200 `{"status": "ok", "version": ...}`. The Dockerfile
+   `HEALTHCHECK` depends on this exact path. (The crane-assembled image
+   built by `deploy/build-image.sh` has no curl and therefore no
+   HEALTHCHECK; `deploy/deploy-test.sh` polls this endpoint from the
+   host instead.)
 2. **API paths and shapes** used by the script:
-   - `POST /api/setup` with `{name, email, password}` creates the first admin
-   - `POST /api/tokens` with `{identity, secret}` returns `{token}`
+   - `POST /api/setup` with `{name, email, password}` creates the first
+     admin (409 once an admin exists)
+   - `POST /api/auth/login` with `{email, password}` returns `{token}`
    - `POST /api/proxy-hosts` creates a host and returns its `id`;
-     `POST /api/proxy-hosts/{id}/disable` disables it;
-     `DELETE /api/proxy-hosts/{id}` removes it
-   - `POST /api/access-lists` with `clients: [{address, directive}]` creates
-     an access list and returns its `id`; a host references it via
-     `access_list_id`; `DELETE /api/access-lists/{id}` removes it
-3. **Binary name**: the server crate produces a binary named
+     `POST /api/proxy-hosts/{id}/toggle` flips `enabled` (there is no
+     `/disable` route); `DELETE /api/proxy-hosts/{id}` removes it
+   - `POST /api/access-lists` with `clients: [{address, directive}]` and
+     `auth_items: [{username, password}]` creates an access list and
+     returns its `id`; a host references it via `access_list_id`;
+     `DELETE /api/access-lists/{id}` removes it
+   - Certificates: `POST /api/certificates` with
+     `{domain_names, provider: "letsencrypt"|"custom", auto_renew}`;
+     custom uploads pass the PEM pair as `cert_pem` / `key_pem`
+     (upload-only fields, never returned by GET). Actions:
+     `POST /api/certificates/{id}/renew` (letsencrypt: 200
+     `{"status": "queued", "acme_request_id": ...}` — the ACME client
+     phase has not landed, nothing is re-issued yet; custom: 409),
+     `POST /api/certificates/{id}/validate` (parses
+     `/data/certs/<id>.crt`; 422 when no file exists; on success returns
+     the inspection report and persists `expires_at` parsed from the
+     certificate), `POST /api/certificates/{id}/test-http` (200 with a
+     per-domain port-80 probe report), `GET|POST
+     /api/certificates/{id}/download` (200 with the stored PEM pair;
+     404 when no file exists)
+   - Access logs: `GET /api/logs?source=global|<proxy-host-id>&limit=n`
+     and `GET /api/proxy-hosts/{id}/logs?limit=n` return
+     `{"lines": [...]}` tailed from `/data/logs/access.log` (written by
+     the data plane; a missing file reads as an empty list). An invalid
+     `source` is 400, an unknown host id is 404.
+3. **Data-plane redirect rule** (server/src/proxy.rs): on plain HTTP a
+   host redirects to HTTPS only when `ssl_forced` is set or a
+   certificate is attached; otherwise it is proxied over HTTP. Scenario
+   4 therefore creates its host with `ssl_forced: true` so scenario 7
+   can assert the redirect.
+4. **Binary name**: the server crate produces a binary named
    `pingora-proxy-manager` (the Dockerfile copies exactly that artifact).
-4. **Frontend build output**: `npm run build` in `web/` emits static files
+5. **Frontend build output**: `npm run build` in `web/` emits static files
    into `web/dist`, which the image serves from `/app/frontend`
    (`PPM_WEB_DIR`).
-5. **Volume ownership**: the runtime image runs as uid 10001; the host
+6. **Volume ownership**: the runtime image runs as uid 10001; the host
    directories `./data` and `./letsencrypt` must be writable by that uid
    (see the header of `docker-compose.yml` for the fallback).
 

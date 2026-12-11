@@ -9,15 +9,28 @@ async-trait = "0.1"
 http = "1"
 log = "0.4"
 env_logger = "0.11"
-axum = "0.7"
-tokio = { version = "1", features = ["full"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+axum = "0.8"
+tokio = { version = "1.54", features = ["full"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-jsonwebtoken = "9"
-bcrypt = "0.15"
-base64 = "0.22"
+# jsonwebtoken 12 ships no default crypto provider; rust_crypto selects the
+# pure-Rust one (exactly one provider feature must be enabled).
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+bcrypt = "0.19"
+# ACME client (Let's Encrypt issuance/renewal, see ACME.md): pinned exact
+# per the phase-1 design contract (R5: version lock is mandatory). Default
+# features (aws-lc-rs + hyper-rustls) — outbound to the CA only; the data
+# plane's inbound TLS stays on Pingora's BoringSSL.
+instant-acme = { version = "=0.8.6", features = ["rcgen"] }
+base64 = "0.23"
 bytes = "1"
 
 [profile.release]
 opt-level = 2
+
+[dev-dependencies]
+# Test-only: terminate TLS for the in-process mock ACME CA (the real
+# client's connector is https-only, so a plain-HTTP mock cannot work).
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
+tokio-rustls = "0.26"

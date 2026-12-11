@@ -36,22 +36,16 @@ pub fn issue_token(secret: &str, user_id: i64, email: &str) -> Result<String, St
         email: email.to_string(),
         exp: now_unix() + TOKEN_TTL_SECS,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|e| e.to_string())
+    // jsonwebtoken 12: key constructors are fallible (return Result).
+    let key = EncodingKey::from_secret(secret.as_bytes()).map_err(|e| e.to_string())?;
+    encode(&Header::default(), &claims, &key).map_err(|e| e.to_string())
 }
 
 pub fn verify_token(secret: &str, token: &str) -> Result<Claims, String> {
-    decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map(|d| d.claims)
-    .map_err(|e| e.to_string())
+    let key = DecodingKey::from_secret(secret.as_bytes()).map_err(|e| e.to_string())?;
+    decode::<Claims>(token, &key, &Validation::default())
+        .map(|d| d.claims)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

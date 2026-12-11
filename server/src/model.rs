@@ -19,14 +19,20 @@ pub struct ProxyHost {
     pub forward_host: String,
     pub forward_port: u16,
     pub certificate_id: Option<i64>,
+    #[serde(default)]
     pub ssl_forced: bool,
+    #[serde(default)]
     pub http2_support: bool,
+    #[serde(default)]
     pub hsts_enabled: bool,
+    #[serde(default)]
     pub block_exploits: bool,
+    #[serde(default)]
     pub websocket_support: bool,
     pub access_list_id: Option<i64>,
     #[serde(default)]
     pub locations: Vec<Location>,
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub created_at: i64,
@@ -41,9 +47,12 @@ pub struct RedirectionHost {
     pub forward_scheme: String,
     pub forward_domain: String,
     pub status_code: u16,
+    #[serde(default)]
     pub preserve_path: bool,
     pub certificate_id: Option<i64>,
+    #[serde(default)]
     pub ssl_forced: bool,
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub created_at: i64,
@@ -56,7 +65,9 @@ pub struct DeadHost {
     pub id: i64,
     pub domain_names: Vec<String>,
     pub certificate_id: Option<i64>,
+    #[serde(default)]
     pub ssl_forced: bool,
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub created_at: i64,
@@ -66,6 +77,11 @@ pub struct DeadHost {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stream {
+    /// Assigned by the store on insert. Create requests from the panel do
+    /// not carry an id (track T observation: deserialization failed with
+    /// "missing field `id`"), so it defaults to 0 on the way in and is
+    /// patched to the real row id before persisting.
+    #[serde(default)]
     pub id: i64,
     pub incoming_port: u16,
     #[serde(default = "default_protocol")]
@@ -75,6 +91,7 @@ pub struct Stream {
     pub certificate_id: Option<i64>,
     #[serde(default)]
     pub ssl_enabled: bool,
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub created_at: i64,
@@ -100,6 +117,7 @@ pub struct Certificate {
     #[serde(default, skip_serializing)]
     pub key_pem: Option<String>,
     pub expires_at: Option<String>,
+    #[serde(default)]
     pub auto_renew: bool,
     #[serde(default)]
     pub created_at: i64,
@@ -126,7 +144,9 @@ pub struct AccessAuthItem {
 pub struct AccessList {
     pub id: i64,
     pub name: String,
+    #[serde(default)]
     pub satisfy_any: bool,
+    #[serde(default)]
     pub pass_auth: bool,
     #[serde(default)]
     pub clients: Vec<AccessClient>,
@@ -145,6 +165,7 @@ pub struct User {
     pub name: String,
     #[serde(default)]
     pub roles: Vec<String>,
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub created_at: i64,
@@ -166,6 +187,10 @@ pub struct Snapshot {
     pub certificates: Vec<Certificate>,
     #[serde(default)]
     pub access_lists: Vec<AccessList>,
+    /// Operator opt-in from settings: allow the data plane to connect to
+    /// loopback/private/link-local upstreams (SSRF guard). Default false.
+    #[serde(default)]
+    pub allow_private_upstreams: bool,
 }
 
 impl Snapshot {
@@ -231,6 +256,31 @@ pub fn domain_matches(pattern: &str, host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_create_without_id_deserializes() {
+        // The panel's create form sends no `id`; the store assigns it.
+        let body = serde_json::json!({
+            "incoming_port": 8443,
+            "protocol": "tcp",
+            "forward_host": "127.0.0.1",
+            "forward_port": 3000,
+            "certificate_id": null,
+            "ssl_enabled": false,
+            "enabled": true
+        });
+        let s: Stream = serde_json::from_value(body).expect("stream without id must parse");
+        assert_eq!(s.id, 0);
+        assert_eq!(s.incoming_port, 8443);
+        // And a stored doc (with a real id) still round-trips.
+        let stored = serde_json::json!({
+            "id": 7, "incoming_port": 9000, "forward_host": "10.0.0.2",
+            "forward_port": 9001, "certificate_id": null, "enabled": true
+        });
+        let s: Stream = serde_json::from_value(stored).unwrap();
+        assert_eq!(s.id, 7);
+        assert_eq!(s.protocol, "tcp");
+    }
 
     #[test]
     fn wildcard_matching() {

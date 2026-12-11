@@ -3,35 +3,28 @@
 #
 # Layout contract (project-wide, see KICKOFF.md):
 #   server/  Rust binary: Pingora data plane on 80/443 + axum admin API on 81
-#   web/     React/Vite frontend, build output copied to /app/frontend
+#   web/     React/Vite frontend. The frontend is built LOCALLY and
+#            separately (npm build, outside Docker); this Dockerfile only
+#            copies the ready-made web/dist into the image. There is no
+#            Node stage in this image on purpose (owner decision).
 #   /data                PPM_DATA_DIR (SQLite DB, ACME account, certificates)
 #   /etc/letsencrypt     certificate mirror volume (standard certbot layout)
 #
 # Build is LOCAL ONLY (owner rule): the test server never builds, it only
 # receives the finished image as a tarball and runs `docker load`.
+# Before building the image, make sure web/dist exists and is fresh
+# (the integration wave guarantees this).
 
 # ---------------------------------------------------------------------------
-# Stage 1 — web: build the static frontend
+# Stage 1 — server: build the Rust binary (Pingora + BoringSSL)
 # ---------------------------------------------------------------------------
-FROM node:24-alpine AS web
-WORKDIR /web
-# Dependency layer first so source-only changes do not bust the npm cache.
-COPY web/package.json web/package-lock.json ./
-RUN npm ci
-COPY web/ ./
-# Vite production build; output must land in /web/dist (frontend contract).
-RUN npm run build
-
-# ---------------------------------------------------------------------------
-# Stage 2 — server: build the Rust binary (Pingora + BoringSSL)
-# ---------------------------------------------------------------------------
-# Pinned toolchain. BoringSSL (pingora `boringssl` feature) needs a C/C++
-# toolchain, cmake, perl and libclang at build time — same dependency set
-# already proven by the pingora-edge image on this project.
-FROM rust:1.93.0-slim-bookworm AS server
+# Pinned toolchain (latest stable Rust). BoringSSL (pingora `boringssl`
+# feature) needs a C/C++ toolchain, cmake, perl, Go and libclang at build
+# time — same dependency set already proven by the pingora-edge image.
+FROM rust:1.100.1-slim-bookworm AS server
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      gcc g++ make cmake perl pkg-config clang libclang-dev git ca-certificates \
+      gcc g++ make cmake perl pkg-config clang libclang-dev golang-go git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY server/Cargo.toml server/Cargo.lock ./
@@ -47,7 +40,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp /build/target/release/pingora-proxy-manager /out-binary
 
 # ---------------------------------------------------------------------------
-# Stage 3 — runtime: binary + frontend dist only
+# Stage 2 — runtime: binary + prebuilt frontend dist only
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 # curl is required by the HEALTHCHECK below; libcap2-bin provides setcap.
@@ -70,7 +63,8 @@ RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin 
 
 WORKDIR /app
 COPY --from=server /out-binary /app/pingora-proxy-manager
-COPY --from=web /web/dist /app/frontend
+# Frontend: prebuilt locally with npm (see header note) — no Node in Docker.
+COPY web/dist /app/frontend
 RUN setcap 'cap_net_bind_service=+ep' /app/pingora-proxy-manager \
  && chown -R ppm:ppm /app
 

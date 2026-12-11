@@ -5,23 +5,92 @@
 
 use crate::auth::{hash_password, issue_token, now_unix, verify_password, verify_token};
 use crate::model::*;
-use crate::store::{Kind, Store};
+use crate::store::{write_file_0600, Kind, Store};
 use crate::validate;
 use axum::{
-    async_trait,
-    extract::{FromRequestParts, Path, Query, State},
-    http::{request::Parts, StatusCode},
+    extract::{ConnectInfo, FromRequestParts, Path, Query, State},
+    http::{header, request::Parts, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 pub struct AppState {
     pub store: Arc<Store>,
     pub jwt_secret: String,
+    pub login_limiter: LoginLimiter,
+}
+
+// ---------- login rate limiting (SECURITY-REVIEW #8) ----------
+
+/// In-memory failed-login limiter, keyed by client IP + email.
+/// Policy (3-6-9 numbers): failures are counted in a 6-minute window;
+/// the 9th failure locks the key for 9 minutes (HTTP 429).
+pub struct LoginLimiter {
+    attempts: Mutex<HashMap<String, LoginAttempt>>,
+}
+
+#[derive(Clone, Copy)]
+struct LoginAttempt {
+    count: u32,
+    window_start: i64,
+    locked_until: i64,
+}
+
+impl LoginLimiter {
+    const MAX_FAILURES: u32 = 9;
+    const WINDOW_SECS: i64 = 6 * 60;
+    const LOCK_SECS: i64 = 9 * 60;
+
+    pub fn new() -> Self {
+        LoginLimiter {
+            attempts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn is_locked(&self, key: &str, now: i64) -> bool {
+        self.attempts
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|a| a.locked_until > now)
+            .unwrap_or(false)
+    }
+
+    pub fn record_failure(&self, key: &str, now: i64) {
+        let mut map = self.attempts.lock().unwrap();
+        let entry = map.entry(key.to_string()).or_insert(LoginAttempt {
+            count: 0,
+            window_start: now,
+            locked_until: 0,
+        });
+        if entry.locked_until > now {
+            return; // already locked; do not extend on every probe
+        }
+        if now - entry.window_start > Self::WINDOW_SECS {
+            entry.count = 0;
+            entry.window_start = now;
+            entry.locked_until = 0;
+        }
+        entry.count += 1;
+        if entry.count >= Self::MAX_FAILURES {
+            entry.locked_until = now + Self::LOCK_SECS;
+        }
+    }
+
+    pub fn record_success(&self, key: &str) {
+        self.attempts.lock().unwrap().remove(key);
+    }
+}
+
+impl Default for LoginLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
@@ -40,12 +109,31 @@ fn not_found() -> (StatusCode, Json<Value>) {
 
 // ---------- auth extractor ----------
 
+#[derive(Debug, Clone)]
 pub struct AuthUser {
     pub id: i64,
     pub email: String,
+    /// Roles as currently stored in the DB (never trusted from the token
+    /// or the request body) — SECURITY-REVIEW #1/#2.
+    pub roles: Vec<String>,
 }
 
-#[async_trait]
+impl AuthUser {
+    pub fn is_admin(&self) -> bool {
+        self.roles.iter().any(|r| r == "admin")
+    }
+}
+
+/// Gate for admin-only handlers (user management, settings, private-key
+/// download). Role comes from the DB row loaded by the extractor.
+fn require_admin(auth: &AuthUser) -> Result<(), (StatusCode, Json<Value>)> {
+    if auth.is_admin() {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, "admin role required"))
+    }
+}
+
 impl FromRequestParts<Arc<AppState>> for AuthUser {
     type Rejection = (StatusCode, Json<Value>);
 
@@ -61,17 +149,60 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
             .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
         let claims = verify_token(&state.jwt_secret, token)
             .map_err(|_| err(StatusCode::UNAUTHORIZED, "invalid token"))?;
+        // Live account check on every request (SECURITY-REVIEW #3): a
+        // deleted or disabled user's token dies immediately, not at JWT
+        // expiry. Roles are likewise read fresh from the DB (#1).
+        let user = state
+            .store
+            .user_by_id(claims.sub)
+            .ok()
+            .flatten()
+            .filter(|u| u.enabled)
+            .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user gone or disabled"))?;
         Ok(AuthUser {
-            id: claims.sub,
-            email: claims.email,
+            id: user.id,
+            email: user.email,
+            roles: user.roles,
         })
     }
 }
 
 // ---------- validation / normalization per kind ----------
 
-fn prepare(kind: Kind, mut doc: Value, existing: Option<&Value>) -> Result<Value, String> {
+/// Mask substituted for access-list auth passwords in every API response
+/// (SECURITY-REVIEW #4). The stored document keeps the bcrypt hash — the
+/// data plane needs it — but a hash must never leave through the API.
+pub const PASSWORD_MASK: &str = "********";
+
+/// Copy of a document safe to return from the API: for access lists, all
+/// stored auth hashes are replaced by the fixed mask.
+fn sanitize_for_output(kind: Kind, mut doc: Value) -> Value {
+    if kind == Kind::AccessLists {
+        if let Some(items) = doc["auth_items"].as_array_mut() {
+            for item in items {
+                if item.get("password").is_some() {
+                    item["password"] = json!(PASSWORD_MASK);
+                }
+            }
+        }
+    }
+    doc
+}
+
+fn prepare(
+    kind: Kind,
+    mut doc: Value,
+    existing: Option<&Value>,
+    allow_private: bool,
+) -> Result<Value, String> {
     let now = now_unix();
+    if existing.is_none() && doc.get("id").is_none() {
+        // Create payloads from the panel carry no id (observed first on
+        // streams, then on certificates): default it to 0 for every
+        // entity kind; insert() + patch_id() replace it with the real
+        // row id before anything is persisted.
+        doc["id"] = json!(0);
+    }
     doc["created_at"] = match existing {
         Some(e) => e["created_at"].clone(),
         None => json!(now),
@@ -80,6 +211,16 @@ fn prepare(kind: Kind, mut doc: Value, existing: Option<&Value>) -> Result<Value
     if doc.get("enabled").is_none() {
         doc["enabled"] = json!(true);
     }
+    // Normalize "no reference" foreign keys: API clients may send 0 where
+    // the panel sends null; the data-plane model reads Option<i64>, where a
+    // stored 0 would deserialize as Some(0) — e.g. a proxy host with
+    // certificate_id 0 was treated as certificated and force-redirected to
+    // HTTPS on port 80 (found live on the test server, 2026-12-11).
+    for key in ["certificate_id", "access_list_id"] {
+        if doc.get(key).and_then(|v| v.as_i64()) == Some(0) {
+            doc[key] = Value::Null;
+        }
+    }
     match kind {
         Kind::ProxyHosts => {
             let h: ProxyHost = serde_json::from_value(doc).map_err(|e| e.to_string())?;
@@ -87,6 +228,12 @@ fn prepare(kind: Kind, mut doc: Value, existing: Option<&Value>) -> Result<Value
             validate::scheme(&h.forward_scheme)?;
             validate::forward_host(&h.forward_host)?;
             validate::port(h.forward_port as u32)?;
+            // SSRF guard (SECURITY-REVIEW #6): literal or DNS-resolved
+            // loopback/private/link-local targets are refused unless the
+            // operator enabled allow_private_upstreams in settings.
+            if let Some(e) = validate::forward_target_error(&h.forward_host, allow_private) {
+                return Err(e);
+            }
             for loc in &h.locations {
                 if !loc.path.starts_with('/') {
                     return Err("location path must start with /".into());
@@ -94,6 +241,10 @@ fn prepare(kind: Kind, mut doc: Value, existing: Option<&Value>) -> Result<Value
                 validate::scheme(&loc.forward_scheme)?;
                 validate::forward_host(&loc.forward_host)?;
                 validate::port(loc.forward_port as u32)?;
+                if let Some(e) = validate::forward_target_error(&loc.forward_host, allow_private)
+                {
+                    return Err(e);
+                }
             }
             serde_json::to_value(h).map_err(|e| e.to_string())
         }
@@ -116,6 +267,9 @@ fn prepare(kind: Kind, mut doc: Value, existing: Option<&Value>) -> Result<Value
             let h: Stream = serde_json::from_value(doc).map_err(|e| e.to_string())?;
             validate::port(h.incoming_port as u32)?;
             validate::forward_host(&h.forward_host)?;
+            if let Some(e) = validate::forward_target_error(&h.forward_host, allow_private) {
+                return Err(e);
+            }
             validate::port(h.forward_port as u32)?;
             if !["tcp", "udp"].contains(&h.protocol.as_str()) {
                 return Err("protocol: must be tcp/udp".into());
@@ -139,13 +293,53 @@ fn prepare(kind: Kind, mut doc: Value, existing: Option<&Value>) -> Result<Value
                     return Err("client directive: must be allow/deny".into());
                 }
             }
+            // Stored hashes of the previous version of this list, keyed by
+            // username, for update round-trips (see below).
+            let existing_hashes: HashMap<String, String> = existing
+                .and_then(|e| e["auth_items"].as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|i| {
+                            Some((
+                                i["username"].as_str()?.to_string(),
+                                i["password"].as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             for item in l.auth_items.iter_mut() {
                 if item.username.trim().is_empty() {
                     return Err("auth item username: required".into());
                 }
-                // Hash plaintext passwords; keep existing bcrypt hashes as-is
-                // (update round-trips). The plaintext is never stored/logged.
-                if !item.password.starts_with("$2") {
+                if item.password == PASSWORD_MASK {
+                    // Update round-trip of the masked GET output: keep the
+                    // stored hash for this username (SECURITY-REVIEW #4).
+                    match existing_hashes.get(&item.username) {
+                        Some(h) => item.password = h.clone(),
+                        None => {
+                            return Err(format!(
+                                "auth item {}: password required",
+                                item.username
+                            ))
+                        }
+                    }
+                } else if item.password.starts_with("$2") {
+                    // A raw hash is only ever accepted when it is byte-equal
+                    // to the one already stored for this username; anything
+                    // else would bypass the password policy with an
+                    // attacker-chosen hash (SECURITY-REVIEW #16).
+                    match existing_hashes.get(&item.username) {
+                        Some(h) if h == &item.password => {}
+                        _ => {
+                            return Err(
+                                "auth item password: submit the plaintext password, not a hash"
+                                    .into(),
+                            )
+                        }
+                    }
+                } else {
                     validate::password(&item.password)?;
                     item.password = hash_password(&item.password)?;
                 }
@@ -157,12 +351,26 @@ fn prepare(kind: Kind, mut doc: Value, existing: Option<&Value>) -> Result<Value
 
 // ---------- generic CRUD handlers ----------
 
+/// The SSRF opt-in from settings (`allow_private_upstreams`, default
+/// false). Read per request so a settings change takes effect at once.
+fn allow_private_upstreams(st: &AppState) -> bool {
+    st.store
+        .settings_get()
+        .ok()
+        .and_then(|s| s["allow_private_upstreams"].as_bool())
+        .unwrap_or(false)
+}
+
 async fn list_h(
     State(st): State<Arc<AppState>>,
     _auth: AuthUser,
     kind: Kind,
 ) -> ApiResult {
     let items = st.store.list(kind).map_err(|e| bad(&e))?;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|d| sanitize_for_output(kind, d))
+        .collect();
     Ok(Json(json!(items)))
 }
 
@@ -173,7 +381,7 @@ async fn get_h(
     Path(id): Path<i64>,
 ) -> ApiResult {
     match st.store.get(kind, id).map_err(|e| bad(&e))? {
-        Some(doc) => Ok(Json(doc)),
+        Some(doc) => Ok(Json(sanitize_for_output(kind, doc))),
         None => Err(not_found()),
     }
 }
@@ -184,7 +392,8 @@ async fn create_h(
     kind: Kind,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let doc = prepare(kind, body.clone(), None).map_err(|e| bad(&e))?;
+    let allow_private = allow_private_upstreams(&st);
+    let doc = prepare(kind, body.clone(), None, allow_private).map_err(|e| bad(&e))?;
     let enabled = doc["enabled"].as_bool().unwrap_or(true);
     let id = st.store.insert(kind, &doc, enabled).map_err(|e| bad(&e))?;
     st.store.patch_id(kind, id).map_err(|e| bad(&e))?;
@@ -194,7 +403,10 @@ async fn create_h(
     st.store.write_snapshot().map_err(|e| bad(&e))?;
     st.store.audit(auth.id, "create", kind.name(), id);
     let saved = st.store.get(kind, id).map_err(|e| bad(&e))?;
-    Ok(Json(saved.unwrap_or(Value::Null)))
+    Ok(Json(sanitize_for_output(
+        kind,
+        saved.unwrap_or(Value::Null),
+    )))
 }
 
 async fn update_h(
@@ -211,7 +423,9 @@ async fn update_h(
         .ok_or_else(not_found)?;
     let mut body = body;
     body["id"] = json!(id);
-    let doc = prepare(kind, body.clone(), Some(&existing)).map_err(|e| bad(&e))?;
+    let allow_private = allow_private_upstreams(&st);
+    let doc = prepare(kind, body.clone(), Some(&existing), allow_private)
+        .map_err(|e| bad(&e))?;
     let enabled = doc["enabled"].as_bool().unwrap_or(true);
     st.store.update(kind, id, &doc, enabled).map_err(|e| bad(&e))?;
     if kind == Kind::Certificates {
@@ -220,7 +434,10 @@ async fn update_h(
     st.store.write_snapshot().map_err(|e| bad(&e))?;
     st.store.audit(auth.id, "update", kind.name(), id);
     let saved = st.store.get(kind, id).map_err(|e| bad(&e))?;
-    Ok(Json(saved.unwrap_or(Value::Null)))
+    Ok(Json(sanitize_for_output(
+        kind,
+        saved.unwrap_or(Value::Null),
+    )))
 }
 
 async fn delete_h(
@@ -280,45 +497,65 @@ fn write_cert_files(st: &AppState, id: i64, body: &Value) -> Result<(), String> 
     if chain.is_empty() {
         return Err("cert_pem: empty chain".into());
     }
-    PKey::private_key_from_pem(key_pem.as_bytes())
+    let pkey = PKey::private_key_from_pem(key_pem.as_bytes())
         .map_err(|_| "key_pem: invalid PEM private key".to_string())?;
+    // The key must belong to the leaf certificate (SECURITY-REVIEW #15):
+    // a mismatched pair would silently break TLS for the host.
+    let leaf_der = chain[0]
+        .public_key()
+        .and_then(|p| p.public_key_to_der())
+        .map_err(|_| "cert_pem: could not extract leaf public key".to_string())?;
+    let key_der = pkey
+        .public_key_to_der()
+        .map_err(|_| "key_pem: could not extract key public part".to_string())?;
+    if leaf_der != key_der {
+        return Err("key_pem: private key does not match cert_pem".into());
+    }
     let crt_path = st.store.data_dir.join(format!("certs/{id}.crt"));
     let key_path = st.store.data_dir.join(format!("certs/{id}.key"));
     std::fs::write(&crt_path, cert_pem).map_err(|e| e.to_string())?;
-    std::fs::write(&key_path, key_pem).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-    }
+    // Private key: mode 0600 from creation, never write-then-chmod (#9).
+    write_file_0600(&key_path, key_pem.as_bytes())?;
     Ok(())
 }
 
 // ---------- auth / setup / dashboard ----------
 
 async fn setup_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
-    if st.store.user_count().map_err(|e| bad(&e))? > 0 {
-        return Err(err(StatusCode::CONFLICT, "already set up"));
-    }
     let email = body["email"].as_str().unwrap_or("");
     let name = body["name"].as_str().unwrap_or("");
     let password = body["password"].as_str().unwrap_or("");
     validate::email(email).map_err(|e| bad(&e))?;
     validate::password(password).map_err(|e| bad(&e))?;
     let hash = hash_password(password).map_err(|e| bad(&e))?;
+    // Atomic check-and-insert (SECURITY-REVIEW #7): two concurrent setup
+    // calls can no longer both create an admin.
     let id = st
         .store
-        .create_user(email, name, &hash, &["admin".to_string()])
-        .map_err(|e| bad(&e))?;
+        .create_first_user(email, name, &hash, &["admin".to_string()])
+        .map_err(|e| bad(&e))?
+        .ok_or_else(|| err(StatusCode::CONFLICT, "already set up"))?;
     st.store.audit(id, "setup", "users", id);
     let token = issue_token(&st.jwt_secret, id, email).map_err(|e| bad(&e))?;
     let user = st.store.user_by_id(id).map_err(|e| bad(&e))?;
     Ok(Json(json!({ "token": token, "user": user.map(|u| u.to_json()) })))
 }
 
-async fn login_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+async fn login_h(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> ApiResult {
     let email = body["email"].as_str().unwrap_or("");
     let password = body["password"].as_str().unwrap_or("");
+    // Rate limit (SECURITY-REVIEW #8): per client IP + account.
+    let limit_key = format!("{}|{}", addr.ip(), email.to_lowercase());
+    if st.login_limiter.is_locked(&limit_key, now_unix()) {
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed login attempts; try again later",
+        ));
+    }
     let user = st.store.user_by_email(email).map_err(|e| bad(&e))?;
     let ok = match &user {
         Some(u) => u.enabled && verify_password(password, &u.password_hash),
@@ -329,8 +566,10 @@ async fn login_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Ap
         }
     };
     if !ok {
+        st.login_limiter.record_failure(&limit_key, now_unix());
         return Err(err(StatusCode::UNAUTHORIZED, "invalid credentials"));
     }
+    st.login_limiter.record_success(&limit_key);
     let user = user.unwrap();
     let token = issue_token(&st.jwt_secret, user.id, &user.email).map_err(|e| bad(&e))?;
     Ok(Json(json!({ "token": token, "user": user.to_json() })))
@@ -341,6 +580,25 @@ async fn me_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
         Some(u) if u.enabled => Ok(Json(u.to_json())),
         _ => Err(err(StatusCode::UNAUTHORIZED, "user gone or disabled")),
     }
+}
+
+async fn health_h(State(st): State<Arc<AppState>>) -> ApiResult {
+    // ACME health is reported alongside the core status (ACME.md §9:
+    // module state only, never sensitive detail). A broken ACME module
+    // must not fail the health of the data plane / API themselves.
+    let mut acme = crate::acme::status_snapshot();
+    if let Ok(counts) = st.store.acme_status_counts() {
+        let map: serde_json::Map<String, Value> = counts
+            .into_iter()
+            .map(|(s, n)| (s, json!(n)))
+            .collect();
+        acme["requests"] = Value::Object(map);
+    }
+    Ok(Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "acme": acme,
+    })))
 }
 
 /// Days since the unix epoch for today (UTC).
@@ -398,16 +656,18 @@ async fn dashboard_h(State(st): State<Arc<AppState>>, _auth: AuthUser) -> ApiRes
 
 // ---------- users ----------
 
-async fn users_list_h(State(st): State<Arc<AppState>>, _auth: AuthUser) -> ApiResult {
+async fn users_list_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
+    require_admin(&auth)?;
     let users = st.store.list_users().map_err(|e| bad(&e))?;
     Ok(Json(json!(users.iter().map(|u| u.to_json()).collect::<Vec<_>>())))
 }
 
 async fn user_get_h(
     State(st): State<Arc<AppState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     match st.store.user_by_id(id).map_err(|e| bad(&e))? {
         Some(u) => Ok(Json(u.to_json())),
         None => Err(not_found()),
@@ -419,12 +679,15 @@ async fn user_create_h(
     auth: AuthUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
+    // User management is admin-only, and the admin role can only be
+    // granted by an admin (this gate) — SECURITY-REVIEW #1/#2.
+    require_admin(&auth)?;
     let email = body["email"].as_str().unwrap_or("");
     let name = body["name"].as_str().unwrap_or("");
     let password = body["password"].as_str().unwrap_or("");
     validate::email(email).map_err(|e| bad(&e))?;
     validate::password(password).map_err(|e| bad(&e))?;
-    let roles = parse_roles(&body);
+    let roles = parse_roles(&body).map_err(|e| bad(&e))?;
     let hash = hash_password(password).map_err(|e| bad(&e))?;
     let id = st
         .store
@@ -435,15 +698,31 @@ async fn user_create_h(
     Ok(Json(u.map(|u| u.to_json()).unwrap_or(Value::Null)))
 }
 
-fn parse_roles(body: &Value) -> Vec<String> {
-    body["roles"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["admin".to_string()])
+/// The only roles the system knows. Anything else is rejected, and the
+/// default for a missing/empty roles field is the least-privilege role —
+/// never admin (SECURITY-REVIEW #2).
+pub const KNOWN_ROLES: &[&str] = &["admin", "user", "viewer"];
+
+fn parse_roles(body: &Value) -> Result<Vec<String>, String> {
+    let Some(arr) = body["roles"].as_array() else {
+        return Ok(vec!["user".to_string()]);
+    };
+    let mut roles: Vec<String> = Vec::new();
+    for v in arr {
+        let r = v
+            .as_str()
+            .ok_or_else(|| "roles: entries must be strings".to_string())?;
+        if !KNOWN_ROLES.contains(&r) {
+            return Err(format!("roles: unknown role '{r}'"));
+        }
+        if !roles.iter().any(|x| x == r) {
+            roles.push(r.to_string());
+        }
+    }
+    if roles.is_empty() {
+        roles.push("user".to_string());
+    }
+    Ok(roles)
 }
 
 async fn user_update_h(
@@ -452,6 +731,7 @@ async fn user_update_h(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let existing = st
         .store
         .user_by_id(id)
@@ -459,7 +739,7 @@ async fn user_update_h(
         .ok_or_else(not_found)?;
     let name = body["name"].as_str().unwrap_or(&existing.name);
     let roles = if body.get("roles").is_some() {
-        parse_roles(&body)
+        parse_roles(&body).map_err(|e| bad(&e))?
     } else {
         existing.roles.clone()
     };
@@ -483,6 +763,7 @@ async fn user_delete_h(
     auth: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     if id == auth.id {
         return Err(bad("cannot delete yourself"));
     }
@@ -498,6 +779,7 @@ async fn user_toggle_h(
     auth: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     match st.store.toggle_user(id).map_err(|e| bad(&e))? {
         Some(enabled) => {
             st.store.audit(auth.id, "toggle", "users", id);
@@ -505,6 +787,445 @@ async fn user_toggle_h(
         }
         None => Err(not_found()),
     }
+}
+
+// ---------- certificate actions ----------
+
+fn cert_doc(st: &AppState, id: i64) -> Result<Value, (StatusCode, Json<Value>)> {
+    st.store
+        .get(Kind::Certificates, id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)
+}
+
+/// Inverse of days_from_civil (Howard Hinnant's civil_from_days).
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn iso_from_unix(ts: i64) -> String {
+    let days = ts.div_euclid(86400);
+    let secs = ts.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Parse the BoringSSL ASN1_TIME_print form ("Mar  9 00:00:00 2027 GMT")
+/// into a unix timestamp.
+fn asn1_print_to_unix(s: &str) -> Option<i64> {
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let month = match parts[0] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let day: i64 = parts[1].parse().ok()?;
+    let mut t = parts[2].split(':');
+    let hh: i64 = t.next()?.parse().ok()?;
+    let mm: i64 = t.next()?.parse().ok()?;
+    let ss: i64 = t.next()?.parse().ok()?;
+    let year: i64 = parts[3].parse().ok()?;
+    Some(days_from_civil(year, month, day) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// Real X.509 inspection: parse the chain, check every certificate's
+/// validity window, verify each link's signature against the next
+/// certificate's public key, and (when a key is supplied) that the key
+/// matches the leaf. Returns a JSON report; `expires_at` is the leaf's
+/// notAfter extracted from the certificate itself.
+pub(crate) fn inspect_certificate(cert_pem: &str, key_pem: Option<&str>) -> Result<Value, String> {
+    use pingora::tls::{pkey::PKey, x509::X509};
+    let chain = X509::stack_from_pem(cert_pem.as_bytes())
+        .map_err(|_| "certificate file: invalid PEM".to_string())?;
+    if chain.is_empty() {
+        return Err("certificate file: empty chain".into());
+    }
+    let now = now_unix();
+    let leaf = &chain[0];
+    let not_before = asn1_print_to_unix(&leaf.not_before().to_string());
+    let not_after = asn1_print_to_unix(&leaf.not_after().to_string());
+
+    let mut all_within_validity = true;
+    for cert in chain.iter() {
+        let nb = asn1_print_to_unix(&cert.not_before().to_string());
+        let na = asn1_print_to_unix(&cert.not_after().to_string());
+        match (nb, na) {
+            (Some(nb), Some(na)) if now >= nb && now <= na => {}
+            _ => all_within_validity = false,
+        }
+    }
+
+    // Chain signatures: cert[i] must verify against cert[i+1]'s key. The
+    // last certificate is checked for self-signedness as information only
+    // (a public root is normally not shipped in the file at all).
+    let mut chain_signatures_ok = true;
+    for i in 0..chain.len().saturating_sub(1) {
+        match chain[i + 1].public_key() {
+            Ok(issuer_key) => match chain[i].verify(&issuer_key) {
+                Ok(true) => {}
+                _ => chain_signatures_ok = false,
+            },
+            Err(_) => chain_signatures_ok = false,
+        }
+    }
+    let self_signed = match leaf.public_key() {
+        Ok(own) => leaf.verify(&own).unwrap_or(false),
+        Err(_) => false,
+    };
+
+    let key_match = match key_pem {
+        Some(kp) if !kp.is_empty() => {
+            let parsed = PKey::private_key_from_pem(kp.as_bytes())
+                .map_err(|_| "key file: invalid PEM private key".to_string())?;
+            let leaf_der = leaf
+                .public_key()
+                .and_then(|p| p.public_key_to_der())
+                .map_err(|_| "could not extract leaf public key".to_string())?;
+            let key_der = parsed
+                .public_key_to_der()
+                .map_err(|_| "could not extract key public part".to_string())?;
+            Some(leaf_der == key_der)
+        }
+        _ => None,
+    };
+
+    let sans: Vec<String> = leaf
+        .subject_alt_names()
+        .map(|stack| {
+            stack
+                .iter()
+                .filter_map(|n| n.dnsname().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let expires_at = not_after.map(iso_from_unix);
+    let valid = all_within_validity && chain_signatures_ok && key_match != Some(false);
+    Ok(json!({
+        "valid": valid,
+        "expires_at": expires_at,
+        "not_before": not_before.map(iso_from_unix),
+        "not_after": not_after.map(iso_from_unix),
+        "days_remaining": not_after.map(|na| (na - now) / 86400),
+        "chain_length": chain.len(),
+        "self_signed": self_signed,
+        "subject_alt_names": sans,
+        "checks": {
+            "parsed": true,
+            "within_validity_window": all_within_validity,
+            "chain_signatures": chain_signatures_ok,
+            "key_match": key_match,
+        },
+    }))
+}
+
+async fn cert_validate_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    let doc = cert_doc(&st, id)?;
+    let crt_path = st.store.data_dir.join(format!("certs/{id}.crt"));
+    let cert_pem = std::fs::read_to_string(&crt_path).map_err(|_| {
+        err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no certificate file on disk (not issued or not uploaded yet)",
+        )
+    })?;
+    let key_pem = std::fs::read_to_string(st.store.data_dir.join(format!("certs/{id}.key"))).ok();
+    let report = inspect_certificate(&cert_pem, key_pem.as_deref()).map_err(|e| bad(&e))?;
+    // Close the old deviation: expires_at now comes from the certificate
+    // itself, not from client input. Persist it when it changed.
+    if let Some(exp) = report["expires_at"].as_str() {
+        if doc["expires_at"].as_str() != Some(exp) {
+            let mut doc = doc.clone();
+            doc["expires_at"] = json!(exp);
+            let enabled = doc["enabled"].as_bool().unwrap_or(true);
+            st.store
+                .update(Kind::Certificates, id, &doc, enabled)
+                .map_err(|e| bad(&e))?;
+            st.store.write_snapshot().map_err(|e| bad(&e))?;
+        }
+    }
+    st.store.audit(auth.id, "validate", "certificates", id);
+    Ok(Json(report))
+}
+
+async fn cert_renew_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    let doc = cert_doc(&st, id)?;
+    match doc["provider"].as_str().unwrap_or("") {
+        "custom" => Err(err(
+            StatusCode::CONFLICT,
+            "custom certificates cannot be renewed automatically; upload a replacement certificate instead",
+        )),
+        "letsencrypt" => {
+            let req_id = st
+                .store
+                .acme_enqueue(id, "renew", "manual renew requested from admin panel")
+                .map_err(|e| bad(&e))?;
+            st.store.audit(auth.id, "renew", "certificates", id);
+            let latest = st.store.acme_latest(id).map_err(|e| bad(&e))?;
+            Ok(Json(json!({
+                "id": id,
+                "status": "queued",
+                "acme_request_id": req_id,
+                "request": latest,
+                "detail": "renewal request queued; the ACME worker (see ACME.md) processes the queue in the background and updates this request's status as it goes",
+            })))
+        }
+        _ => Err(bad("unknown certificate provider")),
+    }
+}
+
+/// ACME queue status for one certificate: the latest issuance/renewal
+/// request (queued/processing/retry/done/failed + error detail) plus the
+/// module's own configuration state. Additive endpoint — the panel's
+/// existing contract is untouched.
+async fn cert_acme_h(
+    State(st): State<Arc<AppState>>,
+    _auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    let _doc = cert_doc(&st, id)?;
+    let latest = st.store.acme_latest(id).map_err(|e| bad(&e))?;
+    Ok(Json(json!({
+        "id": id,
+        "acme": crate::acme::status_snapshot(),
+        "request": latest,
+    })))
+}
+
+/// One plain-HTTP reachability probe for a domain (port 80, 6s timeout).
+/// SSRF guard (SECURITY-REVIEW #6): when `allow_private` is false, a name
+/// resolving to any loopback/private/link-local address is not probed.
+async fn http_probe(domain: &str, allow_private: bool) -> Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let host = domain.strip_prefix("*.").unwrap_or(domain);
+    let result = async {
+        // Resolve first and try addresses IPv4-first: a single happy-eyeballs
+        // race is overkill for a probe, but a dead address family must not
+        // fail the whole check.
+        let mut addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 80))
+            .await
+            .map_err(|e| format!("dns lookup failed: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err("dns lookup returned no addresses".to_string());
+        }
+        if !allow_private && addrs.iter().any(|a| validate::ip_is_blocked(a.ip())) {
+            return Err(
+                "blocked: resolves to a loopback/private/link-local address".to_string(),
+            );
+        }
+        addrs.sort_by_key(|a| !a.is_ipv4());
+        let mut last_err = String::new();
+        let mut connected = None;
+        for addr in addrs {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                Ok(Ok(s)) => {
+                    connected = Some(s);
+                    break;
+                }
+                Ok(Err(e)) => last_err = format!("connect failed: {e}"),
+                Err(_) => last_err = "connect timed out".to_string(),
+            }
+        }
+        let mut stream = connected.ok_or(last_err)?;
+        let req = format!("GET / HTTP/1.0\r\nHost: {host}\r\nUser-Agent: pingora-proxy-manager-probe\r\n\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("write failed: {e}"))?;
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            stream.read(&mut buf),
+        )
+        .await
+        .map_err(|_| "read timed out".to_string())?
+        .map_err(|e| format!("read failed: {e}"))?;
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let status: Option<u16> = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok());
+        Ok::<(bool, Option<u16>), String>((text.starts_with("HTTP/"), status))
+    }
+    .await;
+    match result {
+        Ok((is_http, status)) => json!({
+            "domain": domain,
+            "reachable": is_http,
+            "http_status": status,
+            "error": if is_http { Value::Null } else { json!("response was not HTTP") },
+        }),
+        Err(e) => json!({
+            "domain": domain,
+            "reachable": false,
+            "http_status": Value::Null,
+            "error": e,
+        }),
+    }
+}
+
+async fn cert_test_http_h(
+    State(st): State<Arc<AppState>>,
+    _auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    let doc = cert_doc(&st, id)?;
+    let domains: Vec<String> =
+        serde_json::from_value(doc["domain_names"].clone()).unwrap_or_default();
+    let allow_private = allow_private_upstreams(&st);
+    let mut results = Vec::new();
+    for d in domains.iter().take(9) {
+        results.push(http_probe(d, allow_private).await);
+    }
+    let ok = !results.is_empty()
+        && results
+            .iter()
+            .all(|r| r["reachable"].as_bool().unwrap_or(false));
+    Ok(Json(json!({ "id": id, "ok": ok, "results": results })))
+}
+
+async fn cert_download_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    // Returns the private key: admin-only (SECURITY-REVIEW #5). The
+    // download is recorded in the audit log below.
+    require_admin(&auth)?;
+    let doc = cert_doc(&st, id)?;
+    let cert_pem = std::fs::read_to_string(st.store.data_dir.join(format!("certs/{id}.crt")))
+        .map_err(|_| err(StatusCode::NOT_FOUND, "certificate file not found"))?;
+    let key_pem = std::fs::read_to_string(st.store.data_dir.join(format!("certs/{id}.key"))).ok();
+    st.store.audit(auth.id, "download", "certificates", id);
+    Ok(Json(json!({
+        "id": id,
+        "provider": doc["provider"],
+        "domain_names": doc["domain_names"],
+        "expires_at": doc["expires_at"],
+        "auto_renew": doc["auto_renew"],
+        "certificate": cert_pem,
+        "certificate_key": key_pem,
+    })))
+}
+
+// ---------- access logs ----------
+
+/// Tail of the data-plane access log (/data/logs/access.log, written by
+/// proxy.rs). Missing file -> empty list. When `hosts` is given, only
+/// lines whose host= token matches one of them are kept.
+fn read_access_log(st: &AppState, hosts: Option<&[String]>, limit: usize) -> Vec<String> {
+    let path = st.store.data_dir.join("logs/access.log");
+    let body = match std::fs::read_to_string(&path) {
+        Ok(b) => b,
+        Err(_) => return Vec::new(),
+    };
+    let mut lines: Vec<String> = body
+        .lines()
+        .filter(|l| match hosts {
+            None => true,
+            Some(hs) => {
+                let line_host = l
+                    .split_whitespace()
+                    .find_map(|t| t.strip_prefix("host="))
+                    .unwrap_or("");
+                hs.iter().any(|h| h == line_host)
+            }
+        })
+        .map(|s| s.to_string())
+        .collect();
+    if lines.len() > limit {
+        lines = lines.split_off(lines.len() - limit);
+    }
+    lines
+}
+
+fn log_limit(q: &HashMap<String, String>) -> usize {
+    q.get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300usize)
+        .clamp(1, 1000)
+}
+
+async fn proxy_host_log_lines(
+    st: &AppState,
+    id: i64,
+    limit: usize,
+) -> Result<Vec<String>, (StatusCode, Json<Value>)> {
+    let host = st
+        .store
+        .get(Kind::ProxyHosts, id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    let domains: Vec<String> =
+        serde_json::from_value(host["domain_names"].clone()).unwrap_or_default();
+    Ok(read_access_log(st, Some(&domains), limit))
+}
+
+async fn logs_h(
+    State(st): State<Arc<AppState>>,
+    _auth: AuthUser,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let source = q.get("source").map(|s| s.as_str()).unwrap_or("global");
+    let limit = log_limit(&q);
+    if source.is_empty() || source == "global" {
+        return Ok(Json(json!({ "lines": read_access_log(&st, None, limit) })));
+    }
+    let id: i64 = source
+        .parse()
+        .map_err(|_| bad("source must be 'global' or a proxy host id"))?;
+    let lines = proxy_host_log_lines(&st, id, limit).await?;
+    Ok(Json(json!({ "lines": lines })))
+}
+
+async fn proxy_host_logs_h(
+    State(st): State<Arc<AppState>>,
+    _auth: AuthUser,
+    Path(id): Path<i64>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let lines = proxy_host_log_lines(&st, id, log_limit(&q)).await?;
+    Ok(Json(json!({ "lines": lines })))
 }
 
 // ---------- audit + settings ----------
@@ -523,7 +1244,8 @@ async fn audit_h(
     Ok(Json(json!(items)))
 }
 
-async fn settings_get_h(State(st): State<Arc<AppState>>, _auth: AuthUser) -> ApiResult {
+async fn settings_get_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
+    require_admin(&auth)?;
     Ok(Json(st.store.settings_get().map_err(|e| bad(&e))?))
 }
 
@@ -532,6 +1254,7 @@ async fn settings_put_h(
     auth: AuthUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     if !body.is_object() {
         return Err(bad("settings must be a JSON object"));
     }
@@ -556,7 +1279,7 @@ fn resource(router: Router<Arc<AppState>>, base: &str, kind: Kind) -> Router<Arc
             }),
         )
         .route(
-            &format!("{base}/:id"),
+            &format!("{base}/{{id}}"),
             get({
                 let k = kind;
                 move |st, a, p| get_h(st, a, k, p)
@@ -571,7 +1294,7 @@ fn resource(router: Router<Arc<AppState>>, base: &str, kind: Kind) -> Router<Arc
             }),
         )
         .route(
-            &format!("{base}/:id/toggle"),
+            &format!("{base}/{{id}}/toggle"),
             post({
                 let k = kind;
                 move |st, a, p| toggle_h(st, a, k, p)
@@ -581,25 +1304,86 @@ fn resource(router: Router<Arc<AppState>>, base: &str, kind: Kind) -> Router<Arc
 
 pub fn router(state: Arc<AppState>) -> Router {
     let mut r = Router::new()
+        .route("/api/health", get(health_h))
         .route("/api/setup", post(setup_h))
         .route("/api/auth/login", post(login_h))
         .route("/api/auth/me", get(me_h))
         .route("/api/dashboard", get(dashboard_h))
         .route("/api/users", get(users_list_h).post(user_create_h))
         .route(
-            "/api/users/:id",
+            "/api/users/{id}",
             get(user_get_h).put(user_update_h).delete(user_delete_h),
         )
-        .route("/api/users/:id/toggle", post(user_toggle_h))
+        .route("/api/users/{id}/toggle", post(user_toggle_h))
         .route("/api/audit-log", get(audit_h))
-        .route("/api/settings", get(settings_get_h).put(settings_put_h));
+        .route("/api/settings", get(settings_get_h).put(settings_put_h))
+        .route("/api/certificates/{id}/renew", post(cert_renew_h))
+        .route("/api/certificates/{id}/acme", get(cert_acme_h))
+        .route("/api/certificates/{id}/validate", post(cert_validate_h))
+        .route("/api/certificates/{id}/test-http", post(cert_test_http_h))
+        .route(
+            "/api/certificates/{id}/download",
+            get(cert_download_h).post(cert_download_h),
+        )
+        .route("/api/logs", get(logs_h))
+        .route("/api/proxy-hosts/{id}/logs", get(proxy_host_logs_h));
     r = resource(r, "/api/proxy-hosts", Kind::ProxyHosts);
     r = resource(r, "/api/redirection-hosts", Kind::RedirectionHosts);
     r = resource(r, "/api/dead-hosts", Kind::DeadHosts);
     r = resource(r, "/api/streams", Kind::Streams);
     r = resource(r, "/api/certificates", Kind::Certificates);
     r = resource(r, "/api/access-lists", Kind::AccessLists);
-    r.with_state(state)
+    r.fallback(static_fallback).with_state(state)
+}
+
+/// Static panel UI (the built frontend in `PPM_WEB_DIR`, default
+/// `/app/frontend`). Everything not under `/api/` is served from disk;
+/// unknown paths fall back to `index.html` so SPA routes work. This was
+/// missing entirely until the live deploy exposed it (panel root
+/// returned 404 while /api/health was 200, 2026-12-11).
+async fn static_fallback(uri: Uri) -> Response {
+    let path = uri.path();
+    if path.starts_with("/api/") {
+        return err(StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let web_dir =
+        std::env::var("PPM_WEB_DIR").unwrap_or_else(|_| "/app/frontend".to_string());
+    let root = std::path::Path::new(&web_dir);
+    let rel = path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if rel.split('/').any(|seg| seg == "..") {
+        return err(StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let file = root.join(rel);
+    let target = if file.is_file() {
+        file
+    } else {
+        root.join("index.html")
+    };
+    match std::fs::read(&target) {
+        Ok(bytes) => {
+            let content_type = match target.extension().and_then(|e| e.to_str()) {
+                Some("html") => "text/html; charset=utf-8",
+                Some("css") => "text/css; charset=utf-8",
+                Some("js") => "text/javascript; charset=utf-8",
+                Some("svg") => "image/svg+xml",
+                Some("png") => "image/png",
+                Some("jpg") | Some("jpeg") => "image/jpeg",
+                Some("ico") => "image/x-icon",
+                Some("woff2") => "font/woff2",
+                Some("woff") => "font/woff",
+                Some("json") | Some("map") => "application/json",
+                _ => "application/octet-stream",
+            };
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, content_type)],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => err(StatusCode::NOT_FOUND, "not found").into_response(),
+    }
 }
 
 pub async fn serve(state: Arc<AppState>, addr: &str) -> Result<(), String> {
@@ -607,9 +1391,13 @@ pub async fn serve(state: Arc<AppState>, addr: &str) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     log::info!("admin api listening on {addr}");
-    axum::serve(listener, router(state))
-        .await
-        .map_err(|e| e.to_string())
+    // ConnectInfo supplies the client address for the login rate limiter.
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -622,5 +1410,395 @@ mod tests {
         assert_eq!(days_from_civil(2000, 1, 1), 10957);
         assert_eq!(iso_date_days("2027-03-09T00:00:00Z"), Some(days_from_civil(2027, 3, 9)));
         assert_eq!(iso_date_days("garbage"), None);
+    }
+
+    #[test]
+    fn civil_roundtrip_and_iso() {
+        for (y, m, d) in [(1970, 1, 1), (2000, 2, 29), (2027, 3, 9), (2038, 1, 19)] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+        assert_eq!(iso_from_unix(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            iso_from_unix(days_from_civil(2027, 3, 9) * 86400 + 3661),
+            "2027-03-09T01:01:01Z"
+        );
+    }
+
+    #[test]
+    fn asn1_print_parse() {
+        let expected = days_from_civil(2027, 3, 9) * 86400;
+        assert_eq!(asn1_print_to_unix("Mar  9 00:00:00 2027 GMT"), Some(expected));
+        assert_eq!(asn1_print_to_unix("Dec 25 23:59:59 2026 GMT"),
+            Some(days_from_civil(2026, 12, 25) * 86400 + 86399));
+        assert_eq!(asn1_print_to_unix("garbage"), None);
+    }
+
+    #[test]
+    fn inspect_rejects_garbage() {
+        assert!(inspect_certificate("not a pem", None).is_err());
+        assert!(inspect_certificate("", None).is_err());
+    }
+
+    // ---------- security track (SECURITY-REVIEW fixes) ----------
+
+    fn test_state(tag: &str) -> (Arc<AppState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ppm-api-test-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        (
+            Arc::new(AppState {
+                store,
+                jwt_secret: "test-secret-for-unit-tests-only".to_string(),
+                login_limiter: LoginLimiter::new(),
+            }),
+            dir,
+        )
+    }
+
+    fn make_user(st: &AppState, email: &str, roles: &[&str]) -> i64 {
+        let hash = hash_password("password-9-chars").unwrap();
+        let roles: Vec<String> = roles.iter().map(|s| s.to_string()).collect();
+        st.store.create_user(email, "T", &hash, &roles).unwrap()
+    }
+
+    fn auth_of(st: &AppState, id: i64) -> AuthUser {
+        let u = st.store.user_by_id(id).unwrap().unwrap();
+        AuthUser {
+            id: u.id,
+            email: u.email,
+            roles: u.roles,
+        }
+    }
+
+    async fn extract(st: &Arc<AppState>, token: &str) -> Result<AuthUser, StatusCode> {
+        let req = axum::http::Request::builder()
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(())
+            .unwrap();
+        let (mut parts, _) = req.into_parts();
+        AuthUser::from_request_parts(&mut parts, st)
+            .await
+            .map_err(|(s, _)| s)
+    }
+
+    #[tokio::test]
+    async fn non_admin_cannot_manage_users_or_settings_or_download() {
+        // SECURITY-REVIEW #1/#2/#5.
+        let (st, dir) = test_state("roles");
+        let admin_id = make_user(&st, "admin@x.com", &["admin"]);
+        let viewer_id = make_user(&st, "view@x.com", &["viewer"]);
+        let admin = auth_of(&st, admin_id);
+        let viewer = auth_of(&st, viewer_id);
+
+        // Non-admin: every user-management handler refuses with 403.
+        let r = user_create_h(
+            State(st.clone()),
+            viewer.clone(),
+            Json(json!({"email":"n@x.com","name":"N","password":"password-9"})),
+        )
+        .await;
+        assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+        let r = users_list_h(State(st.clone()), viewer.clone()).await;
+        assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+        let r = user_delete_h(State(st.clone()), viewer.clone(), Path(viewer_id)).await;
+        assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+        let r = settings_put_h(
+            State(st.clone()),
+            viewer.clone(),
+            Json(json!({"x": 1})),
+        )
+        .await;
+        assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+        // Non-admin: private-key download refuses with 403 (gate runs
+        // before any file access, so a nonexistent cert still yields 403).
+        let r = cert_download_h(State(st.clone()), viewer.clone(), Path(1)).await;
+        assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // Admin passes the gates.
+        assert!(users_list_h(State(st.clone()), admin.clone()).await.is_ok());
+        assert!(settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"x": 1})),
+        )
+        .await
+        .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn created_user_defaults_to_non_admin_and_roles_are_whitelisted() {
+        // SECURITY-REVIEW #2.
+        let (st, dir) = test_state("defaults");
+        let admin_id = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, admin_id);
+
+        // No roles field -> least privilege, never admin.
+        let r = user_create_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"email":"a@x.com","name":"A","password":"password-9"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.0["roles"], json!(["user"]));
+
+        // Unknown role -> 400.
+        let r = user_create_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"email":"b@x.com","name":"B","password":"password-9","roles":["superuser"]})),
+        )
+        .await;
+        assert_eq!(r.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // An admin may explicitly grant admin.
+        let r = user_create_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"email":"c@x.com","name":"C","password":"password-9","roles":["admin"]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.0["roles"], json!(["admin"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn token_dies_when_user_disabled_or_deleted() {
+        // SECURITY-REVIEW #3: the extractor re-checks the DB row.
+        let (st, dir) = test_state("revocation");
+        let uid = make_user(&st, "u@x.com", &["user"]);
+        let token = issue_token(&st.jwt_secret, uid, "u@x.com").unwrap();
+        assert!(extract(&st, &token).await.is_ok());
+
+        st.store.toggle_user(uid).unwrap(); // disable
+        let r = extract(&st, &token).await;
+        assert_eq!(r.unwrap_err(), StatusCode::UNAUTHORIZED);
+
+        st.store.toggle_user(uid).unwrap(); // re-enable
+        assert!(extract(&st, &token).await.is_ok());
+
+        st.store.delete_user(uid).unwrap();
+        let r = extract(&st, &token).await;
+        assert_eq!(r.unwrap_err(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn access_list_hashes_never_leave_the_api() {
+        // SECURITY-REVIEW #4 (+ #16 raw-hash rejection).
+        let (st, dir) = test_state("masking");
+        let uid = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, uid);
+        let body = json!({
+            "id": 0,
+            "name": "office",
+            "satisfy_any": false,
+            "pass_auth": true,
+            "clients": [{"address": "10.0.0.0/8", "directive": "allow"}],
+            "auth_items": [{"username": "bob", "password": "bobs-password-9"}]
+        });
+        let created = create_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::AccessLists,
+            Json(body.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.0["auth_items"][0]["password"], json!(PASSWORD_MASK));
+        let id = created.0["id"].as_i64().unwrap();
+
+        // The stored document still carries the real bcrypt hash (the
+        // data plane needs it); only API output is masked.
+        let stored = st.store.get(Kind::AccessLists, id).unwrap().unwrap();
+        let stored_pw = stored["auth_items"][0]["password"].as_str().unwrap();
+        assert!(stored_pw.starts_with("$2"), "stored value must stay a hash");
+
+        // List and get are masked too.
+        let listed = list_h(State(st.clone()), admin.clone(), Kind::AccessLists)
+            .await
+            .unwrap();
+        assert_eq!(listed.0[0]["auth_items"][0]["password"], json!(PASSWORD_MASK));
+        let got = get_h(State(st.clone()), admin.clone(), Kind::AccessLists, Path(id))
+            .await
+            .unwrap();
+        assert_eq!(got.0["auth_items"][0]["password"], json!(PASSWORD_MASK));
+
+        // Update round-trip with the mask keeps the stored hash.
+        let mut roundtrip = body.clone();
+        roundtrip["auth_items"][0]["password"] = json!(PASSWORD_MASK);
+        let updated = update_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::AccessLists,
+            Path(id),
+            Json(roundtrip),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.0["auth_items"][0]["password"], json!(PASSWORD_MASK));
+        let stored2 = st.store.get(Kind::AccessLists, id).unwrap().unwrap();
+        assert_eq!(stored2["auth_items"][0]["password"], json!(stored_pw));
+
+        // A foreign raw hash is rejected (no policy bypass).
+        let mut evil = body.clone();
+        evil["auth_items"][0]["password"] =
+            json!("$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234");
+        let r = update_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::AccessLists,
+            Path(id),
+            Json(evil),
+        )
+        .await;
+        assert!(r.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ssrf_guard_blocks_private_forward_targets_by_default() {
+        // SECURITY-REVIEW #6 at validation time.
+        let (st, dir) = test_state("ssrf");
+        let uid = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, uid);
+        let host_body = |fh: &str| {
+            json!({
+                "id": 0,
+                "domain_names": ["app.example.com"],
+                "forward_scheme": "http",
+                "forward_host": fh,
+                "forward_port": 8080,
+                "certificate_id": null,
+                "ssl_forced": false,
+                "http2_support": false,
+                "hsts_enabled": false,
+                "block_exploits": false,
+                "websocket_support": false,
+                "access_list_id": null,
+                "locations": [],
+                "enabled": true
+            })
+        };
+        for target in ["169.254.169.254", "127.0.0.1", "10.0.0.9", "localhost"] {
+            let r = create_h(
+                State(st.clone()),
+                admin.clone(),
+                Kind::ProxyHosts,
+                Json(host_body(target)),
+            )
+            .await;
+            assert!(r.is_err(), "target {target} must be refused by default");
+        }
+        // With the explicit opt-in the same target is accepted.
+        st.store
+            .settings_put(&json!({ "allow_private_upstreams": true }))
+            .unwrap();
+        let r = create_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::ProxyHosts,
+            Json(host_body("127.0.0.1")),
+        )
+        .await;
+        assert!(r.is_ok(), "opt-in must allow local upstreams: {r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cert_upload_requires_matching_key_and_writes_key_0600() {
+        // SECURITY-REVIEW #15 (key match) + #9 (key file mode).
+        use crate::fixtures::{CERT_A, KEY_A, KEY_B};
+        let (st, dir) = test_state("certmatch");
+        let uid = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, uid);
+        let body = |cert: &str, key: &str| {
+            json!({
+                "id": 0,
+                "domain_names": ["a.example.com"],
+                "provider": "custom",
+                "cert_pem": cert,
+                "key_pem": key,
+                "expires_at": null,
+                "auto_renew": false,
+                "enabled": true
+            })
+        };
+        // Mismatched pair (cert A + key B) is refused.
+        let r = create_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::Certificates,
+            Json(body(CERT_A, KEY_B)),
+        )
+        .await;
+        assert!(r.is_err(), "mismatched cert/key must be refused");
+        // Matching pair is accepted; the key file lands with mode 600.
+        let ok = create_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::Certificates,
+            Json(body(CERT_A, KEY_A)),
+        )
+        .await
+        .unwrap();
+        let id = ok.0["id"].as_i64().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(format!("certs/{id}.key")))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "cert key mode was {mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_limiter_locks_after_nine_failures() {
+        // SECURITY-REVIEW #8.
+        let lim = LoginLimiter::new();
+        let key = "1.2.3.4|u@x.com";
+        let t0 = 1_000_000;
+        for i in 0..8 {
+            lim.record_failure(key, t0 + i);
+            assert!(!lim.is_locked(key, t0 + i));
+        }
+        lim.record_failure(key, t0 + 9);
+        assert!(lim.is_locked(key, t0 + 9));
+        // Lock lasts 9 minutes.
+        assert!(lim.is_locked(key, t0 + 9 + 539));
+        assert!(!lim.is_locked(key, t0 + 9 + 541));
+        // Success clears the slate.
+        lim.record_failure(key, t0);
+        lim.record_success(key);
+        assert!(!lim.is_locked(key, t0));
+        // A fresh window resets the counter.
+        for i in 0..8 {
+            lim.record_failure(key, t0 + 10_000 + i);
+        }
+        assert!(!lim.is_locked(key, t0 + 10_010));
+    }
+
+    #[test]
+    fn roles_parsing_defaults_and_whitelist() {
+        assert_eq!(parse_roles(&json!({})).unwrap(), vec!["user".to_string()]);
+        assert_eq!(
+            parse_roles(&json!({"roles": []})).unwrap(),
+            vec!["user".to_string()]
+        );
+        assert_eq!(
+            parse_roles(&json!({"roles": ["viewer", "viewer"]})).unwrap(),
+            vec!["viewer".to_string()]
+        );
+        assert!(parse_roles(&json!({"roles": ["root"]})).is_err());
     }
 }

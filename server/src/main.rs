@@ -9,13 +9,19 @@
 //!   PPM_ADMIN_ADDR  API listen address (default 0.0.0.0:81)
 //!   PPM_HTTP_ADDR   plain-HTTP listen address (default 0.0.0.0:80)
 //!   PPM_HTTPS_ADDR  TLS listen address (default 0.0.0.0:443)
+//!   PPM_ACME_EMAIL / PPM_ACME_STAGING / PPM_ACME_DIRECTORY
+//!                   Let's Encrypt account + directory (see acme.rs)
 
 mod access;
+mod acme;
 mod api;
+#[cfg(test)]
+mod fixtures;
 mod auth;
 mod model;
 mod proxy;
 mod store;
+mod streams;
 mod validate;
 
 use pingora::listeners::tls::TlsSettings;
@@ -76,7 +82,9 @@ fn main() {
         let state = Arc::new(api::AppState {
             store: store.clone(),
             jwt_secret,
+            login_limiter: api::LoginLimiter::new(),
         });
+        let admin_addr = admin_addr.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -87,6 +95,19 @@ fn main() {
             }
         });
     }
+
+    // Stream manager: dynamic L4 (TCP) listeners for the panel's Streams.
+    // Pingora services are boot-time only, so a supervisor reconciles the
+    // listener set from the store on the snapshot poller's 5s cadence
+    // (snapshot.json itself carries no streams — see streams.rs).
+    let _stream_manager = streams::StreamManager::spawn(store.clone());
+
+    // ACME (Let's Encrypt) worker: queue-driven issuance/renewal on its
+    // own thread. The ChallengeStore is the one object shared with the
+    // data plane: the worker registers HTTP-01 tokens in it, the port-80
+    // service serves them before any routing or redirect.
+    let challenges = Arc::new(acme::ChallengeStore::new());
+    acme::spawn(store.clone(), challenges.clone(), data_dir.clone());
 
     // Data plane: Pingora (this thread runs it forever).
     let mut server = Server::new(None).unwrap();
@@ -101,6 +122,8 @@ fn main() {
         ManagerProxy {
             snapshot: snapshot.clone(),
             tls: true,
+            data_dir: data_dir.clone(),
+            challenges: challenges.clone(),
         },
     );
     tls_proxy.add_tls_with_settings(&https_addr, None, tls_settings);
@@ -111,6 +134,8 @@ fn main() {
         ManagerProxy {
             snapshot,
             tls: false,
+            data_dir,
+            challenges,
         },
     );
     http_proxy.add_tcp(&http_addr);

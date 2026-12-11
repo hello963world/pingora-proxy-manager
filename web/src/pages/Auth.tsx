@@ -1,23 +1,24 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, ApiError, setToken } from "../api/client";
+import { LangSwitch, ThemeSwitch } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
 
 function AuthShell({ title, children }: { title: string; children: React.ReactNode }) {
-	const { lang, setLang } = useLocale();
+	const { t } = useLocale();
 	return (
 		<div className="ppm-auth">
 			<div className="card ppm-auth-card">
 				<div className="card-body">
-					<h2 className="ppm-auth-title">{title}</h2>
+					<div className="ppm-auth-head">
+						<img className="ppm-logo-lg" src="/logo.svg" alt="" width="54" height="54" />
+						<h2 className="ppm-auth-title">{title}</h2>
+						<div className="text-secondary">{t("appName")}</div>
+					</div>
 					{children}
-					<div className="ppm-auth-lang">
-						<button type="button" className={`btn btn-sm ${lang === "fa" ? "btn-primary" : ""}`} onClick={() => setLang("fa")}>
-							فارسی
-						</button>
-						<button type="button" className={`btn btn-sm ${lang === "en" ? "btn-primary" : ""}`} onClick={() => setLang("en")}>
-							English
-						</button>
+					<div className="ppm-auth-switches">
+						<LangSwitch />
+						<ThemeSwitch />
 					</div>
 				</div>
 			</div>

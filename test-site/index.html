@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>سایت تست — Pingora Proxy Manager</title>
+<style>
+  :root {
+    --bg: #FFFFFF;
+    --surface: #FFFFFF;
+    --surface-muted: #F3F3F3;
+    --fg: #1D1D1D;
+    --muted: #666666;
+    --border: #E5E5E5;
+    --primary: #F6821F;
+    --primary-hover: #DD7011;
+    --gradient: linear-gradient(135deg, #F6821F, #FBAD41);
+    --link: #0051C3;
+    --success: #17B169;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: IRANSans, Inter, "Segoe UI", Tahoma, sans-serif;
+    background: var(--surface-muted);
+    color: var(--fg);
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 36px 18px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    max-width: 612px;
+    width: 100%;
+    padding: 36px;
+    text-align: center;
+  }
+  .logo { width: 72px; height: 72px; margin-bottom: 18px; }
+  h1 { font-size: 24px; font-weight: 700; margin-bottom: 9px; }
+  .subtitle { color: var(--muted); font-size: 15px; line-height: 1.9; margin-bottom: 18px; }
+  .badge {
+    display: inline-block;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 13px;
+    color: var(--muted);
+    margin-bottom: 27px;
+  }
+  .badge b { color: var(--success); font-weight: 700; }
+  .actions { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .btn {
+    display: inline-block;
+    text-decoration: none;
+    border-radius: 6px;
+    padding: 9px 18px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .btn-primary { background: var(--gradient); color: #1D1D1D; }
+  .btn-primary:hover { background: var(--primary-hover); color: #FFFFFF; }
+  .btn-secondary { border: 1px solid var(--border); color: var(--fg); background: var(--surface); }
+  .btn-secondary:hover { border-color: var(--primary); color: var(--primary); }
+  .en { direction: ltr; unicode-bidi: embed; }
+  .foot { margin-top: 27px; font-size: 12px; color: var(--muted); }
+  code { font-family: "Geist Mono", Consolas, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Pingora Proxy Manager">
+      <defs>
+        <linearGradient id="ppm-g" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stop-color="#F6821F"/>
+          <stop offset="1" stop-color="#FBAD41"/>
+        </linearGradient>
+      </defs>
+      <rect x="3" y="3" width="42" height="42" rx="9" fill="url(#ppm-g)"/>
+      <g fill="#FFFFFF">
+        <circle cx="24" cy="19" r="6.5"/>
+        <circle cx="17.5" cy="23.5" r="4.5"/>
+        <circle cx="30.5" cy="23.5" r="4.5"/>
+        <rect x="13" y="23.5" width="22" height="5.5" rx="2.75"/>
+      </g>
+      <path d="M15 36.5 H33 M19.5 32 L15 36.5 L19.5 41 M28.5 32 L33 36.5 L28.5 41" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <h1>سایت تست — <span class="en">Pingora Proxy Manager</span></h1>
+    <p class="subtitle">
+      این سایت هیچ وب‌سرور داخلی ندارد؛ یک برنامهٔ ساده است که خودش روی پورت
+      <code>8080</code> گوش می‌دهد و فقط از طریق پنل
+      <span class="en">Pingora Proxy Manager</span>
+      به اینترنت سرو می‌شود.
+      <br>
+      <span class="en">This site has no built-in web server. It is a single small program listening on port 8080, published only through the Pingora Proxy Manager panel.</span>
+    </p>
+    <div class="badge">مسیر ترافیک: <b>دامنه ← PPM ← این برنامه</b></div>
+    <div class="actions">
+      <a class="btn btn-primary" href="/echo">مشاهدهٔ هدرهای دریافتی <span class="en">/echo</span></a>
+      <a class="btn btn-secondary" href="/health">سلامت سرویس <span class="en">/health</span></a>
+    </div>
+    <p class="foot">در صفحهٔ <span class="en">/echo</span> هدرهای <span class="en">X-Forwarded-For / Proto / Host</span> که PPM پاس کرده دیده می‌شود.</p>
+  </main>
+</body>
+</html>

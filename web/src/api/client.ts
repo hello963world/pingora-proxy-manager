@@ -84,7 +84,7 @@ export const api = {
 	setup: (body: { name: string; email: string; password: string }) =>
 		request<{ token?: string }>("/setup", { method: "POST", body: JSON.stringify(body) }),
 	login: (email: string, password: string) =>
-		request<{ token: string }>("/auth/login", { method: "POST", body: JSON.stringify({ identity: email, secret: password }) }),
+		request<{ token: string }>("/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
 	me: () => request<import("./types").User>("/auth/me"),
 	dashboard: () => request<import("./types").DashboardData>("/dashboard"),
 	settings: () => request<import("./types").SettingsData>("/settings"),
