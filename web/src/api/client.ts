@@ -209,4 +209,78 @@ export const api = {
 	getRequestLogStats: () => request<import("./types").RequestLogStats>("/request-logs/stats"),
 	logs: (source: string) => request<{ lines: string[] } | string[]>(`/logs?source=${encodeURIComponent(source)}`),
 	proxyHostLogs: (id: number) => request<{ lines: string[] } | string[]>(`/proxy-hosts/${id}/logs`),
+	cfStatus: () => request<CfStatus>("/cloudflare/status"),
+	cfSetToken: (token: string) =>
+		request<CfStatus>("/cloudflare/token", { method: "PUT", body: JSON.stringify({ token }) }),
+	cfDeleteToken: () => request<{ connected: boolean }>("/cloudflare/token", { method: "DELETE" }),
+	cfZones: () => request<CfZone[]>("/cloudflare/zones"),
+	cfDnsList: (zid: string) => request<CfDnsRecord[]>(`/cloudflare/zones/${zid}/dns`),
+	cfDnsCreate: (zid: string, body: CfDnsRecordInput) =>
+		request<CfDnsRecord>(`/cloudflare/zones/${zid}/dns`, { method: "POST", body: JSON.stringify(body) }),
+	cfDnsUpdate: (zid: string, rid: string, body: CfDnsRecordInput) =>
+		request<CfDnsRecord>(`/cloudflare/zones/${zid}/dns/${rid}`, {
+			method: "PUT",
+			body: JSON.stringify(body),
+		}),
+	cfDnsDelete: async (zid: string, rid: string) => {
+		await request(`/cloudflare/zones/${zid}/dns/${rid}`, { method: "DELETE" });
+	},
+	cfZoneSettings: (zid: string) => request<CfZoneSettings>(`/cloudflare/zones/${zid}/settings`),
+	cfPatchSetting: (zid: string, key: string, value: string | number | boolean) =>
+		request<unknown>(`/cloudflare/zones/${zid}/settings/${key}`, {
+			method: "PATCH",
+			body: JSON.stringify({ value }),
+		}),
+	cfPurge: (zid: string, body: { everything: true } | { files: string[] }) =>
+		request<unknown>(`/cloudflare/zones/${zid}/purge`, { method: "POST", body: JSON.stringify(body) }),
+	cfCacheSettings: (zid: string) => request<CfCacheSettings>(`/cloudflare/zones/${zid}/cache-settings`),
+	cfPatchCacheSettings: (zid: string, body: { tiered_cache?: string; cache_reserve?: string }) =>
+		request<CfCacheSettings>(`/cloudflare/zones/${zid}/cache-settings`, {
+			method: "PATCH",
+			body: JSON.stringify(body),
+		}),
 };
+
+/* ---------- Cloudflare ---------- */
+
+export interface CfStatus {
+	connected: boolean;
+	token_masked: string | null;
+	account_email: string | null;
+}
+
+export interface CfZone {
+	id: string;
+	name: string;
+	status: string;
+	plan: string;
+}
+
+export interface CfDnsRecord {
+	id: string;
+	type: string;
+	name: string;
+	content: string;
+	ttl: number;
+	proxied: boolean;
+	priority?: number | null;
+}
+
+export interface CfDnsRecordInput {
+	type: string;
+	name: string;
+	content: string;
+	ttl?: number;
+	proxied?: boolean;
+	priority?: number;
+}
+
+/** Zone settings are plan-dependent: any subset of the known keys may
+    be present, and values keep the bool/number/string shape the API
+    returns them in. */
+export type CfZoneSettings = Record<string, string | number | boolean>;
+
+export interface CfCacheSettings {
+	tiered_cache: string | null;
+	cache_reserve: string | null;
+}

@@ -165,13 +165,13 @@ impl Default for TotpLimiter {
     }
 }
 
-type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
+pub(crate) type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
-fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<Value>) {
+pub(crate) fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg })))
 }
 
-fn bad(msg: &str) -> (StatusCode, Json<Value>) {
+pub(crate) fn bad(msg: &str) -> (StatusCode, Json<Value>) {
     err(StatusCode::BAD_REQUEST, msg)
 }
 
@@ -198,7 +198,7 @@ impl AuthUser {
 
 /// Gate for admin-only handlers (user management, settings, private-key
 /// download). Role comes from the DB row loaded by the extractor.
-fn require_admin(auth: &AuthUser) -> Result<(), (StatusCode, Json<Value>)> {
+pub(crate) fn require_admin(auth: &AuthUser) -> Result<(), (StatusCode, Json<Value>)> {
     if auth.is_admin() {
         Ok(())
     } else {
@@ -2066,7 +2066,14 @@ async fn audit_h(
 
 async fn settings_get_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
     require_admin(&auth)?;
-    Ok(Json(st.store.settings_get().map_err(|e| bad(&e))?))
+    let mut doc = st.store.settings_get().map_err(|e| bad(&e))?;
+    // The Cloudflare API token lives in this document but must never
+    // leave through the API (see cloudflare.rs); it is managed only
+    // via the dedicated /api/cloudflare/token endpoint.
+    if let Some(obj) = doc.as_object_mut() {
+        obj.remove(crate::cloudflare::TOKEN_KEY);
+    }
+    Ok(Json(doc))
 }
 
 async fn settings_put_h(
@@ -2078,8 +2085,22 @@ async fn settings_put_h(
     if !body.is_object() {
         return Err(bad("settings must be a JSON object"));
     }
+    // Preserve the stored Cloudflare token across settings saves and
+    // ignore any token sent here — it is set only via
+    // /api/cloudflare/token after live verification.
+    let existing = crate::cloudflare::stored_token(&st.store);
+    let mut body = body;
+    let obj = body.as_object_mut().expect("checked object above");
+    obj.remove(crate::cloudflare::TOKEN_KEY);
+    if let Some(token) = existing {
+        obj.insert(crate::cloudflare::TOKEN_KEY.to_string(), json!(token));
+    }
     st.store.settings_put(&body).map_err(|e| bad(&e))?;
     st.store.audit(auth.id, "update", "settings", 0);
+    // Return the document as the client sees it: without the token.
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove(crate::cloudflare::TOKEN_KEY);
+    }
     Ok(Json(body))
 }
 
@@ -2202,7 +2223,38 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/logs", get(logs_h))
         .route("/api/proxy-hosts/{id}/logs", get(proxy_host_logs_h))
         .route("/api/request-logs", get(request_logs_h))
-        .route("/api/request-logs/stats", get(request_logs_stats_h));
+        .route("/api/request-logs/stats", get(request_logs_stats_h))
+        .route("/api/cloudflare/status", get(crate::cloudflare::status_h))
+        .route(
+            "/api/cloudflare/token",
+            put(crate::cloudflare::token_put_h).delete(crate::cloudflare::token_delete_h),
+        )
+        .route("/api/cloudflare/zones", get(crate::cloudflare::zones_h))
+        .route(
+            "/api/cloudflare/zones/{zid}/dns",
+            get(crate::cloudflare::dns_list_h).post(crate::cloudflare::dns_create_h),
+        )
+        .route(
+            "/api/cloudflare/zones/{zid}/dns/{rid}",
+            put(crate::cloudflare::dns_update_h).delete(crate::cloudflare::dns_delete_h),
+        )
+        .route(
+            "/api/cloudflare/zones/{zid}/settings",
+            get(crate::cloudflare::settings_get_h),
+        )
+        .route(
+            "/api/cloudflare/zones/{zid}/settings/{key}",
+            axum::routing::patch(crate::cloudflare::settings_patch_h),
+        )
+        .route(
+            "/api/cloudflare/zones/{zid}/purge",
+            post(crate::cloudflare::purge_h),
+        )
+        .route(
+            "/api/cloudflare/zones/{zid}/cache-settings",
+            get(crate::cloudflare::cache_settings_get_h)
+                .patch(crate::cloudflare::cache_settings_patch_h),
+        );
     r = resource(r, "/api/proxy-hosts", Kind::ProxyHosts);
     r = resource(r, "/api/redirection-hosts", Kind::RedirectionHosts);
     r = resource(r, "/api/dead-hosts", Kind::DeadHosts);

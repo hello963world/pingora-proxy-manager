@@ -35,6 +35,11 @@ base64 = "0.23"
 bytes = "1"
 # statvfs for the /api/system disk figures (see api.rs sysstat module).
 libc = "0.2"
+# Cloudflare control plane (see cloudflare.rs): outbound HTTPS to
+# api.cloudflare.com only, on panel demand — no background tasks.
+# rustls (not native-tls) keeps the binary free of an OpenSSL runtime
+# dependency; the data plane's inbound TLS stays on Pingora's BoringSSL.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 [profile.release]
 opt-level = 2

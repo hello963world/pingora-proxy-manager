@@ -18,6 +18,7 @@ mod api;
 #[cfg(test)]
 mod fixtures;
 mod auth;
+mod cloudflare;
 mod model;
 mod panel;
 mod proxy;

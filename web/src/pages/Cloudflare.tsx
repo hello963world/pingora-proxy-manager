@@ -1,0 +1,1143 @@
+import {
+	IconActivity,
+	IconArrowsExchange,
+	IconBolt,
+	IconCheck,
+	IconClock,
+	IconCloud,
+	IconCloudOff,
+	IconDatabase,
+	IconEdit,
+	IconFlame,
+	IconGauge,
+	IconLock,
+	IconNetwork,
+	IconPlus,
+	IconSearch,
+	IconSettings,
+	IconShield,
+	IconShieldLock,
+	IconTrash,
+	IconWorldWww,
+} from "@tabler/icons-react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Badge as CossBadge } from "@/components/ui/badge";
+import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
+import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
+import { Frame, FrameDescription, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import {
+	ApiError,
+	api,
+	type CfCacheSettings,
+	type CfDnsRecord,
+	type CfStatus,
+	type CfZone,
+	type CfZoneSettings,
+} from "../api/client";
+import {
+	Alert,
+	Button,
+	ConfirmDialog,
+	FieldHelp,
+	FieldLabel as RowFieldLabel,
+	Input,
+	Segmented,
+	SelectField,
+	Switch,
+	Textarea,
+} from "../components/primitives";
+import { ConfirmDelete, EmptyState, ErrorState, Modal, PageHeader, Spinner } from "../components/ui";
+import { useLocale, type Dict } from "../context/LocaleContext";
+import { useToast } from "../context/ToastContext";
+
+type LoadState = "loading" | "error" | "ready";
+type Tab = "dns" | "settings" | "cache";
+
+/** coss settings row, same anatomy as the Settings page: title +
+    muted description at the start, control at the end. */
+function SettingRow({ title, desc, children }: { title: ReactNode; desc?: string; children: ReactNode }) {
+	return (
+		<div className="flex items-center justify-between gap-[18px] py-[12px]">
+			<div className="min-w-0">
+				<div className="text-[13.5px] font-medium">{title}</div>
+				{desc && <div className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">{desc}</div>}
+			</div>
+			<div className="shrink-0">{children}</div>
+		</div>
+	);
+}
+
+/** Row label with its 16px orange icon at the inline-start. */
+function RowTitle({ icon, label }: { icon: ReactNode; label: string }) {
+	return (
+		<span className="flex items-center gap-2">
+			{icon}
+			{label}
+		</span>
+	);
+}
+
+const rowIconProps = { size: 16, stroke: 1.5, className: "shrink-0 text-icon" } as const;
+
+/* ================= Connect ================= */
+
+function ConnectFrame({ onConnected }: { onConnected: (s: CfStatus) => void }) {
+	const { t } = useLocale();
+	const [token, setToken] = useState("");
+	const [error, setError] = useState("");
+	const [saving, setSaving] = useState(false);
+
+	const connect = async () => {
+		const value = token.trim();
+		if (!value) {
+			setError(t("validationRequired"));
+			return;
+		}
+		setSaving(true);
+		setError("");
+		try {
+			onConnected(await api.cfSetToken(value));
+		} catch (e) {
+			setError(e instanceof ApiError ? e.message : t("serverError"));
+			setSaving(false);
+		}
+	};
+
+	return (
+		<div className="mx-auto w-full max-w-[768px]">
+			<Frame>
+				<FrameHeader>
+					<FrameTitle className="flex items-center gap-2">
+						<IconCloud size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("cfConnectTitle")}
+					</FrameTitle>
+					<FrameDescription>{t("cfConnectDesc")}</FrameDescription>
+				</FrameHeader>
+				<FramePanel>
+					{error && <Alert>{error}</Alert>}
+					<RowFieldLabel htmlFor="cf-token">{t("cfApiToken")}</RowFieldLabel>
+					<div className="flex items-center gap-2">
+						<Input
+							id="cf-token"
+							type="password"
+							dir="ltr"
+							autoComplete="off"
+							className="flex-1"
+							value={token}
+							onChange={(e) => setToken(e.target.value)}
+							onKeyDown={(e) => {
+								if (e.key === "Enter") void connect();
+							}}
+						/>
+						<Button variant="primary" loading={saving} disabled={saving} onClick={() => void connect()}>
+							{t("cfConnect")}
+						</Button>
+					</div>
+				</FramePanel>
+			</Frame>
+		</div>
+	);
+}
+
+/* ================= DNS ================= */
+
+const RECORD_TYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "SRV", "CAA", "NS", "PTR"];
+/** Cloudflare only proxies A / AAAA / CNAME records. */
+const PROXYABLE_TYPES = ["A", "AAAA", "CNAME"];
+const PRIORITY_TYPES = ["MX", "SRV"];
+
+function DnsTab({ zoneId }: { zoneId: string }) {
+	const { t } = useLocale();
+	const toast = useToast();
+	const [records, setRecords] = useState<CfDnsRecord[]>([]);
+	const [state, setState] = useState<LoadState>("loading");
+	const [query, setQuery] = useState("");
+	const [typeFilter, setTypeFilter] = useState("all");
+	const [creating, setCreating] = useState(false);
+	const [editing, setEditing] = useState<CfDnsRecord | null>(null);
+	const [deleting, setDeleting] = useState<CfDnsRecord | null>(null);
+
+	const load = useCallback(async () => {
+		setState("loading");
+		try {
+			setRecords(await api.cfDnsList(zoneId));
+			setState("ready");
+		} catch {
+			setState("error");
+		}
+	}, [zoneId]);
+	useEffect(() => {
+		void load();
+	}, [load]);
+
+	const filtered = useMemo(
+		() =>
+			records.filter((r) => {
+				if (typeFilter !== "all" && r.type !== typeFilter) return false;
+				if (!query.trim()) return true;
+				const q = query.trim().toLowerCase();
+				return r.name.toLowerCase().includes(q) || r.content.toLowerCase().includes(q);
+			}),
+		[records, query, typeFilter],
+	);
+
+	const doDelete = async () => {
+		if (!deleting) return;
+		try {
+			await api.cfDnsDelete(zoneId, deleting.id);
+			toast.push("success", t("deleted"));
+		} catch (e) {
+			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+		}
+		setDeleting(null);
+		await load();
+	};
+
+	const headerRow = (
+		<TableRow>
+			<TableHead>{t("recordType")}</TableHead>
+			<TableHead>{t("cfRecordName")}</TableHead>
+			<TableHead>{t("cfRecordContent")}</TableHead>
+			<TableHead>{t("cfTtl")}</TableHead>
+			<TableHead>{t("proxied")}</TableHead>
+			<TableHead>{t("priority")}</TableHead>
+			<TableHead>{t("actions")}</TableHead>
+		</TableRow>
+	);
+
+	return (
+		<>
+			<div className="flex flex-wrap items-center gap-3">
+				<div className="relative w-full max-w-[300px]">
+					<IconSearch size={16} className="pointer-events-none absolute start-3 top-1/2 z-10 -translate-y-1/2 text-icon" />
+					<Input
+						className="ps-9"
+						type="search"
+						placeholder={t("search")}
+						value={query}
+						disabled={state === "loading"}
+						onChange={(e) => setQuery(e.target.value)}
+					/>
+				</div>
+				<div className="w-[144px]">
+					<SelectField
+						value={typeFilter}
+						onChange={setTypeFilter}
+						ariaLabel={t("recordType")}
+						options={[
+							{ value: "all", label: t("cfAllTypes") },
+							...RECORD_TYPES.map((rt) => ({ value: rt, label: rt })),
+						]}
+					/>
+				</div>
+				<span className="ms-auto flex items-center gap-3">
+					<span className="text-[13px] text-muted-foreground tabular-nums">
+						{state === "loading" ? <Skeleton className="h-4 w-9" /> : filtered.length}
+					</span>
+					<Button variant="primary" onClick={() => setCreating(true)}>
+						<IconPlus size={18} /> {t("create")}
+					</Button>
+				</span>
+			</div>
+			<Frame className="w-full">
+				{state === "loading" ? (
+					<Table variant="card">
+						<TableHeader>{headerRow}</TableHeader>
+						<TableBody>
+							{Array.from({ length: 6 }, (_, r) => (
+								<TableRow key={r}>
+									{Array.from({ length: 7 }, (_, c) => (
+										<TableCell key={c}>
+											<Skeleton className={`h-4 ${["w-1/3", "w-3/4", "w-1/2", "w-1/4"][c % 4]}`} />
+										</TableCell>
+									))}
+								</TableRow>
+							))}
+						</TableBody>
+					</Table>
+				) : state === "error" ? (
+					<FramePanel className="p-0">
+						<ErrorState onRetry={load} />
+					</FramePanel>
+				) : filtered.length === 0 ? (
+					<FramePanel className="p-0">
+						<EmptyState text={t("cfDnsEmpty")} />
+					</FramePanel>
+				) : (
+					<Table variant="card">
+						<TableHeader>{headerRow}</TableHeader>
+						<TableBody>
+							{filtered.map((r) => (
+								<TableRow key={r.id}>
+									<TableCell>
+										<CossBadge variant="secondary" className="font-mono">
+											{r.type}
+										</CossBadge>
+									</TableCell>
+									<TableCell>
+										<span dir="ltr" className="font-mono text-[13px]">
+											{r.name}
+										</span>
+									</TableCell>
+									<TableCell>
+										<span dir="ltr" title={r.content} className="block max-w-[360px] truncate font-mono text-[13px]">
+											{r.content}
+										</span>
+									</TableCell>
+									<TableCell>
+										{r.ttl === 1 ? t("ttlAuto") : <span className="tabular-nums">{r.ttl}</span>}
+									</TableCell>
+									<TableCell>
+										{r.proxied ? (
+											<IconCloud size={18} stroke={1.5} className="text-icon" aria-label={t("proxied")} />
+										) : (
+											<IconCloudOff size={18} stroke={1.5} className="text-muted-foreground" />
+										)}
+									</TableCell>
+									<TableCell>
+										<span className="tabular-nums">{r.priority != null ? r.priority : "—"}</span>
+									</TableCell>
+									<TableCell>
+										<div className="flex items-center gap-1">
+											<Button variant="ghost" iconOnly title={t("edit")} onClick={() => setEditing(r)}>
+												<IconEdit size={18} />
+											</Button>
+											<Button variant="ghost-danger" iconOnly title={t("delete")} onClick={() => setDeleting(r)}>
+												<IconTrash size={18} />
+											</Button>
+										</div>
+									</TableCell>
+								</TableRow>
+							))}
+						</TableBody>
+					</Table>
+				)}
+			</Frame>
+			{(creating || editing) && (
+				<DnsRecordForm
+					zoneId={zoneId}
+					record={editing}
+					onClose={() => {
+						setCreating(false);
+						setEditing(null);
+					}}
+					onSaved={load}
+				/>
+			)}
+			{deleting && (
+				<ConfirmDelete name={deleting.name} onCancel={() => setDeleting(null)} onConfirm={doDelete} />
+			)}
+		</>
+	);
+}
+
+/** Field error in the palette's error-text color (same fix as Form.tsx:
+    the coss default paints with --destructive-foreground, white in both
+    themes, which would be invisible on a light dialog). */
+function DnsFormError({ children }: { children: ReactNode }) {
+	return (
+		<FieldError match className="text-destructive-text">
+			{children}
+		</FieldError>
+	);
+}
+
+function RequiredMark() {
+	return (
+		<span aria-hidden="true" className="ms-1 text-primary">
+			*
+		</span>
+	);
+}
+
+/**
+ * DNS record create/edit dialog. Same composition as EntityForm
+ * (Modal + coss Field stack + footer), written out longhand because
+ * the field set is dynamic: the proxied switch disables for record
+ * types Cloudflare cannot proxy and the priority field only exists
+ * for MX / SRV.
+ */
+function DnsRecordForm({
+	zoneId,
+	record,
+	onClose,
+	onSaved,
+}: {
+	zoneId: string;
+	record: CfDnsRecord | null;
+	onClose: () => void;
+	onSaved: () => Promise<void>;
+}) {
+	const { t } = useLocale();
+	const toast = useToast();
+	const [type, setType] = useState(record?.type ?? "A");
+	const [name, setName] = useState(record?.name ?? "");
+	const [content, setContent] = useState(record?.content ?? "");
+	const [ttl, setTtl] = useState(String(record?.ttl ?? 1));
+	const [proxied, setProxied] = useState(record?.proxied ?? false);
+	const [priority, setPriority] = useState(String(record?.priority ?? 10));
+	const [errors, setErrors] = useState<Record<string, string>>({});
+	const [serverError, setServerError] = useState("");
+	const [submitting, setSubmitting] = useState(false);
+
+	const proxyable = PROXYABLE_TYPES.includes(type);
+	const showPriority = PRIORITY_TYPES.includes(type);
+	const initial = useMemo(
+		() =>
+			JSON.stringify({
+				type: record?.type ?? "A",
+				name: record?.name ?? "",
+				content: record?.content ?? "",
+				ttl: String(record?.ttl ?? 1),
+				proxied: record?.proxied ?? false,
+				priority: String(record?.priority ?? 10),
+			}),
+		[record],
+	);
+	const dirty = JSON.stringify({ type, name, content, ttl, proxied, priority }) !== initial;
+
+	const submit = async (e: React.FormEvent) => {
+		e.preventDefault();
+		const errs: Record<string, string> = {};
+		if (!name.trim()) errs.name = t("validationRequired");
+		if (!content.trim()) errs.content = t("validationRequired");
+		setErrors(errs);
+		if (Object.keys(errs).length) return;
+		setSubmitting(true);
+		setServerError("");
+		try {
+			const body = {
+				type,
+				name: name.trim(),
+				content: content.trim(),
+				ttl: Number(ttl) || 1,
+				proxied: proxyable ? proxied : false,
+				...(showPriority ? { priority: Number(priority) || 0 } : {}),
+			};
+			if (record) {
+				await api.cfDnsUpdate(zoneId, record.id, body);
+				toast.push("success", t("saved"));
+			} else {
+				await api.cfDnsCreate(zoneId, body);
+				toast.push("success", t("created"));
+			}
+			await onSaved();
+			onClose();
+		} catch (err) {
+			setServerError(err instanceof ApiError ? err.message : t("serverError"));
+			setSubmitting(false);
+		}
+	};
+
+	return (
+		<Modal
+			title={
+				<span className="flex items-center gap-2">
+					<IconCloud size={18} stroke={1.5} className="shrink-0 text-icon" />
+					{`${record ? t("edit") : t("create")} · ${t("cfTabDns")}`}
+				</span>
+			}
+			onClose={onClose}
+			dirty={dirty && !submitting}
+		>
+			<form onSubmit={submit} noValidate className="flex min-h-0 flex-col">
+				<DialogPanel className="flex flex-col gap-[18px]">
+					{serverError && (
+						<Alert>
+							{t("serverError")}: {serverError}
+						</Alert>
+					)}
+					<div className="flex flex-wrap gap-3">
+						<div className="min-w-0" style={{ flex: "0 0 144px", maxWidth: "100%" }}>
+							<Field>
+								<FieldLabel>{t("recordType")}</FieldLabel>
+								<SelectField
+									value={type}
+									onChange={setType}
+									options={RECORD_TYPES.map((rt) => ({ value: rt, label: rt }))}
+								/>
+							</Field>
+						</div>
+						<div className="min-w-0" style={{ flex: "1 1 0" }}>
+							<Field invalid={Boolean(errors.name)}>
+								<FieldLabel>
+									{t("cfRecordName")}
+									<RequiredMark />
+								</FieldLabel>
+								<Input
+									dir="ltr"
+									value={name}
+									invalid={Boolean(errors.name)}
+									onChange={(e) => setName(e.target.value)}
+								/>
+								{errors.name && <DnsFormError>{errors.name}</DnsFormError>}
+							</Field>
+						</div>
+					</div>
+					<Field invalid={Boolean(errors.content)}>
+						<FieldLabel>
+							{t("cfRecordContent")}
+							<RequiredMark />
+						</FieldLabel>
+						<Input
+							dir="ltr"
+							value={content}
+							invalid={Boolean(errors.content)}
+							onChange={(e) => setContent(e.target.value)}
+						/>
+						{errors.content && <DnsFormError>{errors.content}</DnsFormError>}
+					</Field>
+					<div className="flex flex-wrap gap-3">
+						<div className="min-w-0" style={{ flex: "0 0 144px", maxWidth: "100%" }}>
+							<Field>
+								<FieldLabel>{t("cfTtl")}</FieldLabel>
+								<Input
+									dir="ltr"
+									type="number"
+									value={ttl}
+									onChange={(e) => setTtl(e.target.value)}
+								/>
+								<FieldDescription>{`1 = ${t("ttlAuto")}`}</FieldDescription>
+							</Field>
+						</div>
+						{showPriority && (
+							<div className="min-w-0" style={{ flex: "0 0 120px", maxWidth: "100%" }}>
+								<Field>
+									<FieldLabel>{t("priority")}</FieldLabel>
+									<Input
+										dir="ltr"
+										type="number"
+										value={priority}
+										onChange={(e) => setPriority(e.target.value)}
+									/>
+								</Field>
+							</div>
+						)}
+					</div>
+					<Field>
+						<div className="flex w-full items-center justify-between gap-3 py-1.5">
+							<FieldLabel>{t("proxied")}</FieldLabel>
+							<Switch checked={proxyable && proxied} onChange={setProxied} disabled={!proxyable} />
+						</div>
+					</Field>
+				</DialogPanel>
+				<DialogFooter>
+					<Button onClick={onClose} disabled={submitting}>
+						{t("cancel")}
+					</Button>
+					<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
+						{submitting ? t("loading") : t("save")}
+					</Button>
+				</DialogFooter>
+			</form>
+		</Modal>
+	);
+}
+
+/* ================= Zone settings ================= */
+
+interface SettingDef {
+	key: string;
+	label: keyof Dict;
+	icon: ReactNode;
+	kind: "switch" | "select";
+	options?: { value: string; label: string }[];
+	/** Select values are numeric in the API (TTL seconds). */
+	numeric?: boolean;
+}
+
+function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
+	const { t } = useLocale();
+	const toast = useToast();
+	const [settings, setSettings] = useState<CfZoneSettings | null>(null);
+	const [state, setState] = useState<LoadState>("loading");
+
+	const load = useCallback(async () => {
+		setState("loading");
+		try {
+			setSettings(await api.cfZoneSettings(zoneId));
+			setState("ready");
+		} catch {
+			setState("error");
+		}
+	}, [zoneId]);
+	useEffect(() => {
+		void load();
+	}, [load]);
+
+	const secondsOptions = (values: number[]) =>
+		values.map((v) => ({ value: String(v), label: `${v} ${t("cfSeconds")}` }));
+
+	const groups: { title: keyof Dict; icon: ReactNode; defs: SettingDef[] }[] = useMemo(
+		() => [
+			{
+				title: "cfSslGroup",
+				icon: <IconLock size={18} stroke={1.5} className="shrink-0 text-icon" />,
+				defs: [
+					{
+						key: "ssl",
+						label: "cfSslMode",
+						icon: <IconLock {...rowIconProps} />,
+						kind: "select",
+						options: ["off", "flexible", "full", "strict"].map((v) => ({ value: v, label: v })),
+					},
+					{
+						key: "min_tls_version",
+						label: "cfMinTls",
+						icon: <IconShieldLock {...rowIconProps} />,
+						kind: "select",
+						options: ["1.0", "1.1", "1.2", "1.3"].map((v) => ({ value: v, label: v })),
+					},
+					{ key: "tls_1_3", label: "cfTls13", icon: <IconBolt {...rowIconProps} />, kind: "switch" },
+					{
+						key: "automatic_https_rewrites",
+						label: "cfAutoHttpsRewrites",
+						icon: <IconArrowsExchange {...rowIconProps} />,
+						kind: "switch",
+					},
+					{
+						key: "always_use_https",
+						label: "cfAlwaysHttps",
+						icon: <IconShield {...rowIconProps} />,
+						kind: "switch",
+					},
+					{
+						key: "opportunistic_encryption",
+						label: "cfOpportunisticEncryption",
+						icon: <IconLock {...rowIconProps} />,
+						kind: "switch",
+					},
+				],
+			},
+			{
+				title: "cfSecurityGroup",
+				icon: <IconShieldLock size={18} stroke={1.5} className="shrink-0 text-icon" />,
+				defs: [
+					{
+						key: "security_level",
+						label: "cfSecurityLevel",
+						icon: <IconShieldLock {...rowIconProps} />,
+						kind: "select",
+						options: ["essentially_off", "low", "medium", "high", "under_attack"].map((v) => ({
+							value: v,
+							label: v,
+						})),
+					},
+					{ key: "browser_check", label: "cfBrowserCheck", icon: <IconCheck {...rowIconProps} />, kind: "switch" },
+					{
+						key: "hotlink_protection",
+						label: "cfHotlinkProtection",
+						icon: <IconFlame {...rowIconProps} />,
+						kind: "switch",
+					},
+					{
+						key: "challenge_ttl",
+						label: "cfChallengeTtl",
+						icon: <IconClock {...rowIconProps} />,
+						kind: "select",
+						numeric: true,
+						options: secondsOptions([900, 1800, 3600, 7200, 10800, 14400, 28800, 57600, 86400, 31536000]),
+					},
+				],
+			},
+			{
+				title: "cfSpeedGroup",
+				icon: <IconGauge size={18} stroke={1.5} className="shrink-0 text-icon" />,
+				defs: [
+					{
+						key: "cache_level",
+						label: "cfCacheLevel",
+						icon: <IconDatabase {...rowIconProps} />,
+						kind: "select",
+						options: ["aggressive", "basic", "simplified"].map((v) => ({ value: v, label: v })),
+					},
+					{
+						key: "browser_cache_ttl",
+						label: "cfBrowserCacheTtl",
+						icon: <IconClock {...rowIconProps} />,
+						kind: "select",
+						numeric: true,
+						options: secondsOptions([
+							0, 300, 1200, 1800, 3600, 7200, 14400, 28800, 43200, 57600, 86400, 604800, 2592000, 31536000,
+						]),
+					},
+					{
+						key: "development_mode",
+						label: "cfDevelopmentMode",
+						icon: <IconActivity {...rowIconProps} />,
+						kind: "switch",
+					},
+					{
+						key: "always_online",
+						label: "cfAlwaysOnline",
+						icon: <IconWorldWww {...rowIconProps} />,
+						kind: "switch",
+					},
+					{ key: "websockets", label: "cfWebsockets", icon: <IconNetwork {...rowIconProps} />, kind: "switch" },
+					{ key: "http3", label: "cfHttp3", icon: <IconGauge {...rowIconProps} />, kind: "switch" },
+					{ key: "rocket_loader", label: "cfRocketLoader", icon: <IconBolt {...rowIconProps} />, kind: "switch" },
+				],
+			},
+		],
+		[t],
+	);
+
+	/** Optimistic save: the control flips immediately, the PATCH
+	    follows; a failure reverts the value and toasts the server text. */
+	const patch = async (def: SettingDef, value: string | number | boolean) => {
+		const prev = settings;
+		setSettings((s) => (s ? { ...s, [def.key]: value } : s));
+		try {
+			await api.cfPatchSetting(zoneId, def.key, value);
+			toast.push("success", t("saved"));
+		} catch (e) {
+			setSettings(prev);
+			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+		}
+	};
+
+	if (state === "loading") return <Spinner />;
+	if (state === "error" || !settings)
+		return (
+			<Frame>
+				<FramePanel className="p-0">
+					<ErrorState onRetry={load} />
+				</FramePanel>
+			</Frame>
+		);
+
+	const visibleGroups = groups
+		.map((g) => ({ ...g, defs: g.defs.filter((d) => d.key in settings) }))
+		.filter((g) => g.defs.length > 0);
+
+	if (visibleGroups.length === 0)
+		return (
+			<Frame>
+				<FramePanel className="p-0">
+					<EmptyState />
+				</FramePanel>
+			</Frame>
+		);
+
+	return (
+		<div className="flex flex-col gap-[18px]">
+			{visibleGroups.map((g) => (
+				<Frame key={g.title}>
+					<FrameHeader>
+						<FrameTitle className="flex items-center gap-2">
+							{g.icon}
+							{t(g.title)}
+						</FrameTitle>
+					</FrameHeader>
+					<FramePanel>
+						<div className="divide-y divide-border">
+							{g.defs.map((def) => {
+								const raw = settings[def.key];
+								return (
+									<SettingRow
+										key={def.key}
+										title={<RowTitle icon={def.icon} label={t(def.label)} />}
+									>
+										{def.kind === "switch" ? (
+											<Switch
+												checked={raw === true || raw === "on"}
+												onChange={(c) =>
+													void patch(def, typeof raw === "string" ? (c ? "on" : "off") : c)
+												}
+											/>
+										) : (
+											<div className="w-[180px]">
+												<SelectField
+													value={String(raw ?? "")}
+													onChange={(v) => void patch(def, def.numeric ? Number(v) : v)}
+													options={def.options ?? []}
+													ariaLabel={t(def.label)}
+												/>
+											</div>
+										)}
+									</SettingRow>
+								);
+							})}
+						</div>
+					</FramePanel>
+				</Frame>
+			))}
+		</div>
+	);
+}
+
+/* ================= Cache ================= */
+
+function CacheTab({ zoneId }: { zoneId: string }) {
+	const { t } = useLocale();
+	const toast = useToast();
+	const [urls, setUrls] = useState("");
+	const [purgingAll, setPurgingAll] = useState(false);
+	const [purgingUrls, setPurgingUrls] = useState(false);
+	const [confirmPurgeAll, setConfirmPurgeAll] = useState(false);
+	const [cache, setCache] = useState<CfCacheSettings | null>(null);
+	const [cacheState, setCacheState] = useState<LoadState>("loading");
+
+	const loadCache = useCallback(async () => {
+		setCacheState("loading");
+		try {
+			setCache(await api.cfCacheSettings(zoneId));
+			setCacheState("ready");
+		} catch {
+			setCacheState("error");
+		}
+	}, [zoneId]);
+	useEffect(() => {
+		void loadCache();
+	}, [loadCache]);
+
+	const purgeAll = async () => {
+		setConfirmPurgeAll(false);
+		setPurgingAll(true);
+		try {
+			await api.cfPurge(zoneId, { everything: true });
+			toast.push("success", t("cfPurged"));
+		} catch (e) {
+			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+		}
+		setPurgingAll(false);
+	};
+
+	const purgeUrls = async () => {
+		const files = urls
+			.split("\n")
+			.map((s) => s.trim())
+			.filter(Boolean);
+		if (!files.length) return;
+		setPurgingUrls(true);
+		try {
+			await api.cfPurge(zoneId, { files });
+			setUrls("");
+			toast.push("success", t("cfPurged"));
+		} catch (e) {
+			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+		}
+		setPurgingUrls(false);
+	};
+
+	const patchCache = async (body: { tiered_cache?: string; cache_reserve?: string }) => {
+		const prev = cache;
+		setCache((c) => (c ? { ...c, ...body } : c));
+		try {
+			setCache(await api.cfPatchCacheSettings(zoneId, body));
+			toast.push("success", t("saved"));
+		} catch (e) {
+			setCache(prev);
+			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+		}
+	};
+
+	const onOffOptions = [
+		{ value: "on", label: t("cfOn") },
+		{ value: "off", label: t("cfOff") },
+	];
+
+	return (
+		<div className="flex flex-col gap-[18px]">
+			<Frame>
+				<FrameHeader>
+					<FrameTitle className="flex items-center gap-2">
+						<IconTrash size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("cfPurgeTitle")}
+					</FrameTitle>
+				</FrameHeader>
+				<FramePanel>
+					<div className="divide-y divide-border">
+						<SettingRow
+							title={<RowTitle icon={<IconTrash {...rowIconProps} />} label={t("cfPurgeEverything")} />}
+						>
+							<Button
+								variant="outline-danger"
+								size="sm"
+								loading={purgingAll}
+								disabled={purgingAll}
+								onClick={() => setConfirmPurgeAll(true)}
+							>
+								{t("cfPurgeEverything")}
+							</Button>
+						</SettingRow>
+						<div className="py-[12px]">
+							<RowFieldLabel htmlFor="cf-purge-urls">{t("cfPurgeUrls")}</RowFieldLabel>
+							<Textarea
+								id="cf-purge-urls"
+								rows={5}
+								dir="ltr"
+								value={urls}
+								onChange={(e) => setUrls(e.target.value)}
+							/>
+							<FieldHelp>{t("cfPurgeUrlsHint")}</FieldHelp>
+							<div className="mt-3 flex justify-end">
+								<Button
+									variant="primary"
+									loading={purgingUrls}
+									disabled={purgingUrls || !urls.trim()}
+									onClick={() => void purgeUrls()}
+								>
+									{t("cfPurgeUrls")}
+								</Button>
+							</div>
+						</div>
+					</div>
+				</FramePanel>
+			</Frame>
+			<Frame>
+				<FrameHeader>
+					<FrameTitle className="flex items-center gap-2">
+						<IconDatabase size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("cfCacheSettingsTitle")}
+					</FrameTitle>
+				</FrameHeader>
+				<FramePanel>
+					{cacheState === "loading" ? (
+						<Spinner />
+					) : cacheState === "error" || !cache ? (
+						<ErrorState onRetry={loadCache} />
+					) : cache.tiered_cache == null && cache.cache_reserve == null ? (
+						<EmptyState />
+					) : (
+						<div className="divide-y divide-border">
+							{cache.tiered_cache != null && (
+								<SettingRow
+									title={<RowTitle icon={<IconNetwork {...rowIconProps} />} label={t("cfTieredCache")} />}
+								>
+									<div className="w-[180px]">
+										<SelectField
+											value={cache.tiered_cache}
+											onChange={(v) => void patchCache({ tiered_cache: v })}
+											options={onOffOptions}
+											ariaLabel={t("cfTieredCache")}
+										/>
+									</div>
+								</SettingRow>
+							)}
+							{cache.cache_reserve != null && (
+								<SettingRow
+									title={<RowTitle icon={<IconDatabase {...rowIconProps} />} label={t("cfCacheReserve")} />}
+								>
+									<div className="w-[180px]">
+										<SelectField
+											value={cache.cache_reserve}
+											onChange={(v) => void patchCache({ cache_reserve: v })}
+											options={onOffOptions}
+											ariaLabel={t("cfCacheReserve")}
+										/>
+									</div>
+								</SettingRow>
+							)}
+						</div>
+					)}
+				</FramePanel>
+			</Frame>
+			{confirmPurgeAll && (
+				<ConfirmDialog
+					open
+					onCancel={() => setConfirmPurgeAll(false)}
+					onConfirm={purgeAll}
+					title={t("cfPurgeEverything")}
+					body={t("cfPurgeConfirmBody")}
+					confirmLabel={t("cfPurgeEverything")}
+					cancelLabel={t("cancel")}
+					icon={<IconTrash size={18} stroke={1.5} className="shrink-0 text-destructive" />}
+				/>
+			)}
+		</div>
+	);
+}
+
+/* ================= Page ================= */
+
+export function CloudflarePage() {
+	const { t } = useLocale();
+	const toast = useToast();
+	const [status, setStatus] = useState<CfStatus | null>(null);
+	const [statusState, setStatusState] = useState<LoadState>("loading");
+	const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+	const [zones, setZones] = useState<CfZone[]>([]);
+	const [zonesState, setZonesState] = useState<LoadState>("loading");
+	const [zoneId, setZoneId] = useState<string>(() => {
+		try {
+			return localStorage.getItem("ppm-cf-zone") ?? "";
+		} catch {
+			return "";
+		}
+	});
+	const [tab, setTab] = useState<Tab>("dns");
+
+	const loadStatus = useCallback(async () => {
+		setStatusState("loading");
+		try {
+			setStatus(await api.cfStatus());
+			setStatusState("ready");
+		} catch {
+			setStatusState("error");
+		}
+	}, []);
+	useEffect(() => {
+		void loadStatus();
+	}, [loadStatus]);
+
+	const connected = status?.connected === true;
+
+	const loadZones = useCallback(async () => {
+		setZonesState("loading");
+		try {
+			const out = await api.cfZones();
+			setZones(out);
+			setZonesState("ready");
+			setZoneId((prev) => (prev && out.some((z) => z.id === prev) ? prev : (out[0]?.id ?? "")));
+		} catch {
+			setZonesState("error");
+		}
+	}, []);
+	useEffect(() => {
+		if (connected) void loadZones();
+	}, [connected, loadZones]);
+
+	useEffect(() => {
+		if (!zoneId) return;
+		try {
+			localStorage.setItem("ppm-cf-zone", zoneId);
+		} catch {
+			// storage unavailable: the selection just does not persist
+		}
+	}, [zoneId]);
+
+	const disconnect = async () => {
+		setConfirmDisconnect(false);
+		try {
+			await api.cfDeleteToken();
+			setStatus({ connected: false, token_masked: null, account_email: null });
+			setZones([]);
+			setZoneId("");
+			toast.push("success", t("saved"));
+		} catch (e) {
+			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+		}
+	};
+
+	const zone = zones.find((z) => z.id === zoneId) ?? null;
+
+	return (
+		<div className="ppm-page">
+			<PageHeader
+				title={t("cloudflare")}
+				description={t("descCloudflare")}
+				icon={<IconCloud size={20} />}
+				actions={
+					connected ? (
+						<>
+							{status?.account_email && (
+								<span dir="ltr" className="text-[13px] text-muted-foreground">
+									{status.account_email}
+								</span>
+							)}
+							{status?.token_masked && (
+								<span dir="ltr" className="font-mono text-[13px] text-muted-foreground">
+									{status.token_masked}
+								</span>
+							)}
+							<Button variant="outline-danger" size="sm" onClick={() => setConfirmDisconnect(true)}>
+								{t("cfDisconnect")}
+							</Button>
+						</>
+					) : undefined
+				}
+			/>
+			<div className="ppm-page-body">
+				{statusState === "loading" ? (
+					<Spinner />
+				) : statusState === "error" ? (
+					<ErrorState onRetry={loadStatus} />
+				) : !connected ? (
+					<ConnectFrame onConnected={setStatus} />
+				) : zonesState === "loading" ? (
+					<Spinner />
+				) : zonesState === "error" ? (
+					<ErrorState onRetry={loadZones} />
+				) : zones.length === 0 ? (
+					<EmptyState text={t("cfNoZones")} />
+				) : (
+					<>
+						<div className="flex flex-wrap items-center gap-3">
+							<span className="flex items-center gap-2 text-[13.5px] font-medium">
+								<IconWorldWww size={16} stroke={1.5} className="shrink-0 text-icon" />
+								{t("cfZones")}
+							</span>
+							<div className="w-[240px]">
+								<SelectField
+									value={zoneId}
+									onChange={setZoneId}
+									ariaLabel={t("cfZones")}
+									options={zones.map((z) => ({ value: z.id, label: z.name }))}
+								/>
+							</div>
+							{zone && (
+								<span className="text-[13px] text-muted-foreground">
+									{zone.plan} · {zone.status}
+								</span>
+							)}
+							<span className="ms-auto">
+								<Segmented
+									value={tab}
+									onChange={setTab}
+									ariaLabel={t("cloudflare")}
+									options={[
+										{
+											value: "dns",
+											label: (
+												<span className="flex items-center gap-1.5">
+													<IconWorldWww size={16} stroke={1.5} />
+													{t("cfTabDns")}
+												</span>
+											),
+										},
+										{
+											value: "settings",
+											label: (
+												<span className="flex items-center gap-1.5">
+													<IconSettings size={16} stroke={1.5} />
+													{t("cfTabSettings")}
+												</span>
+											),
+										},
+										{
+											value: "cache",
+											label: (
+												<span className="flex items-center gap-1.5">
+													<IconDatabase size={16} stroke={1.5} />
+													{t("cfTabCache")}
+												</span>
+											),
+										},
+									]}
+								/>
+							</span>
+						</div>
+						{zoneId && tab === "dns" && <DnsTab key={`dns-${zoneId}`} zoneId={zoneId} />}
+						{zoneId && tab === "settings" && <ZoneSettingsTab key={`set-${zoneId}`} zoneId={zoneId} />}
+						{zoneId && tab === "cache" && <CacheTab key={`cache-${zoneId}`} zoneId={zoneId} />}
+					</>
+				)}
+			</div>
+			{confirmDisconnect && (
+				<ConfirmDialog
+					open
+					onCancel={() => setConfirmDisconnect(false)}
+					onConfirm={disconnect}
+					title={t("cfDisconnect")}
+					body={t("cfDisconnectConfirm")}
+					confirmLabel={t("cfDisconnect")}
+					cancelLabel={t("cancel")}
+					icon={<IconCloudOff size={18} stroke={1.5} className="shrink-0 text-destructive" />}
+				/>
+			)}
+		</div>
+	);
+}
