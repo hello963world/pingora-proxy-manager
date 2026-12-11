@@ -3,15 +3,19 @@
 //! POST /api/setup and POST /api/auth/login. Passwords are never logged
 //! and never returned.
 
-use crate::auth::{hash_password, issue_token, now_unix, verify_password, verify_token};
+use crate::auth::{
+    hash_password, issue_challenge, issue_token, now_unix, verify_challenge, verify_password,
+    verify_token,
+};
 use crate::model::*;
 use crate::store::{write_file_0600, Kind, Store};
+use crate::totp;
 use crate::validate;
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
     http::{header, request::Parts, StatusCode, Uri},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde_json::{json, Value};
@@ -23,6 +27,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub jwt_secret: String,
     pub login_limiter: LoginLimiter,
+    pub totp_limiter: TotpLimiter,
 }
 
 // ---------- login rate limiting (SECURITY-REVIEW #8) ----------
@@ -88,6 +93,73 @@ impl LoginLimiter {
 }
 
 impl Default for LoginLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------- 2FA challenge attempt limiting ----------
+
+/// In-memory failed-attempt limiter for the 2FA login step, keyed by
+/// user id (the challenge JWT already authenticated the password, so the
+/// account is known). Policy: 5 failed attempts inside a 5-minute window
+/// lock the account's 2FA step for 5 minutes (HTTP 429). Same mechanics
+/// as the login limiter; a successful verification clears the entry.
+pub struct TotpLimiter {
+    attempts: Mutex<HashMap<String, LoginAttempt>>,
+}
+
+impl TotpLimiter {
+    const MAX_FAILURES: u32 = 5;
+    const WINDOW_SECS: i64 = 5 * 60;
+    const LOCK_SECS: i64 = 5 * 60;
+
+    pub fn new() -> Self {
+        TotpLimiter {
+            attempts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn key(user_id: i64) -> String {
+        format!("2fa|{user_id}")
+    }
+
+    pub fn is_locked(&self, user_id: i64, now: i64) -> bool {
+        self.attempts
+            .lock()
+            .unwrap()
+            .get(&Self::key(user_id))
+            .map(|a| a.locked_until > now)
+            .unwrap_or(false)
+    }
+
+    pub fn record_failure(&self, user_id: i64, now: i64) {
+        let mut map = self.attempts.lock().unwrap();
+        let entry = map.entry(Self::key(user_id)).or_insert(LoginAttempt {
+            count: 0,
+            window_start: now,
+            locked_until: 0,
+        });
+        if entry.locked_until > now {
+            return;
+        }
+        if now - entry.window_start > Self::WINDOW_SECS {
+            entry.count = 0;
+            entry.window_start = now;
+            entry.locked_until = 0;
+        }
+        entry.count += 1;
+        if entry.count >= Self::MAX_FAILURES {
+            entry.locked_until = now + Self::LOCK_SECS;
+        }
+    }
+
+    pub fn record_success(&self, user_id: i64) {
+        self.attempts.lock().unwrap().remove(&Self::key(user_id));
+    }
+}
+
+impl Default for TotpLimiter {
     fn default() -> Self {
         Self::new()
     }
@@ -614,8 +686,79 @@ async fn login_h(
     }
     st.login_limiter.record_success(&limit_key);
     let user = user.unwrap();
+    // 2FA gate: the password is proven, but no session token is issued
+    // until the second factor completes at POST /api/auth/login/2fa.
+    // The client gets a short-lived, purpose-bound challenge JWT instead.
+    if user.totp_enabled {
+        let challenge = issue_challenge(&st.jwt_secret, user.id).map_err(|e| bad(&e))?;
+        return Ok(Json(json!({ "requires_2fa": true, "challenge": challenge })));
+    }
     let token = issue_token(&st.jwt_secret, user.id, &user.email).map_err(|e| bad(&e))?;
     Ok(Json(json!({ "token": token, "user": user.to_json() })))
+}
+
+/// Second login step for TOTP-enabled users: exchanges a valid challenge
+/// JWT + a TOTP code (or an unused recovery code, which is consumed) for
+/// the normal session-token response.
+async fn login_2fa_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+    let challenge = body["challenge"].as_str().unwrap_or("");
+    let code = body["code"].as_str().unwrap_or("");
+    let claims = verify_challenge(&st.jwt_secret, challenge).map_err(|e| {
+        if e == "expired" {
+            err(StatusCode::UNAUTHORIZED, "challenge_expired")
+        } else {
+            err(StatusCode::UNAUTHORIZED, "invalid_challenge")
+        }
+    })?;
+    let user_id = claims.sub;
+    if st.totp_limiter.is_locked(user_id, now_unix()) {
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed 2fa attempts; try again later",
+        ));
+    }
+    // No such (enabled, 2FA-on) user: fail exactly like a bad code.
+    let user = match st
+        .store
+        .user_by_id(user_id)
+        .map_err(|e| bad(&e))?
+        .filter(|u| u.enabled && u.totp_enabled)
+    {
+        Some(u) => u,
+        None => return Err(err(StatusCode::UNAUTHORIZED, "invalid_code")),
+    };
+    let ok = verify_second_factor(&st, &user, code)?;
+    if !ok {
+        st.totp_limiter.record_failure(user_id, now_unix());
+        st.store.audit(user_id, "login_2fa_failed", "users", user_id);
+        return Err(err(StatusCode::UNAUTHORIZED, "invalid_code"));
+    }
+    st.totp_limiter.record_success(user_id);
+    st.store.audit(user_id, "login", "users", user_id);
+    let token = issue_token(&st.jwt_secret, user.id, &user.email).map_err(|e| bad(&e))?;
+    Ok(Json(json!({ "token": token, "user": user.to_json() })))
+}
+
+/// Accept a TOTP code against the user's ACTIVE secret, or an unused
+/// recovery code (consumed on use). Returns Ok(false) for a bad code.
+/// The pending secret of an unfinished setup is never consulted here —
+/// callers gate on `totp_enabled` before calling.
+fn verify_second_factor(st: &AppState, user: &crate::store::UserRow, code: &str) -> Result<bool, (StatusCode, Json<Value>)> {
+    if let Some(secret) = &user.totp_secret {
+        if totp::verify(secret, code, now_unix()) {
+            return Ok(true);
+        }
+    }
+    let mut hashes = user.recovery_code_hashes();
+    if let Some(idx) = totp::recovery_code_index(&hashes, code) {
+        hashes.remove(idx);
+        let json = serde_json::to_string(&hashes).unwrap();
+        st.store
+            .user_set_recovery_codes(user.id, &json)
+            .map_err(|e| bad(&e))?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 async fn me_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
@@ -623,6 +766,187 @@ async fn me_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
         Some(u) if u.enabled => Ok(Json(u.to_json())),
         _ => Err(err(StatusCode::UNAUTHORIZED, "user gone or disabled")),
     }
+}
+
+// ---------- profile + security (self-service) ----------
+
+/// PUT /api/auth/profile — the current user edits their own name/email.
+async fn profile_update_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let name = body["name"].as_str().unwrap_or("").trim();
+    let email = body["email"].as_str().unwrap_or("").trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err(bad("name: required, at most 120 characters"));
+    }
+    validate::email(email).map_err(|e| bad(&e))?;
+    // Uniqueness: another account already owning this email is a 409
+    // (the UNIQUE constraint is the backstop for the race).
+    if email != auth.email {
+        if let Some(other) = st.store.user_by_email(email).map_err(|e| bad(&e))? {
+            if other.id != auth.id {
+                return Err(err(StatusCode::CONFLICT, "email already in use"));
+            }
+        }
+    }
+    st.store
+        .update_profile(auth.id, name, email)
+        .map_err(|e| {
+            if e.contains("UNIQUE constraint") {
+                err(StatusCode::CONFLICT, "email already in use")
+            } else {
+                bad(&e)
+            }
+        })?;
+    st.store.audit(auth.id, "user.profile_update", "users", auth.id);
+    let user = st.store.user_by_id(auth.id).map_err(|e| bad(&e))?;
+    Ok(Json(user.map(|u| u.to_json()).unwrap_or(Value::Null)))
+}
+
+/// PUT /api/auth/password — change own password, proving the current one.
+async fn password_change_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let current = body["current_password"].as_str().unwrap_or("");
+    let new = body["new_password"].as_str().unwrap_or("");
+    let user = st
+        .store
+        .user_by_id(auth.id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user gone or disabled"))?;
+    if !verify_password(current, &user.password_hash) {
+        // Distinct machine-readable text: the frontend maps it to the
+        // "current password is wrong" field error.
+        return Err(bad("current_password_incorrect"));
+    }
+    validate::password(new).map_err(|e| bad(&e))?;
+    let hash = hash_password(new).map_err(|e| bad(&e))?;
+    st.store
+        .update_password_hash(auth.id, &hash)
+        .map_err(|e| bad(&e))?;
+    st.store.audit(auth.id, "user.password_change", "users", auth.id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// POST /api/auth/2fa/setup — start enrollment: a fresh secret is stored
+/// as PENDING (totp_enabled unchanged) and returned with its otpauth URL
+/// and QR SVG. Nothing about the login flow changes until enable.
+async fn twofa_setup_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
+    let user = st
+        .store
+        .user_by_id(auth.id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user gone or disabled"))?;
+    if user.totp_enabled {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "two-factor authentication is already enabled",
+        ));
+    }
+    let secret = totp::generate_secret().map_err(|e| bad(&e))?;
+    st.store
+        .user_set_totp_pending(auth.id, &secret)
+        .map_err(|e| bad(&e))?;
+    let url = totp::otpauth_url(totp::ISSUER, &user.email, &secret);
+    let qr = totp::qr_svg(&url).map_err(|e| bad(&e))?;
+    Ok(Json(json!({ "secret": secret, "otpauth_url": url, "qr_svg": qr })))
+}
+
+/// POST /api/auth/2fa/enable — prove possession of the pending secret,
+/// activate 2FA and mint the one-time-displayed recovery codes.
+async fn twofa_enable_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let code = body["code"].as_str().unwrap_or("");
+    let user = st
+        .store
+        .user_by_id(auth.id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user gone or disabled"))?;
+    if user.totp_enabled {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "two-factor authentication is already enabled",
+        ));
+    }
+    let secret = match &user.totp_secret {
+        Some(s) => s.clone(),
+        None => return Err(bad("no 2fa setup in progress")),
+    };
+    if !totp::verify(&secret, code, now_unix()) {
+        return Err(bad("invalid_code"));
+    }
+    let codes = totp::generate_recovery_codes().map_err(|e| bad(&e))?;
+    let hashes: Vec<String> = codes.iter().map(|c| totp::hash_recovery_code(c)).collect();
+    st.store
+        .user_enable_totp(auth.id, &serde_json::to_string(&hashes).unwrap())
+        .map_err(|e| bad(&e))?;
+    st.store.audit(auth.id, "user.2fa_enable", "users", auth.id);
+    // The only place plaintext recovery codes ever leave the server.
+    Ok(Json(json!({ "recovery_codes": codes })))
+}
+
+/// POST /api/auth/2fa/disable — proof required (TOTP or a recovery code);
+/// a bare session is never enough to strip the second factor.
+async fn twofa_disable_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let code = body["code"].as_str().unwrap_or("");
+    let user = st
+        .store
+        .user_by_id(auth.id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user gone or disabled"))?;
+    if !user.totp_enabled {
+        return Err(bad("two-factor authentication is not enabled"));
+    }
+    if !verify_second_factor(&st, &user, code)? {
+        return Err(bad("invalid_code"));
+    }
+    st.store.user_disable_totp(auth.id).map_err(|e| bad(&e))?;
+    st.store.audit(auth.id, "user.2fa_disable", "users", auth.id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// POST /api/auth/2fa/recovery/regenerate — replace all recovery codes.
+/// Requires a TOTP code (a recovery code may not mint more of itself).
+async fn twofa_recovery_regenerate_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let code = body["code"].as_str().unwrap_or("");
+    let user = st
+        .store
+        .user_by_id(auth.id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user gone or disabled"))?;
+    if !user.totp_enabled {
+        return Err(bad("two-factor authentication is not enabled"));
+    }
+    let totp_ok = match &user.totp_secret {
+        Some(s) => totp::verify(s, code, now_unix()),
+        None => false,
+    };
+    if !totp_ok {
+        return Err(bad("invalid_code"));
+    }
+    let codes = totp::generate_recovery_codes().map_err(|e| bad(&e))?;
+    let hashes: Vec<String> = codes.iter().map(|c| totp::hash_recovery_code(c)).collect();
+    st.store
+        .user_set_recovery_codes(auth.id, &serde_json::to_string(&hashes).unwrap())
+        .map_err(|e| bad(&e))?;
+    st.store
+        .audit(auth.id, "user.2fa_recovery_regenerate", "users", auth.id);
+    Ok(Json(json!({ "recovery_codes": codes })))
 }
 
 async fn health_h(State(st): State<Arc<AppState>>) -> ApiResult {
@@ -1350,7 +1674,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health_h))
         .route("/api/setup", get(setup_status_h).post(setup_h))
         .route("/api/auth/login", post(login_h))
+        .route("/api/auth/login/2fa", post(login_2fa_h))
         .route("/api/auth/me", get(me_h))
+        .route("/api/auth/profile", put(profile_update_h))
+        .route("/api/auth/password", put(password_change_h))
+        .route("/api/auth/2fa/setup", post(twofa_setup_h))
+        .route("/api/auth/2fa/enable", post(twofa_enable_h))
+        .route("/api/auth/2fa/disable", post(twofa_disable_h))
+        .route(
+            "/api/auth/2fa/recovery/regenerate",
+            post(twofa_recovery_regenerate_h),
+        )
         .route("/api/dashboard", get(dashboard_h))
         .route("/api/users", get(users_list_h).post(user_create_h))
         .route(
@@ -1498,6 +1832,7 @@ mod tests {
                 store,
                 jwt_secret: "test-secret-for-unit-tests-only".to_string(),
                 login_limiter: LoginLimiter::new(),
+                totp_limiter: TotpLimiter::new(),
             }),
             dir,
         )
@@ -1829,6 +2164,241 @@ mod tests {
             lim.record_failure(key, t0 + 10_000 + i);
         }
         assert!(!lim.is_locked(key, t0 + 10_010));
+    }
+
+    // ---------- profile + 2FA track ----------
+
+    fn current_totp(secret_b32: &str) -> String {
+        let bytes = totp::decode_secret(secret_b32).unwrap();
+        format!("{:06}", totp::totp(&bytes, now_unix(), 6))
+    }
+
+    #[tokio::test]
+    async fn profile_update_and_password_change() {
+        let (st, dir) = test_state("profile");
+        let id = make_user(&st, "self@x.com", &["user"]);
+        let auth = auth_of(&st, id);
+
+        // Happy path: rename + new email.
+        let r = profile_update_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"name": "New Name", "email": "new@x.com"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.0["name"], json!("New Name"));
+        assert_eq!(r.0["email"], json!("new@x.com"));
+        assert_eq!(r.0["totp_enabled"], json!(false));
+        assert!(r.0["created_at"].as_i64().unwrap() > 0);
+
+        // Email owned by someone else -> 409.
+        let other = make_user(&st, "taken@x.com", &["user"]);
+        let _ = other;
+        let e = profile_update_h(
+            State(st.clone()),
+            auth_of(&st, id),
+            Json(json!({"name": "N", "email": "taken@x.com"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::CONFLICT);
+
+        // Empty name -> 400.
+        assert!(profile_update_h(
+            State(st.clone()),
+            auth_of(&st, id),
+            Json(json!({"name": "  ", "email": "new@x.com"})),
+        )
+        .await
+        .is_err());
+
+        // Password change: wrong current -> the distinct 400 text.
+        let e = password_change_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"current_password": "nope-nope", "new_password": "brand-new-9"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(e.1 .0["error"], json!("current_password_incorrect"));
+
+        // Right current, too-short new -> 400.
+        assert!(password_change_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"current_password": "password-9-chars", "new_password": "short"})),
+        )
+        .await
+        .is_err());
+
+        // Right current + valid new -> ok, and the hash actually changed.
+        assert!(password_change_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"current_password": "password-9-chars", "new_password": "brand-new-9"})),
+        )
+        .await
+        .is_ok());
+        let row = st.store.user_by_id(id).unwrap().unwrap();
+        assert!(verify_password("brand-new-9", &row.password_hash));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn twofa_full_flow() {
+        let (st, dir) = test_state("twofa");
+        let id = make_user(&st, "otp@x.com", &["admin"]);
+        let auth = auth_of(&st, id);
+        let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+
+        // Setup: secret is pending, login still issues a session token.
+        let r = twofa_setup_h(State(st.clone()), auth.clone()).await.unwrap();
+        let secret = r.0["secret"].as_str().unwrap().to_string();
+        assert_eq!(secret.len(), 32);
+        assert!(r.0["otpauth_url"].as_str().unwrap().starts_with("otpauth://totp/"));
+        assert!(r.0["qr_svg"].as_str().unwrap().contains("<svg"));
+        let login = login_h(
+            State(st.clone()),
+            ConnectInfo(addr),
+            Json(json!({"email": "otp@x.com", "password": "password-9-chars"})),
+        )
+        .await
+        .unwrap();
+        assert!(login.0.get("token").is_some(), "pending secret must not gate login");
+
+        // Wrong code cannot enable.
+        assert!(twofa_enable_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"code": "000000"})),
+        )
+        .await
+        .is_err());
+
+        // Enable with the live code -> 8 recovery codes, exactly once.
+        let r = twofa_enable_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"code": current_totp(&secret)})),
+        )
+        .await
+        .unwrap();
+        let codes: Vec<String> = serde_json::from_value(r.0["recovery_codes"].clone()).unwrap();
+        assert_eq!(codes.len(), 8);
+        // Second enable / second setup -> 409.
+        let e = twofa_setup_h(State(st.clone()), auth.clone()).await.unwrap_err();
+        assert_eq!(e.0, StatusCode::CONFLICT);
+
+        // Login now returns a challenge, never a session token.
+        let login = login_h(
+            State(st.clone()),
+            ConnectInfo(addr),
+            Json(json!({"email": "otp@x.com", "password": "password-9-chars"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(login.0["requires_2fa"], json!(true));
+        assert!(login.0.get("token").is_none());
+        let challenge = login.0["challenge"].as_str().unwrap().to_string();
+
+        // A session token is not a challenge and vice versa.
+        let session = issue_token(&st.jwt_secret, id, "otp@x.com").unwrap();
+        assert!(login_2fa_h(
+            State(st.clone()),
+            Json(json!({"challenge": session, "code": current_totp(&secret)})),
+        )
+        .await
+        .is_err());
+
+        // Bad TOTP -> 401 invalid_code.
+        let e = login_2fa_h(
+            State(st.clone()),
+            Json(json!({"challenge": challenge, "code": "000000"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(e.1 .0["error"], json!("invalid_code"));
+
+        // Recovery code completes the login — and is single-use.
+        let r = login_2fa_h(
+            State(st.clone()),
+            Json(json!({"challenge": challenge, "code": codes[0]})),
+        )
+        .await
+        .unwrap();
+        assert!(r.0.get("token").is_some());
+        let e = login_2fa_h(
+            State(st.clone()),
+            Json(json!({"challenge": challenge, "code": codes[0]})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.1 .0["error"], json!("invalid_code"));
+
+        // TOTP completes the login.
+        let r = login_2fa_h(
+            State(st.clone()),
+            Json(json!({"challenge": challenge, "code": current_totp(&secret)})),
+        )
+        .await
+        .unwrap();
+        assert!(r.0.get("token").is_some());
+        assert_eq!(r.0["user"]["totp_enabled"], json!(true));
+
+        // Regenerate requires TOTP (a recovery code is refused) and
+        // invalidates the old set.
+        assert!(twofa_recovery_regenerate_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"code": codes[1]})),
+        )
+        .await
+        .is_err());
+        let r = twofa_recovery_regenerate_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"code": current_totp(&secret)})),
+        )
+        .await
+        .unwrap();
+        let new_codes: Vec<String> =
+            serde_json::from_value(r.0["recovery_codes"].clone()).unwrap();
+        assert_eq!(new_codes.len(), 8);
+        assert_ne!(new_codes, codes);
+
+        // Disable demands proof: bad code fails, TOTP succeeds.
+        assert!(twofa_disable_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"code": "000000"})),
+        )
+        .await
+        .is_err());
+        assert!(twofa_disable_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"code": current_totp(&secret)})),
+        )
+        .await
+        .is_ok());
+        let row = st.store.user_by_id(id).unwrap().unwrap();
+        assert!(!row.totp_enabled);
+        assert!(row.totp_secret.is_none());
+        assert_eq!(row.recovery_code_hashes().len(), 0);
+
+        // Login is back to a direct session token.
+        let login = login_h(
+            State(st.clone()),
+            ConnectInfo(addr),
+            Json(json!({"email": "otp@x.com", "password": "password-9-chars"})),
+        )
+        .await
+        .unwrap();
+        assert!(login.0.get("token").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

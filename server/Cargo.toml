@@ -18,6 +18,14 @@ serde_json = "1"
 # pure-Rust one (exactly one provider feature must be enabled).
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 bcrypt = "0.19"
+# TOTP two-factor auth (RFC 4226/6238, see totp.rs): HMAC-SHA1 for the
+# codes, SHA-256 for recovery-code hashes, base32 for the shared secret,
+# and QR rendering (SVG) for authenticator enrollment.
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+data-encoding = "2"
+qrcode = "0.14"
 # ACME client (Let's Encrypt issuance/renewal, see ACME.md): pinned exact
 # per the phase-1 design contract (R5: version lock is mandatory). Default
 # features (aws-lc-rs + hyper-rustls) — outbound to the CA only; the data

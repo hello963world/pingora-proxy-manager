@@ -48,6 +48,13 @@ export function LoginPage() {
 	const [password, setPassword] = useState("");
 	const [error, setError] = useState("");
 	const [submitting, setSubmitting] = useState(false);
+	/* Step 2 (TOTP): set when the login answer carries a 2FA challenge. */
+	const [challenge, setChallenge] = useState<string | null>(null);
+	const [code, setCode] = useState("");
+	const finish = (token: string) => {
+		setToken(token);
+		navigate("/", { replace: true });
+	};
 	const submit = async (e: React.FormEvent) => {
 		e.preventDefault();
 		if (!email || !password) {
@@ -57,14 +64,94 @@ export function LoginPage() {
 		setSubmitting(true);
 		setError("");
 		try {
-			const { token } = await api.login(email, password);
-			setToken(token);
-			navigate("/", { replace: true });
+			const res = await api.login(email, password);
+			if (res.requires_2fa && res.challenge) {
+				setChallenge(res.challenge);
+				setCode("");
+				setSubmitting(false);
+				return;
+			}
+			if (res.token) {
+				finish(res.token);
+				return;
+			}
+			setError(t("loginError"));
+			setSubmitting(false);
 		} catch (err) {
 			setError(err instanceof ApiError && err.status === 0 ? t("serverError") : t("loginError"));
 			setSubmitting(false);
 		}
 	};
+	const submit2fa = async (e: React.FormEvent) => {
+		e.preventDefault();
+		if (!challenge) return;
+		if (!code.trim()) {
+			setError(t("validationRequired"));
+			return;
+		}
+		setSubmitting(true);
+		setError("");
+		try {
+			const res = await api.login2fa(challenge, code.trim());
+			finish(res.token);
+		} catch (err) {
+			const msg = err instanceof ApiError ? err.message : "";
+			if (msg === "challenge_expired") {
+				// Challenge is dead: restart from the credentials step.
+				setChallenge(null);
+				setCode("");
+				setError(t("loginError"));
+			} else if (msg === "invalid_code") {
+				setError(t("invalidCode"));
+			} else if (err instanceof ApiError && err.status === 0) {
+				setError(t("serverError"));
+			} else {
+				setError(msg || t("invalidCode"));
+			}
+			setSubmitting(false);
+		}
+	};
+	if (challenge) {
+		return (
+			<AuthShell title={t("login2faTitle")}>
+				<p className="mb-3 text-[13px] leading-normal text-muted-foreground">{t("login2faDesc")}</p>
+				<form onSubmit={submit2fa} noValidate>
+					{error && <Alert>{error}</Alert>}
+					<Field>
+						<FieldLabel>
+							{t("setup2faStep3")}
+							<RequiredMark />
+						</FieldLabel>
+						<Input
+							dir="ltr"
+							inputMode="numeric"
+							autoComplete="one-time-code"
+							className="font-mono tabular-nums"
+							value={code}
+							onChange={(e) => setCode(e.target.value)}
+							required
+						/>
+					</Field>
+					<Button type="submit" variant="primary" className="w-full" loading={submitting} disabled={submitting}>
+						{submitting ? t("loading") : t("verify")}
+					</Button>
+					<Button
+						type="button"
+						variant="ghost"
+						className="mt-[9px] w-full"
+						disabled={submitting}
+						onClick={() => {
+							setChallenge(null);
+							setCode("");
+							setError("");
+						}}
+					>
+						{t("backToLogin")}
+					</Button>
+				</form>
+			</AuthShell>
+		);
+	}
 	return (
 		<AuthShell title={t("loginTitle")}>
 			<form onSubmit={submit} noValidate>
@@ -116,9 +203,11 @@ export function SetupPage() {
 				setToken(out.token);
 				navigate("/", { replace: true });
 			} else {
-				const { token } = await api.login(email, password);
-				setToken(token);
-				navigate("/", { replace: true });
+				const out = await api.login(email, password);
+				if (out.token) {
+					setToken(out.token);
+					navigate("/", { replace: true });
+				}
 			}
 		} catch (err) {
 			setError(err instanceof ApiError ? err.message : t("serverError"));

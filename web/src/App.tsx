@@ -48,6 +48,7 @@ import { DashboardPage } from "./pages/Dashboard";
 import { AccessListsPage, CertificatesPage, UsersPage } from "./pages/Manage";
 import { AuditLogPage, LogsPage, SettingsPage } from "./pages/Misc";
 import { DeadHostsPage, ProxyHostsPage, RedirectionHostsPage, StreamsPage } from "./pages/Hosts";
+import { ProfilePage } from "./pages/Profile";
 
 type Gate = "checking" | "setup" | "login" | "ready";
 
@@ -98,11 +99,16 @@ function Layout({ children }: { children: ReactNode }) {
 	const [me, setMe] = useState<User | null>(null);
 	const [version, setVersion] = useState("");
 	useEffect(() => {
-		api.me().then(setMe).catch(() => {});
+		const loadMe = () => api.me().then(setMe).catch(() => {});
+		loadMe();
+		// The profile page announces identity changes (name/email/2FA)
+		// so the sidebar user card stays current without a reload.
+		window.addEventListener("ppm:me-changed", loadMe);
 		api
 			.dashboard()
 			.then((d) => setVersion(d.version ?? ""))
 			.catch(() => {});
+		return () => window.removeEventListener("ppm:me-changed", loadMe);
 	}, []);
 	return (
 		<SidebarProvider style={{ "--sidebar-width": "15rem" } as CSSProperties}>
@@ -218,17 +224,22 @@ function Shell({
 				<SidebarSeparator />
 				<SidebarFooter>
 					<div className="flex items-center gap-[9px] px-[9px] py-[6px]">
-						<Avatar className="size-[30px]">
-							<AvatarFallback className="bg-[image:var(--brand-gradient)] font-bold text-primary-foreground">
-								{(me?.name ?? "—").trim().charAt(0).toUpperCase()}
-							</AvatarFallback>
-						</Avatar>
-						<div className="flex min-w-0 flex-1 flex-col leading-[1.35]">
-							<span className="truncate text-[13px] font-medium">{me?.name ?? "—"}</span>
-							<span className="truncate text-xs text-muted-foreground" dir="ltr">
-								{me?.email ?? ""}
-							</span>
-						</div>
+						<Link
+							to="/profile"
+							className="flex min-w-0 flex-1 items-center gap-[9px] rounded-[9px] transition-colors hover:bg-sidebar-accent"
+						>
+							<Avatar className="size-[30px] shrink-0">
+								<AvatarFallback className="bg-[image:var(--brand-gradient)] font-bold text-primary-foreground">
+									{(me?.name ?? "—").trim().charAt(0).toUpperCase()}
+								</AvatarFallback>
+							</Avatar>
+							<div className="flex min-w-0 flex-1 flex-col leading-[1.35]">
+								<span className="truncate text-[13px] font-medium">{me?.name ?? "—"}</span>
+								<span className="truncate text-xs text-muted-foreground" dir="ltr">
+									{me?.email ?? ""}
+								</span>
+							</div>
+						</Link>
 						<Button variant="ghost-danger" iconOnly title={t("logout")} aria-label={t("logout")} onClick={logout}>
 							<IconLogout size={16} />
 						</Button>
@@ -316,6 +327,7 @@ export default function App() {
 				<Route path="/audit-log" element={<AuditLogPage />} />
 				<Route path="/logs" element={<LogsPage />} />
 				<Route path="/settings" element={<SettingsPage />} />
+				<Route path="/profile" element={<ProfilePage />} />
 				<Route path="*" element={<NotFoundPage />} />
 			</Routes>
 		</Layout>

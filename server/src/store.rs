@@ -80,6 +80,13 @@ pub struct UserRow {
     pub enabled: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Base32 TOTP secret — pending (set by setup, not yet usable for
+    /// login) while `totp_enabled` is false, active once enabled.
+    /// Never serialized: `to_json` exposes only `totp_enabled`.
+    pub totp_secret: Option<String>,
+    pub totp_enabled: bool,
+    /// JSON array of SHA-256 hex hashes of the recovery codes.
+    pub recovery_codes: String,
 }
 
 impl UserRow {
@@ -92,7 +99,13 @@ impl UserRow {
             "enabled": self.enabled,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "totp_enabled": self.totp_enabled,
         })
+    }
+
+    /// Parsed recovery-code hashes (empty when none are stored).
+    pub fn recovery_code_hashes(&self) -> Vec<String> {
+        serde_json::from_str(&self.recovery_codes).unwrap_or_default()
     }
 }
 
@@ -154,6 +167,28 @@ impl Store {
             "acme_requests",
             "next_attempt_at",
             "ALTER TABLE acme_requests ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0",
+        )?;
+        // 2FA columns on users (added with the profile/2FA wave). The
+        // users table has had created_at since the original migration,
+        // so only these three need the in-place upgrade. totp_secret is
+        // nullable: NULL means "no setup in progress, 2FA off".
+        ensure_column(
+            &conn,
+            "users",
+            "totp_secret",
+            "ALTER TABLE users ADD COLUMN totp_secret TEXT",
+        )?;
+        ensure_column(
+            &conn,
+            "users",
+            "totp_enabled",
+            "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "users",
+            "recovery_codes",
+            "ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]'",
         )?;
         Ok(Store {
             conn: Mutex::new(conn),
@@ -342,11 +377,15 @@ impl Store {
             enabled: row.get::<_, i64>(5)? != 0,
             created_at: row.get(6)?,
             updated_at: row.get(7)?,
+            totp_secret: row.get(8)?,
+            totp_enabled: row.get::<_, i64>(9)? != 0,
+            recovery_codes: row.get(10)?,
         })
     }
 
     const USER_COLS: &'static str =
-        "id, email, name, roles, password_hash, enabled, created_at, updated_at";
+        "id, email, name, roles, password_hash, enabled, created_at, updated_at, \
+         totp_secret, totp_enabled, recovery_codes";
 
     pub fn user_by_email(&self, email: &str) -> Result<Option<UserRow>, String> {
         let conn = self.conn.lock().unwrap();
@@ -444,6 +483,91 @@ impl Store {
                 Ok(Some(new_state))
             }
         }
+    }
+
+    // ---- profile + 2FA (self-service, current user only) ----
+
+    /// Update the user's own name/email. Email uniqueness is enforced by
+    /// the UNIQUE column constraint; the API maps that error to 409.
+    pub fn update_profile(
+        &self,
+        id: i64,
+        name: &str,
+        email: &str,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE users SET name = ?1, email = ?2, updated_at = ?3 WHERE id = ?4",
+                params![name, email, now_unix(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn update_password_hash(&self, id: i64, password_hash: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                params![password_hash, now_unix(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    /// Store a pending TOTP secret (setup step). `totp_enabled` is left
+    /// untouched: the secret cannot complete a login until enable.
+    pub fn user_set_totp_pending(&self, id: i64, secret: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE users SET totp_secret = ?1, updated_at = ?2 WHERE id = ?3",
+                params![secret, now_unix(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    /// Activate 2FA and store the recovery-code hashes in one write.
+    pub fn user_enable_totp(&self, id: i64, recovery_codes_json: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE users SET totp_enabled = 1, recovery_codes = ?1, updated_at = ?2
+                 WHERE id = ?3",
+                params![recovery_codes_json, now_unix(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    /// Disable 2FA completely: flag, secret and recovery codes cleared.
+    pub fn user_disable_totp(&self, id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE users SET totp_enabled = 0, totp_secret = NULL, recovery_codes = '[]',
+                 updated_at = ?1 WHERE id = ?2",
+                params![now_unix(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn user_set_recovery_codes(
+        &self,
+        id: i64,
+        recovery_codes_json: &str,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE users SET recovery_codes = ?1, updated_at = ?2 WHERE id = ?3",
+                params![recovery_codes_json, now_unix(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
     }
 
     // ---- audit + settings ----

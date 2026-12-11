@@ -79,13 +79,49 @@ export function resource<T>(name: string): Resource<T> {
 	};
 }
 
+/** POST /api/auth/login answers either a session or a 2FA challenge. */
+export interface LoginResult {
+	token?: string;
+	user?: import("./types").User;
+	requires_2fa?: boolean;
+	challenge?: string;
+}
+
+export interface TwoFactorSetup {
+	secret: string;
+	otpauth_url: string;
+	qr_svg: string;
+}
+
 export const api = {
 	setupStatus: () => request<{ setup: boolean }>("/setup"),
 	setup: (body: { name: string; email: string; password: string }) =>
 		request<{ token?: string }>("/setup", { method: "POST", body: JSON.stringify(body) }),
 	login: (email: string, password: string) =>
-		request<{ token: string }>("/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
+		request<LoginResult>("/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
+	login2fa: (challenge: string, code: string) =>
+		request<{ token: string; user: import("./types").User }>("/auth/login/2fa", {
+			method: "POST",
+			body: JSON.stringify({ challenge, code }),
+		}),
 	me: () => request<import("./types").User>("/auth/me"),
+	updateProfile: (body: { name: string; email: string }) =>
+		request<import("./types").User>("/auth/profile", { method: "PUT", body: JSON.stringify(body) }),
+	changePassword: (current_password: string, new_password: string) =>
+		request<unknown>("/auth/password", {
+			method: "PUT",
+			body: JSON.stringify({ current_password, new_password }),
+		}),
+	setup2fa: () => request<TwoFactorSetup>("/auth/2fa/setup", { method: "POST" }),
+	enable2fa: (code: string) =>
+		request<{ recovery_codes: string[] }>("/auth/2fa/enable", { method: "POST", body: JSON.stringify({ code }) }),
+	disable2fa: (code: string) =>
+		request<unknown>("/auth/2fa/disable", { method: "POST", body: JSON.stringify({ code }) }),
+	regenerateRecoveryCodes: (code: string) =>
+		request<{ recovery_codes: string[] }>("/auth/2fa/recovery/regenerate", {
+			method: "POST",
+			body: JSON.stringify({ code }),
+		}),
 	dashboard: () => request<import("./types").DashboardData>("/dashboard"),
 	settings: () => request<import("./types").SettingsData>("/settings"),
 	updateSettings: (body: import("./types").SettingsData) =>

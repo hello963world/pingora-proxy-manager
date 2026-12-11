@@ -22,6 +22,7 @@ mod model;
 mod proxy;
 mod store;
 mod streams;
+mod totp;
 mod validate;
 
 use pingora::listeners::tls::TlsSettings;
@@ -83,6 +84,7 @@ fn main() {
             store: store.clone(),
             jwt_secret,
             login_limiter: api::LoginLimiter::new(),
+            totp_limiter: api::TotpLimiter::new(),
         });
         let admin_addr = admin_addr.clone();
         std::thread::spawn(move || {

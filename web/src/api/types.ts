@@ -115,6 +115,10 @@ export interface User {
 	roles: string[];
 	is_disabled: boolean;
 	password?: string;
+	/** Present on GET /api/auth/me: whether TOTP two-factor is on. */
+	totp_enabled?: boolean;
+	/** Present on GET /api/auth/me: unix seconds; 0 = unknown. */
+	created_at?: number;
 	created_on?: string;
 	modified_on?: string;
 }

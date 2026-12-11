@@ -48,6 +48,50 @@ pub fn verify_token(secret: &str, token: &str) -> Result<Claims, String> {
         .map_err(|e| e.to_string())
 }
 
+// ---------- 2FA login challenge ----------
+
+/// Lifetime of the post-password 2FA challenge token: 5 minutes.
+pub const CHALLENGE_TTL_SECS: i64 = 300;
+pub const CHALLENGE_PURPOSE: &str = "2fa_challenge";
+
+/// Short-lived JWT issued after a successful password check for a
+/// TOTP-enabled user. It is NOT a session token: it carries no email (so
+/// `verify_token` rejects it) and its purpose claim is verified on use.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChallengeClaims {
+    pub sub: i64,
+    pub purpose: String,
+    pub exp: i64,
+}
+
+pub fn issue_challenge(secret: &str, user_id: i64) -> Result<String, String> {
+    let claims = ChallengeClaims {
+        sub: user_id,
+        purpose: CHALLENGE_PURPOSE.to_string(),
+        exp: now_unix() + CHALLENGE_TTL_SECS,
+    };
+    let key = EncodingKey::from_secret(secret.as_bytes()).map_err(|e| e.to_string())?;
+    encode(&Header::default(), &claims, &key).map_err(|e| e.to_string())
+}
+
+/// Verify a challenge token. The error string distinguishes expiry
+/// ("expired") from every other failure so the API can answer
+/// `challenge_expired` precisely.
+pub fn verify_challenge(secret: &str, token: &str) -> Result<ChallengeClaims, String> {
+    let key = DecodingKey::from_secret(secret.as_bytes()).map_err(|e| e.to_string())?;
+    let data = decode::<ChallengeClaims>(token, &key, &Validation::default()).map_err(|e| {
+        if e.kind() == &jsonwebtoken::errors::ErrorKind::ExpiredSignature {
+            "expired".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    if data.claims.purpose != CHALLENGE_PURPOSE {
+        return Err("wrong purpose".to_string());
+    }
+    Ok(data.claims)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +102,21 @@ mod tests {
         assert!(h.starts_with("$2"));
         assert!(verify_password("correct horse 9", &h));
         assert!(!verify_password("wrong password", &h));
+    }
+
+    #[test]
+    fn challenge_roundtrip_and_separation() {
+        let secret = "test-secret-36-bytes-0123456789abcdef";
+        let ch = issue_challenge(secret, 7).unwrap();
+        let claims = verify_challenge(secret, &ch).unwrap();
+        assert_eq!(claims.sub, 7);
+        assert_eq!(claims.purpose, CHALLENGE_PURPOSE);
+        // A challenge is not a session token and vice versa.
+        assert!(verify_token(secret, &ch).is_err());
+        let session = issue_token(secret, 7, "a@b.com").unwrap();
+        assert!(verify_challenge(secret, &session).is_err());
+        assert!(verify_challenge("other-secret", &ch).is_err());
+        assert!(verify_challenge(secret, "not-a-token").is_err());
     }
 
     #[test]
