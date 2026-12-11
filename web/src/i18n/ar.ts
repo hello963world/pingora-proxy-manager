@@ -211,4 +211,13 @@ export const ar: Dict = {
 	backToLogin: "العودة إلى تسجيل الدخول",
 	copied: "تم النسخ",
 	copy: "نسخ",
+	panelDomain: "نطاق اللوحة",
+	panelDomainDesc: "ستُقدَّم اللوحة على هذا النطاق مع شهادة Let's Encrypt تلقائية وفرض HTTPS.",
+	panelDomainUnset: "غير معيّن",
+	panelDomainPending: "جارٍ إصدار الشهادة…",
+	panelDomainActive: "نشط",
+	panelDomainFailed: "فشل",
+	panelDomainSave: "حفظ وتفعيل",
+	panelDomainRemove: "إزالة نطاق اللوحة",
+	panelDomainRemoveConfirm: "سيُحذف مضيف اللوحة وشهادته الخاصة بهذا النطاق.",
 };

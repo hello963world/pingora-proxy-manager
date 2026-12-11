@@ -211,4 +211,13 @@ export const hi: Dict = {
 	backToLogin: "साइन इन पर वापस जाएँ",
 	copied: "कॉपी किया गया",
 	copy: "कॉपी करें",
+	panelDomain: "पैनल डोमेन",
+	panelDomainDesc: "पैनल इस डोमेन पर स्वचालित Let's Encrypt प्रमाणपत्र और अनिवार्य HTTPS के साथ सेवा देगा।",
+	panelDomainUnset: "सेट नहीं है",
+	panelDomainPending: "प्रमाणपत्र जारी किया जा रहा है…",
+	panelDomainActive: "सक्रिय",
+	panelDomainFailed: "विफल",
+	panelDomainSave: "सहेजें और सक्रिय करें",
+	panelDomainRemove: "पैनल डोमेन हटाएँ",
+	panelDomainRemoveConfirm: "इस डोमेन के लिए पैनल होस्ट और उसका प्रमाणपत्र हटा दिया जाएगा।",
 };

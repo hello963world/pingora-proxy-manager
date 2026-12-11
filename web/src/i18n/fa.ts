@@ -209,6 +209,15 @@ export const fa = {
 	backToLogin: "بازگشت به ورود",
 	copied: "کپی شد",
 	copy: "کپی",
+	panelDomain: "دامنهٔ پنل",
+	panelDomainDesc: "دامنهٔ اختصاصی برای دسترسی به پنل مدیریت؛ گواهی SSL آن به‌صورت خودکار صادر و تمدید می‌شود.",
+	panelDomainUnset: "تنظیم نشده",
+	panelDomainPending: "در حال صدور گواهی",
+	panelDomainActive: "فعال",
+	panelDomainFailed: "ناموفق",
+	panelDomainSave: "ذخیره و فعال‌سازی",
+	panelDomainRemove: "حذف دامنه",
+	panelDomainRemoveConfirm: "دامنهٔ پنل حذف شود؟ دسترسی به پنل از این دامنه و گواهی آن برداشته می‌شود.",
 };
 
 export type Dict = typeof fa;

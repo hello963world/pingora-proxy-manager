@@ -211,4 +211,13 @@ export const de: Dict = {
 	backToLogin: "Zurück zur Anmeldung",
 	copied: "Kopiert",
 	copy: "Kopieren",
+	panelDomain: "Panel-Domain",
+	panelDomainDesc: "Das Panel wird auf dieser Domain mit einem automatischen Let's Encrypt-Zertifikat und erzwungenem HTTPS bereitgestellt.",
+	panelDomainUnset: "Nicht festgelegt",
+	panelDomainPending: "Zertifikat wird ausgestellt…",
+	panelDomainActive: "Aktiv",
+	panelDomainFailed: "Fehlgeschlagen",
+	panelDomainSave: "Speichern und aktivieren",
+	panelDomainRemove: "Panel-Domain entfernen",
+	panelDomainRemoveConfirm: "Der Panel-Host und sein Zertifikat für diese Domain werden gelöscht.",
 } as unknown as Dict;

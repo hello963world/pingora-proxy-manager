@@ -211,4 +211,13 @@ export const en: Dict = {
 	backToLogin: "Back to sign in",
 	copied: "Copied",
 	copy: "Copy",
+	panelDomain: "Panel domain",
+	panelDomainDesc: "A dedicated domain for accessing the admin panel; its SSL certificate is issued and renewed automatically.",
+	panelDomainUnset: "Not set",
+	panelDomainPending: "Issuing certificate",
+	panelDomainActive: "Active",
+	panelDomainFailed: "Failed",
+	panelDomainSave: "Save & activate",
+	panelDomainRemove: "Remove domain",
+	panelDomainRemoveConfirm: "Remove the panel domain? Access to the panel through this domain and its certificate will be removed.",
 } as unknown as Dict;

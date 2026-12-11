@@ -815,11 +815,14 @@ impl Store {
         // The SSRF opt-in travels inside the snapshot so the data plane
         // (which only ever sees this document) enforces the same setting
         // as the API. Missing/invalid setting -> false (deny by default).
-        let allow_private = self
-            .settings_get()
-            .ok()
-            .and_then(|s| s["allow_private_upstreams"].as_bool())
+        let settings = self.settings_get().unwrap_or(Value::Null);
+        let allow_private = settings["allow_private_upstreams"]
+            .as_bool()
             .unwrap_or(false);
+        // The panel-managed host id travels with the snapshot so the
+        // data plane can exempt exactly that host's loopback upstream
+        // from the connect-time SSRF guard (panel domain feature).
+        let panel_proxy_host_id = settings["panel_proxy_host_id"].as_i64();
         Snapshot {
             proxy_hosts: self.docs_as(Kind::ProxyHosts),
             redirection_hosts: self.docs_as(Kind::RedirectionHosts),
@@ -827,6 +830,7 @@ impl Store {
             certificates: self.docs_as(Kind::Certificates),
             access_lists: self.docs_as(Kind::AccessLists),
             allow_private_upstreams: allow_private,
+            panel_proxy_host_id,
         }
     }
 

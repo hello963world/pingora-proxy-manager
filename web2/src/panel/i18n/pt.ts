@@ -211,4 +211,13 @@ export const pt: Dict = {
 	backToLogin: "Voltar ao início de sessão",
 	copied: "Copiado",
 	copy: "Copiar",
+	panelDomain: "Domínio do painel",
+	panelDomainDesc: "O painel será servido neste domínio com um certificado Let's Encrypt automático e HTTPS forçado.",
+	panelDomainUnset: "Não definido",
+	panelDomainPending: "A emitir o certificado…",
+	panelDomainActive: "Ativo",
+	panelDomainFailed: "Falhou",
+	panelDomainSave: "Guardar e ativar",
+	panelDomainRemove: "Remover o domínio do painel",
+	panelDomainRemoveConfirm: "O host do painel e o respetivo certificado para este domínio serão eliminados.",
 };

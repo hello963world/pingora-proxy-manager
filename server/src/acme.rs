@@ -525,6 +525,16 @@ fn publish(store: &Store, cert: &Certificate, issued: &Issued) -> Result<String,
     doc["expires_at"] = json!(expires);
     let enabled = doc["enabled"].as_bool().unwrap_or(true);
     store.update(Kind::Certificates, cert.id, &doc, enabled)?;
+    // Panel domain hook: when the certificate just issued is the
+    // panel's managed one, bind it to the managed panel host with
+    // Force SSL before the snapshot below is written, so the snapshot
+    // the data plane picks up already routes HTTPS for the panel
+    // domain. A hook failure must not fail the issuance itself.
+    if crate::panel::read_panel_settings(store).certificate_id == Some(cert.id) {
+        if let Err(e) = crate::panel::attach_panel_certificate(store) {
+            log::warn!("panel domain attach after issuance failed: {e}");
+        }
+    }
     store.write_snapshot()?;
     Ok(expires)
 }

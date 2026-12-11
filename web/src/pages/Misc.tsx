@@ -1,13 +1,23 @@
 import { IconFileText, IconHistory, IconSettings } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Badge as CossBadge } from "@/components/ui/badge";
-import { Frame, FrameFooter, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
+import { Frame, FrameDescription, FrameFooter, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api, resource } from "../api/client";
-import type { AuditLogEntry, ProxyHost, SettingsData } from "../api/types";
-import { Alert, Button, Input, SelectField, Switch, Textarea } from "../components/primitives";
+import { ApiError, api, resource } from "../api/client";
+import type { AuditLogEntry, PanelDomain, ProxyHost, SettingsData } from "../api/types";
+import {
+	Alert,
+	Button,
+	ConfirmDialog,
+	FieldError,
+	FieldLabel,
+	Input,
+	SelectField,
+	Switch,
+	Textarea,
+} from "../components/primitives";
 import { EmptyState, ErrorState, PageHeader, Spinner } from "../components/ui";
-import { LOCALES, useLocale, type Lang } from "../context/LocaleContext";
+import { LOCALES, localeMeta, useLocale, type Lang } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
 
 const auditRes = resource<AuditLogEntry>("audit-log");
@@ -266,6 +276,183 @@ function SettingRow({ title, desc, children }: { title: string; desc?: string; c
 	);
 }
 
+/* ---------- Panel domain ---------- */
+
+const PANEL_DOMAIN_STATUS = {
+	unset: { variant: "secondary", label: "panelDomainUnset" },
+	pending: { variant: "warning", label: "panelDomainPending" },
+	active: { variant: "success", label: "panelDomainActive" },
+	failed: { variant: "error", label: "panelDomainFailed" },
+} as const;
+
+const DOMAIN_SHAPE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/;
+
+/**
+ * Dedicated panel domain: the backend creates a proxy host for the domain,
+ * issues a Let's Encrypt certificate via ACME and forces SSL. While the
+ * status is "pending" this section polls every 5s so the admin watches the
+ * certificate arrive; polling stops on active/failed.
+ */
+function PanelDomainSection() {
+	const { t, lang } = useLocale();
+	const toast = useToast();
+	const [pd, setPd] = useState<PanelDomain | null>(null);
+	const [loadState, setLoadState] = useState<"loading" | "error" | "ready">("loading");
+	const [domain, setDomain] = useState("");
+	const [fieldError, setFieldError] = useState("");
+	const [formError, setFormError] = useState("");
+	const [saving, setSaving] = useState(false);
+	const [confirmRemove, setConfirmRemove] = useState(false);
+
+	const load = useCallback(async (opts: { silent?: boolean; prefill?: boolean } = {}) => {
+		if (!opts.silent) setLoadState("loading");
+		try {
+			const out = await api.getPanelDomain();
+			setPd(out);
+			setLoadState("ready");
+			if (opts.prefill) setDomain(out.domain ?? "");
+		} catch {
+			if (!opts.silent) setLoadState("error");
+		}
+	}, []);
+	useEffect(() => {
+		load({ prefill: true });
+	}, [load]);
+	useEffect(() => {
+		if (pd?.status !== "pending") return;
+		const id = setInterval(() => load({ silent: true }), 5000);
+		return () => clearInterval(id);
+	}, [pd?.status, load]);
+
+	const save = async () => {
+		const value = domain.trim().toLowerCase();
+		setFieldError("");
+		setFormError("");
+		if (!value) {
+			setFieldError(t("validationRequired"));
+			return;
+		}
+		if (!DOMAIN_SHAPE.test(value)) {
+			setFormError("invalid_domain");
+			return;
+		}
+		setSaving(true);
+		try {
+			const out = await api.setPanelDomain(value);
+			setPd(out);
+			setDomain(out.domain ?? value);
+			toast.push("success", t("saved"));
+		} catch (err) {
+			const code = err instanceof ApiError ? err.message : "";
+			setFormError(code === "invalid_domain" || code === "domain_in_use" ? code : t("serverError"));
+		}
+		setSaving(false);
+	};
+
+	const remove = async () => {
+		setConfirmRemove(false);
+		setFormError("");
+		try {
+			await api.removePanelDomain();
+			setDomain("");
+			toast.push("success", t("saved"));
+			await load({ silent: true, prefill: true });
+		} catch {
+			setFormError(t("serverError"));
+		}
+	};
+
+	const meta = pd ? PANEL_DOMAIN_STATUS[pd.status] : null;
+	const expiry =
+		pd?.status === "active" && pd.expires_at
+			? new Intl.DateTimeFormat(localeMeta(lang)?.intl ?? "en-US", { dateStyle: "medium" }).format(
+					new Date(pd.expires_at * 1000),
+				)
+			: null;
+
+	return (
+		<Frame>
+			<FrameHeader className="flex-row flex-wrap items-center justify-between gap-3">
+				<div>
+					<FrameTitle>{t("panelDomain")}</FrameTitle>
+					<FrameDescription>{t("panelDomainDesc")}</FrameDescription>
+				</div>
+				{meta && (
+					<CossBadge variant={meta.variant} className="rounded-full">
+						<span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+						{t(meta.label)}
+					</CossBadge>
+				)}
+			</FrameHeader>
+			<FramePanel>
+				{loadState === "loading" ? (
+					<Spinner />
+				) : loadState === "error" ? (
+					<ErrorState onRetry={() => load({ prefill: true })} />
+				) : (
+					<>
+						{formError && <Alert>{formError}</Alert>}
+						<div className="divide-y divide-border">
+							{pd?.domain && (
+								<SettingRow
+									title={t("domains")}
+									desc={expiry ? `${t("expires")}: ${expiry}` : undefined}
+								>
+									<span dir="ltr" className="font-mono text-[13px]">
+										{pd.domain}
+									</span>
+								</SettingRow>
+							)}
+							{pd?.status === "failed" && pd.error && (
+								<div className="py-[12px] text-[12.5px] leading-[1.5] text-destructive-foreground">
+									{pd.error}
+								</div>
+							)}
+							<div className="py-[12px]">
+								<FieldLabel htmlFor="panel-domain-input">{t("panelDomain")}</FieldLabel>
+								<div className="flex items-center gap-2">
+									<Input
+										id="panel-domain-input"
+										className="flex-1 tabular-nums"
+										dir="ltr"
+										inputMode="url"
+										placeholder="ppm.example.com"
+										value={domain}
+										invalid={Boolean(fieldError)}
+										onChange={(e) => setDomain(e.target.value)}
+									/>
+									<Button variant="primary" loading={saving} disabled={saving} onClick={save}>
+										{t("panelDomainSave")}
+									</Button>
+								</div>
+								{fieldError && <FieldError>{fieldError}</FieldError>}
+							</div>
+							{pd && pd.status !== "unset" && (
+								<SettingRow title={t("panelDomainRemove")}>
+									<Button variant="outline-danger" size="sm" onClick={() => setConfirmRemove(true)}>
+										{t("panelDomainRemove")}
+									</Button>
+								</SettingRow>
+							)}
+						</div>
+					</>
+				)}
+			</FramePanel>
+			{confirmRemove && (
+				<ConfirmDialog
+					open
+					onCancel={() => setConfirmRemove(false)}
+					onConfirm={remove}
+					title={t("panelDomainRemove")}
+					body={t("panelDomainRemoveConfirm")}
+					confirmLabel={t("panelDomainRemove")}
+					cancelLabel={t("cancel")}
+				/>
+			)}
+		</Frame>
+	);
+}
+
 export function SettingsPage() {
 	const { t, lang, setLang } = useLocale();
 	const toast = useToast();
@@ -321,7 +508,7 @@ export function SettingsPage() {
 			<div className="ppm-page-body">
 				{/* coss framed settings: constrained 768px column, one Frame
 				    per group (header + settings rows), save in the frame footer. */}
-				<div className="mx-auto w-full max-w-[768px]">
+				<div className="mx-auto flex w-full max-w-[768px] flex-col gap-[18px]">
 					<form onSubmit={submit} className="flex flex-col gap-[18px]">
 						<Frame>
 							<FrameHeader>
@@ -413,6 +600,7 @@ export function SettingsPage() {
 							</FrameFooter>
 						</Frame>
 					</form>
+					<PanelDomainSection />
 				</div>
 			</div>
 		</div>

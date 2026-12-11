@@ -147,6 +147,16 @@ export interface DashboardData {
 	[key: string]: unknown;
 }
 
+export interface PanelDomain {
+	domain: string | null;
+	status: "unset" | "pending" | "active" | "failed";
+	proxy_host_id: number | null;
+	certificate_id: number | null;
+	/** Unix seconds; null until a certificate has been issued. */
+	expires_at: number | null;
+	error: string | null;
+}
+
 export interface SettingsData {
 	default_host?: string; // "404" | "redirect" | "custom"
 	default_redirect_url?: string;

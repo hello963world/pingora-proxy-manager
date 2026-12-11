@@ -191,6 +191,12 @@ pub struct Snapshot {
     /// loopback/private/link-local upstreams (SSRF guard). Default false.
     #[serde(default)]
     pub allow_private_upstreams: bool,
+    /// The panel-managed proxy host (panel domain feature): the one host
+    /// whose loopback upstream (127.0.0.1:81, the admin API) the
+    /// connect-time SSRF guard permits. Marked here at snapshot build
+    /// time from settings; no other host gains loopback access.
+    #[serde(default)]
+    pub panel_proxy_host_id: Option<i64>,
 }
 
 impl Snapshot {

@@ -211,4 +211,13 @@ export const zh: Dict = {
 	backToLogin: "返回登录",
 	copied: "已复制",
 	copy: "复制",
+	panelDomain: "面板域名",
+	panelDomainDesc: "面板将在此域名上提供服务，并自动获取 Let's Encrypt 证书且强制使用 HTTPS。",
+	panelDomainUnset: "未设置",
+	panelDomainPending: "正在颁发证书…",
+	panelDomainActive: "已激活",
+	panelDomainFailed: "失败",
+	panelDomainSave: "保存并激活",
+	panelDomainRemove: "移除面板域名",
+	panelDomainRemoveConfirm: "该域名的面板主机及其证书将被删除。",
 };

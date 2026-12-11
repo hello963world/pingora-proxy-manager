@@ -155,3 +155,12 @@ export interface SettingsData {
 	session_timeout_minutes?: number;
 	[key: string]: unknown;
 }
+
+export interface PanelDomain {
+	domain: string | null;
+	status: "unset" | "pending" | "active" | "failed";
+	proxy_host_id: number | null;
+	certificate_id: number | null;
+	expires_at: number | null;
+	error: string | null;
+}

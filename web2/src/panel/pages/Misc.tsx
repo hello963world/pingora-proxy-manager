@@ -1,7 +1,7 @@
 import { IconFileText, IconHistory, IconSearch, IconSettings } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, resource } from "../api/client";
-import type { AuditLogEntry, ProxyHost, SettingsData } from "../api/types";
+import type { AuditLogEntry, PanelDomain, ProxyHost, SettingsData } from "../api/types";
 import {
 	Alert,
 	Button,
@@ -10,11 +10,15 @@ import {
 	Card,
 	CardPanel,
 	Frame,
+	FrameDescription,
 	FrameFooter,
 	FrameHeader,
 	FramePanel,
 	FrameTitle,
 	Input,
+	Modal,
+	ModalFooter,
+	ModalPanel,
 	PageHeader,
 	Pill,
 	SelectField,
@@ -28,7 +32,7 @@ import {
 	TableRow,
 	Textarea,
 } from "../ui";
-import { LOCALES, useLocale, type Lang } from "../context/LocaleContext";
+import { LOCALES, localeMeta, useLocale, type Lang } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
 
 const auditRes = resource<AuditLogEntry>("audit-log");
@@ -297,6 +301,178 @@ function SettingRow({ title, desc, children }: { title: string; desc?: string; c
 	);
 }
 
+/* ---------- Panel domain ---------- */
+
+/**
+ * Dedicated domain for the panel itself: setting one makes the backend
+ * create a proxy host + Let's Encrypt certificate for it automatically.
+ * Self-contained frame (own load/poll lifecycle), outside the settings form.
+ */
+function PanelDomainFrame() {
+	const { t, lang } = useLocale();
+	const toast = useToast();
+	const [pd, setPd] = useState<PanelDomain | null>(null);
+	const [state, setState] = useState<"loading" | "error" | "ready">("loading");
+	const [domain, setDomain] = useState("");
+	const [serverError, setServerError] = useState("");
+	const [saving, setSaving] = useState(false);
+	const [removing, setRemoving] = useState(false);
+	const [confirmRemove, setConfirmRemove] = useState(false);
+	const load = useCallback(async (silent = false) => {
+		if (!silent) setState("loading");
+		try {
+			const data = await api.getPanelDomain();
+			setPd(data);
+			setState("ready");
+			return data;
+		} catch {
+			if (!silent) setState("error");
+			return null;
+		}
+	}, []);
+	useEffect(() => {
+		load().then((data) => {
+			if (data) setDomain(data.domain ?? "");
+		});
+	}, [load]);
+	// While the certificate is being issued, poll until the status settles.
+	useEffect(() => {
+		if (pd?.status !== "pending") return;
+		const id = setInterval(() => {
+			load(true);
+		}, 5000);
+		return () => clearInterval(id);
+	}, [pd?.status, load]);
+	const save = async () => {
+		setSaving(true);
+		setServerError("");
+		try {
+			await api.setPanelDomain(domain.trim());
+			toast.push("success", t("saved"));
+			const data = await load(true);
+			if (data) setDomain(data.domain ?? "");
+		} catch {
+			setServerError(t("serverError"));
+		}
+		setSaving(false);
+	};
+	const remove = async () => {
+		setRemoving(true);
+		setServerError("");
+		try {
+			await api.removePanelDomain();
+			toast.push("success", t("saved"));
+			setConfirmRemove(false);
+			setDomain("");
+			await load(true);
+		} catch {
+			setServerError(t("serverError"));
+			setConfirmRemove(false);
+		}
+		setRemoving(false);
+	};
+	const statusTone =
+		pd?.status === "active" ? "success" : pd?.status === "pending" ? "warning" : pd?.status === "failed" ? "destructive" : "muted";
+	const statusText = t(
+		pd?.status === "active"
+			? "panelDomainActive"
+			: pd?.status === "pending"
+				? "panelDomainPending"
+				: pd?.status === "failed"
+					? "panelDomainFailed"
+					: "panelDomainUnset",
+	);
+	const expiry =
+		pd?.status === "active" && pd.expires_at != null && pd.expires_at > 0
+			? new Intl.DateTimeFormat(localeMeta(lang)?.intl ?? "en-US", { dateStyle: "medium" }).format(
+					new Date(pd.expires_at * 1000),
+				)
+			: null;
+	return (
+		<>
+			<Frame>
+				<FrameHeader>
+					<FrameTitle>{t("panelDomain")}</FrameTitle>
+					<FrameDescription>{t("panelDomainDesc")}</FrameDescription>
+				</FrameHeader>
+				<FramePanel>
+					{state === "loading" ? (
+						<Spinner />
+					) : state === "error" || !pd ? (
+						<ErrorState onRetry={() => load()} />
+					) : (
+						<div>
+							{serverError && <Alert>{serverError}</Alert>}
+							{pd.status === "failed" && pd.error && <Alert>{pd.error}</Alert>}
+							<div
+								style={{
+									display: "flex",
+									alignItems: "center",
+									justifyContent: "space-between",
+									gap: 18,
+									padding: "12px 0",
+								}}
+							>
+								<div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+									<Pill tone={statusTone}>{statusText}</Pill>
+									{pd.domain && (
+										<span
+											dir="ltr"
+											style={{
+												fontFamily: "var(--cf-font-mono, ui-monospace, monospace)",
+												fontSize: 13.5,
+											}}
+										>
+											{pd.domain}
+										</span>
+									)}
+								</div>
+								{expiry && (
+									<div className="cf-muted" style={{ fontSize: 12, flexShrink: 0 }}>
+										{t("expires")}: <span dir="ltr">{expiry}</span>
+									</div>
+								)}
+							</div>
+							<div style={{ display: "flex", alignItems: "center", gap: 9, padding: "12px 0", flexWrap: "wrap" }}>
+								<div style={{ flex: 1, minWidth: 210 }}>
+									<Input
+										dir="ltr"
+										placeholder="panel.example.com"
+										value={domain}
+										onChange={(e) => setDomain(e.target.value)}
+										onKeyDown={(e) => {
+											if (e.key === "Enter" && !saving && domain.trim()) save();
+										}}
+									/>
+								</div>
+								<Button variant="primary" loading={saving} disabled={saving || !domain.trim()} onClick={save}>
+									{t("panelDomainSave")}
+								</Button>
+								{pd.domain && (
+									<Button onClick={() => setConfirmRemove(true)}>{t("panelDomainRemove")}</Button>
+								)}
+							</div>
+						</div>
+					)}
+				</FramePanel>
+			</Frame>
+			{confirmRemove && (
+				<Modal title={t("panelDomain")} onClose={() => setConfirmRemove(false)}>
+					<ModalPanel>
+						<p style={{ margin: 0, fontSize: 14 }}>{t("panelDomainRemoveConfirm")}</p>
+					</ModalPanel>
+					<ModalFooter>
+						<Button onClick={() => setConfirmRemove(false)}>{t("cancel")}</Button>
+						<Button variant="danger" loading={removing} disabled={removing} onClick={remove}>
+							{t("panelDomainRemove")}
+						</Button>
+					</ModalFooter>
+				</Modal>
+			)}
+		</>
+	);
+}
+
 export function SettingsPage() {
 	const { t, lang, setLang } = useLocale();
 	const toast = useToast();
@@ -352,7 +528,16 @@ export function SettingsPage() {
 			<div className="cf-page-body">
 				{/* Framed settings: constrained 768px column, one Frame per
 				    group (header + settings rows), save in the frame footer. */}
-				<div style={{ margin: "0 auto", width: "100%", maxWidth: 768 }}>
+				<div
+					style={{
+						margin: "0 auto",
+						width: "100%",
+						maxWidth: 768,
+						display: "flex",
+						flexDirection: "column",
+						gap: 18,
+					}}
+				>
 					<form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 18 }}>
 						<Frame>
 							<FrameHeader>
@@ -448,6 +633,7 @@ export function SettingsPage() {
 							</FrameFooter>
 						</Frame>
 					</form>
+					<PanelDomainFrame />
 				</div>
 			</div>
 		</div>

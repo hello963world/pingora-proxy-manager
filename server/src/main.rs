@@ -19,6 +19,7 @@ mod api;
 mod fixtures;
 mod auth;
 mod model;
+mod panel;
 mod proxy;
 mod store;
 mod streams;

@@ -211,4 +211,13 @@ export const ru: Dict = {
 	backToLogin: "Назад к входу",
 	copied: "Скопировано",
 	copy: "Копировать",
+	panelDomain: "Домен панели",
+	panelDomainDesc: "Панель будет доступна на этом домене с автоматическим сертификатом Let's Encrypt и принудительным HTTPS.",
+	panelDomainUnset: "Не задан",
+	panelDomainPending: "Выпуск сертификата…",
+	panelDomainActive: "Активен",
+	panelDomainFailed: "Ошибка",
+	panelDomainSave: "Сохранить и активировать",
+	panelDomainRemove: "Удалить домен панели",
+	panelDomainRemoveConfirm: "Хост панели и его сертификат для этого домена будут удалены.",
 } as unknown as Dict;

@@ -123,6 +123,13 @@ export const api = {
 			body: JSON.stringify({ code }),
 		}),
 	dashboard: () => request<import("./types").DashboardData>("/dashboard"),
+	getPanelDomain: () => request<import("./types").PanelDomain>("/panel-domain"),
+	setPanelDomain: (domain: string) =>
+		request<import("./types").PanelDomain>("/panel-domain", {
+			method: "PUT",
+			body: JSON.stringify({ domain }),
+		}),
+	removePanelDomain: () => request<{ ok: boolean }>("/panel-domain", { method: "DELETE" }),
 	settings: () => request<import("./types").SettingsData>("/settings"),
 	updateSettings: (body: import("./types").SettingsData) =>
 		request<import("./types").SettingsData>("/settings", { method: "PUT", body: JSON.stringify(body) }),

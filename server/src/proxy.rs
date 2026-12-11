@@ -170,6 +170,10 @@ pub struct Ctx {
     upstream: Option<(String, String, u16)>, // (scheme, host, port)
     hsts: bool,
     strip_auth: bool,
+    /// The routed host is the panel-managed host (its id matched the
+    /// snapshot's panel_proxy_host_id at routing time). Only this host
+    /// may reach a loopback upstream at connect time.
+    panel_managed: bool,
 }
 
 /// Client-supplied forwarding/identity headers are spoofable and must
@@ -280,6 +284,7 @@ impl ProxyHttp for ManagerProxy {
             upstream: None,
             hsts: false,
             strip_auth: false,
+            panel_managed: false,
         }
     }
 
@@ -376,6 +381,10 @@ impl ProxyHttp for ManagerProxy {
         }
 
         ctx.hsts = entry.hsts_enabled;
+        // Mark the panel-managed host (id carried in the snapshot from
+        // settings at build time) so upstream_peer can exempt exactly
+        // this host's loopback upstream from the SSRF guard.
+        ctx.panel_managed = snap.panel_proxy_host_id == Some(entry.id);
         ctx.upstream = Some(Self::resolve_upstream(&entry, &path));
         Ok(false)
     }
@@ -396,9 +405,22 @@ impl ProxyHttp for ManagerProxy {
         // refused (the API validates at write time as well).
         let allow_private = self.snapshot.read().unwrap().allow_private_upstreams;
         if !allow_private {
-            if let Some(msg) = crate::validate::forward_target_error(&host, false) {
-                log::warn!("refusing upstream connection: {msg}");
-                return Err(Error::new_str("upstream target blocked by SSRF guard"));
+            // Single narrow exemption: the panel-managed host forwards
+            // to the admin API on loopback by design (panel domain
+            // feature). Only a loopback literal, only for that host —
+            // every other blocked target (private, link-local,
+            // metadata, and any non-loopback target even on the panel
+            // host) is still refused here.
+            let panel_loopback = ctx.panel_managed
+                && host
+                    .parse::<IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
+            if !panel_loopback {
+                if let Some(msg) = crate::validate::forward_target_error(&host, false) {
+                    log::warn!("refusing upstream connection: {msg}");
+                    return Err(Error::new_str("upstream target blocked by SSRF guard"));
+                }
             }
         }
         let use_tls = scheme == "https";

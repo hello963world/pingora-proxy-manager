@@ -1630,6 +1630,42 @@ async fn settings_put_h(
     Ok(Json(body))
 }
 
+// ---------- panel domain ----------
+
+async fn panel_domain_get_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
+    require_admin(&auth)?;
+    Ok(Json(crate::panel::panel_domain_status(&st.store)))
+}
+
+async fn panel_domain_put_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let domain = body["domain"].as_str().unwrap_or("");
+    match crate::panel::setup_panel_domain(&st.store, domain) {
+        Ok(_) => {
+            st.store.audit(auth.id, "panel_domain.set", "panel_domain", 0);
+            Ok(Json(crate::panel::panel_domain_status(&st.store)))
+        }
+        Err(crate::panel::SetupError::InvalidDomain) => {
+            Err(err(StatusCode::BAD_REQUEST, "invalid_domain"))
+        }
+        Err(crate::panel::SetupError::DomainInUse) => {
+            Err(err(StatusCode::CONFLICT, "domain_in_use"))
+        }
+        Err(crate::panel::SetupError::Store(e)) => Err(bad(&e)),
+    }
+}
+
+async fn panel_domain_delete_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
+    require_admin(&auth)?;
+    crate::panel::remove_panel_domain(&st.store).map_err(|e| bad(&e))?;
+    st.store.audit(auth.id, "panel_domain.remove", "panel_domain", 0);
+    Ok(Json(json!({ "ok": true })))
+}
+
 // ---------- router ----------
 
 fn resource(router: Router<Arc<AppState>>, base: &str, kind: Kind) -> Router<Arc<AppState>> {
@@ -1694,6 +1730,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/users/{id}/toggle", post(user_toggle_h))
         .route("/api/audit-log", get(audit_h))
         .route("/api/settings", get(settings_get_h).put(settings_put_h))
+        .route(
+            "/api/panel-domain",
+            get(panel_domain_get_h)
+                .put(panel_domain_put_h)
+                .delete(panel_domain_delete_h),
+        )
         .route("/api/certificates/{id}/renew", post(cert_renew_h))
         .route("/api/certificates/{id}/acme", get(cert_acme_h))
         .route("/api/certificates/{id}/validate", post(cert_validate_h))

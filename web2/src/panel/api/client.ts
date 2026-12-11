@@ -126,6 +126,10 @@ export const api = {
 	settings: () => request<import("./types").SettingsData>("/settings"),
 	updateSettings: (body: import("./types").SettingsData) =>
 		request<import("./types").SettingsData>("/settings", { method: "PUT", body: JSON.stringify(body) }),
+	getPanelDomain: () => request<import("./types").PanelDomain>("/panel-domain"),
+	setPanelDomain: (domain: string) =>
+		request<import("./types").PanelDomain>("/panel-domain", { method: "PUT", body: JSON.stringify({ domain }) }),
+	removePanelDomain: () => request<{ ok: boolean }>("/panel-domain", { method: "DELETE" }),
 	logs: (source: string) => request<{ lines: string[] } | string[]>(`/logs?source=${encodeURIComponent(source)}`),
 	proxyHostLogs: (id: number) => request<{ lines: string[] } | string[]>(`/proxy-hosts/${id}/logs`),
 };
