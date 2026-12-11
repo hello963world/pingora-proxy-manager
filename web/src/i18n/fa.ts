@@ -245,6 +245,8 @@ export const fa = {
 	hostMemory: 'حافظهٔ سرور',
 	containerCpu: 'پردازندهٔ کانتینر',
 	containerMemory: 'حافظهٔ کانتینر',
+	range5m: '۵ دقیقهٔ اخیر',
+	range10m: '۱۰ دقیقهٔ اخیر',
 };
 
 export type Dict = typeof fa;

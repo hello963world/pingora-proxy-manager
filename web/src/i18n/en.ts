@@ -247,4 +247,6 @@ export const en: Dict = {
 	hostMemory: "Server memory",
 	containerCpu: "Container CPU",
 	containerMemory: "Container memory",
+	range5m: "Last 5 minutes",
+	range10m: "Last 10 minutes",
 } as unknown as Dict;

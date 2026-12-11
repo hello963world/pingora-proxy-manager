@@ -19,7 +19,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "../api/client";
 import type { SystemHistoryPoint, SystemInfo } from "../api/types";
-import { Segmented } from "../components/primitives";
+import { Button, Segmented } from "../components/primitives";
 import { PageHeader } from "../components/ui";
 import { localeMeta, useLocale } from "../context/LocaleContext";
 
@@ -380,13 +380,14 @@ function ChartCard({
 
 /* ---------- page ---------- */
 
-type RangeKey = "30" | "180" | "1440";
+type RangeKey = "5" | "10" | "30" | "180" | "1440";
 
 export function MonitoringPage() {
 	const { t, lang } = useLocale();
 	const intl = localeMeta(lang)?.intl ?? "en-US";
 	const [sys, setSys] = useState<SystemInfo | null>(null);
 	const [range, setRange] = useState<RangeKey>("30");
+	const [live, setLive] = useState(false);
 	const [history, setHistory] = useState<SystemHistoryPoint[] | null>(null);
 
 	/* Live tiles: poll /api/system every 10s, pause while hidden, keep
@@ -416,21 +417,38 @@ export function MonitoringPage() {
 	}, []);
 
 	/* History for the selected range; a failed fetch keeps the previous
-	   series, and only a first-load failure degrades to the empty state. */
+	   series, and only a first-load failure degrades to the empty state.
+	   With Live on, the charts re-fetch on the backend sampler cadence
+	   (10s) alongside the tiles; polling pauses while the tab is hidden
+	   and resumes with an immediate fetch when it becomes visible. */
 	useEffect(() => {
 		let alive = true;
-		api
-			.getSystemHistory(Number(range))
-			.then((d) => {
+		const load = async () => {
+			if (document.hidden) return;
+			try {
+				const d = await api.getSystemHistory(Number(range));
 				if (alive) setHistory(d.points);
-			})
-			.catch(() => {
+			} catch {
 				if (alive) setHistory((prev) => prev ?? []);
-			});
+			}
+		};
+		void load();
+		if (!live) {
+			return () => {
+				alive = false;
+			};
+		}
+		const id = window.setInterval(load, 10000);
+		const onVisible = () => {
+			if (!document.hidden) void load();
+		};
+		document.addEventListener("visibilitychange", onVisible);
 		return () => {
 			alive = false;
+			window.clearInterval(id);
+			document.removeEventListener("visibilitychange", onVisible);
 		};
-	}, [range]);
+	}, [range, live]);
 
 	const seriesOf = (pick: (p: SystemHistoryPoint) => number | null): SeriesPoint[] => {
 		if (!history) return [];
@@ -458,16 +476,37 @@ export function MonitoringPage() {
 				title={t("monitoring")}
 				icon={<IconGauge size={20} />}
 				actions={
-					<Segmented
-						value={range}
-						onChange={setRange}
-						ariaLabel={t("monitoring")}
-						options={[
-							{ value: "30", label: t("range30m") },
-							{ value: "180", label: t("range3h") },
-							{ value: "1440", label: t("range24h") },
-						]}
-					/>
+					<div className="flex items-center gap-2">
+						<Button
+							variant={live ? "primary" : "default"}
+							size="sm"
+							aria-pressed={live}
+							onClick={() => setLive((v) => !v)}
+						>
+							<span
+								className={`relative flex size-2 shrink-0 ${live ? "" : "text-primary"}`}
+								aria-hidden="true"
+							>
+								{live && (
+									<span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-current opacity-60" />
+								)}
+								<span className="relative inline-flex size-2 rounded-full bg-current" />
+							</span>
+							{t("live")}
+						</Button>
+						<Segmented
+							value={range}
+							onChange={setRange}
+							ariaLabel={t("monitoring")}
+							options={[
+								{ value: "5", label: t("range5m") },
+								{ value: "10", label: t("range10m") },
+								{ value: "30", label: t("range30m") },
+								{ value: "180", label: t("range3h") },
+								{ value: "1440", label: t("range24h") },
+							]}
+						/>
+					</div>
 				}
 			/>
 			<div className="ppm-page-body">

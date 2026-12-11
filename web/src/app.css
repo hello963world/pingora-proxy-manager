@@ -493,7 +493,15 @@ main[data-slot="sidebar-inset"] {
 .ppm-page {
 	display: flex;
 	flex-direction: column;
-	min-height: 100%;
+	/* Fill exactly the inset space left under the 56px sticky header.
+	   The old `min-height: 100%` resolved against the inset's FULL
+	   height and then stacked on top of the header, adding a phantom
+	   56px of scroll room to every page (measured on dashboard /
+	   monitoring / settings / hosts, 2026-12-11). As a flex item of
+	   the column inset, flex-grow takes the remaining space precisely:
+	   short pages get no scrollbar, tall pages scroll by their real
+	   content height only. */
+	flex: 1;
 	animation: ppm-page-in 180ms ease-out;
 }
 

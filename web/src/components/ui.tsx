@@ -1,4 +1,4 @@
-import { IconAlertTriangle, IconCheck, IconChevronDown, IconInbox, IconMoon, IconSun } from "@tabler/icons-react";
+import { IconAlertTriangle, IconCheck, IconInbox, IconMoon, IconSun } from "@tabler/icons-react";
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { Avatar, AvatarImage } from "@/components/ui/avatar";
 import { buttonVariants } from "@/components/ui/button";
@@ -149,23 +149,28 @@ export function CountryFlag({ iso2, size = 16 }: { iso2: string; size?: 16 | 18 
 
 /**
  * Language switcher on the real coss Menu (TeamPlus pattern): the
- * trigger is an outline button showing the current locale's flag +
- * native name + chevron; each row shows its flag + native name, with
- * a check at the end on the current locale.
+ * trigger is an outline button showing ONLY the current locale's
+ * circular flag (owner order — no name text, no chevron; the name
+ * survives as the accessible label / tooltip). Each menu row shows
+ * its flag + native name, with a check at the end on the current
+ * locale.
  */
 export function LangSwitch() {
-	const { t, lang, setLang } = useLocale();
+	const { lang, setLang } = useLocale();
 	const current = localeMeta(lang);
 	return (
 		<Menu>
 			<MenuTrigger
 				render={
-					<button type="button" className={buttonVariants({ variant: "outline" })} aria-label={t("language")} />
+					<button
+						type="button"
+						className={buttonVariants({ variant: "outline" })}
+						aria-label={current?.nativeName}
+						title={current?.nativeName}
+					/>
 				}
 			>
 				{current && <CountryFlag iso2={current.flag} size={16} />}
-				<span className="hidden sm:inline">{current?.nativeName}</span>
-				<IconChevronDown className="size-4 opacity-64" aria-hidden="true" />
 			</MenuTrigger>
 			<MenuPopup align="end" className="w-(--anchor-width) min-w-[168px]">
 				{LOCALES.map((item) => (
