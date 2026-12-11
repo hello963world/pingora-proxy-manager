@@ -11,9 +11,60 @@
 //! rows so the database cannot grow without bound.
 
 use crate::store::Store;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// Cumulative proxy traffic counters (bytes), fed by the data
+/// plane's logging phase for every session and drained by the
+/// system sampler in main.rs, which converts each interval's delta
+/// into bytes/sec for the Monitoring page's network graphs. Plain
+/// relaxed atomics: counting must never block or fail a request,
+/// and a lost increment under contention is acceptable noise.
+pub static NET_IN_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static NET_OUT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Add one request's byte counts to the cumulative traffic totals.
+pub fn record_traffic(request_bytes: u64, response_bytes: u64) {
+    NET_IN_BYTES.fetch_add(request_bytes, Ordering::Relaxed);
+    NET_OUT_BYTES.fetch_add(response_bytes, Ordering::Relaxed);
+}
+
+/// Drain both counters and return the drained bytes as
+/// bytes-per-second over `interval_secs` (the sampler's cadence).
+pub fn take_traffic_bps(interval_secs: f64) -> (f64, f64) {
+    let in_bytes = NET_IN_BYTES.swap(0, Ordering::Relaxed);
+    let out_bytes = NET_OUT_BYTES.swap(0, Ordering::Relaxed);
+    (
+        in_bytes as f64 / interval_secs,
+        out_bytes as f64 / interval_secs,
+    )
+}
+
+/// Estimate the inbound size of one request: the body size from
+/// Content-Length (0 when absent/unparsable) plus a wire estimate
+/// of the request line and headers — `method SP uri SP HTTP/1.1`
+/// (method + uri + 12) and `name: value` lines (name + value + 4
+/// each). Saturating arithmetic keeps the estimate total.
+pub fn estimate_request_bytes(
+    method: &str,
+    uri: &str,
+    content_length: u64,
+    header_lens: impl Iterator<Item = (usize, usize)>,
+) -> u64 {
+    let mut total = content_length
+        .saturating_add(method.len() as u64)
+        .saturating_add(uri.len() as u64)
+        .saturating_add(12);
+    for (name_len, value_len) in header_lens {
+        total = total
+            .saturating_add(name_len as u64)
+            .saturating_add(value_len as u64)
+            .saturating_add(4);
+    }
+    total
+}
 
 /// Channel capacity: bursts beyond this drop rows (counted nowhere —
 /// logging must never break proxying, same policy as the file log).
@@ -250,6 +301,35 @@ fn escape_like(text: &str) -> String {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn traffic_counters_accumulate_and_drain() {
+        // Only test touching the global counters, so no other test
+        // can interleave increments into these assertions.
+        let _ = take_traffic_bps(10.0); // start from a drained state
+        record_traffic(1_000, 5_000);
+        record_traffic(500, 2_500);
+        let (in_bps, out_bps) = take_traffic_bps(10.0);
+        assert_eq!(in_bps, 150.0);
+        assert_eq!(out_bps, 750.0);
+        // Drained: a second take over the same interval reads zero.
+        assert_eq!(take_traffic_bps(10.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn request_bytes_estimate_counts_line_headers_and_body() {
+        // "GET" (3) + "/index.html" (11) + 12 + body 100, plus two
+        // headers: host(4)+example.com(11)+4, accept(6)+*(1)+4.
+        let n = estimate_request_bytes(
+            "GET",
+            "/index.html",
+            100,
+            [("host".len(), "example.com".len()), ("accept".len(), "*".len())].into_iter(),
+        );
+        assert_eq!(n, 100 + 3 + 11 + 12 + (4 + 11 + 4) + (6 + 1 + 4));
+        // No body and no headers: request line only.
+        assert_eq!(estimate_request_bytes("HEAD", "/", 0, [].into_iter()), 4 + 1 + 12);
+    }
 
     #[test]
     fn status_filter_exact_and_class() {

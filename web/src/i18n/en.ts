@@ -262,4 +262,7 @@ export const en: Dict = {
 	markAllRead: "Mark all read",
 	clearAll: "Clear all",
 	dismiss: "Dismiss",
+	networkTraffic: "Network traffic",
+	inbound: "Inbound",
+	outbound: "Outbound",
 } as unknown as Dict;

@@ -87,6 +87,11 @@ pub struct SystemSample {
     /// Container memory as % of its cgroup limit; None when the
     /// container has no memory limit.
     pub cont_mem_pct: Option<f64>,
+    /// Proxy traffic over the sample interval, bytes/sec inbound
+    /// (client -> proxy) and outbound (proxy -> client); see
+    /// reqlog::take_traffic_bps.
+    pub net_in_bps: f64,
+    pub net_out_bps: f64,
 }
 
 /// One row of `system_samples_query`: a raw sample, or a bucket
@@ -101,6 +106,8 @@ pub struct SystemSampleRow {
     pub cont_cpu: f64,
     pub cont_rss: i64,
     pub cont_mem_pct: Option<f64>,
+    pub net_in_bps: f64,
+    pub net_out_bps: f64,
 }
 
 pub struct UserRow {
@@ -189,7 +196,9 @@ CREATE TABLE IF NOT EXISTS system_samples (
     load1 REAL NOT NULL DEFAULT 0,
     cont_cpu REAL NOT NULL DEFAULT 0,
     cont_rss INTEGER NOT NULL DEFAULT 0,
-    cont_mem_pct REAL
+    cont_mem_pct REAL,
+    net_in_bps REAL NOT NULL DEFAULT 0,
+    net_out_bps REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_system_samples_created_at ON system_samples (created_at);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -255,6 +264,21 @@ impl Store {
             "system_samples",
             "cont_mem_pct",
             "ALTER TABLE system_samples ADD COLUMN cont_mem_pct REAL",
+        )?;
+        // Proxy traffic rates joined system_samples with the
+        // Monitoring network graphs; pre-existing tables upgrade in
+        // place, old rows read as 0.
+        ensure_column(
+            &conn,
+            "system_samples",
+            "net_in_bps",
+            "ALTER TABLE system_samples ADD COLUMN net_in_bps REAL NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "system_samples",
+            "net_out_bps",
+            "ALTER TABLE system_samples ADD COLUMN net_out_bps REAL NOT NULL DEFAULT 0",
         )?;
         Ok(Store {
             conn: Mutex::new(conn),
@@ -833,8 +857,9 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO system_samples
-             (created_at, host_cpu, host_mem_pct, disk_pct, load1, cont_cpu, cont_rss, cont_mem_pct)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (created_at, host_cpu, host_mem_pct, disk_pct, load1, cont_cpu, cont_rss, cont_mem_pct,
+              net_in_bps, net_out_bps)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 s.created_at,
                 s.host_cpu,
@@ -843,7 +868,9 @@ impl Store {
                 s.load1,
                 s.cont_cpu,
                 s.cont_rss,
-                s.cont_mem_pct
+                s.cont_mem_pct,
+                s.net_in_bps,
+                s.net_out_bps
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -870,6 +897,8 @@ impl Store {
                 cont_cpu: r.get(5)?,
                 cont_rss: r.get(6)?,
                 cont_mem_pct: r.get(7)?,
+                net_in_bps: r.get(8)?,
+                net_out_bps: r.get(9)?,
             })
         };
         let mut out = Vec::new();
@@ -879,7 +908,8 @@ impl Store {
                     "SELECT (created_at / ?2) * ?2 AS ts,
                             AVG(host_cpu), AVG(host_mem_pct), AVG(disk_pct),
                             AVG(load1), AVG(cont_cpu),
-                            CAST(AVG(cont_rss) AS INTEGER), AVG(cont_mem_pct)
+                            CAST(AVG(cont_rss) AS INTEGER), AVG(cont_mem_pct),
+                            AVG(net_in_bps), AVG(net_out_bps)
                      FROM system_samples
                      WHERE created_at >= ?1
                      GROUP BY created_at / ?2
@@ -896,7 +926,8 @@ impl Store {
             let mut stmt = conn
                 .prepare(
                     "SELECT created_at, host_cpu, host_mem_pct, disk_pct,
-                            load1, cont_cpu, cont_rss, cont_mem_pct
+                            load1, cont_cpu, cont_rss, cont_mem_pct,
+                            net_in_bps, net_out_bps
                      FROM system_samples
                      WHERE created_at >= ?1
                      ORDER BY created_at ASC",
@@ -1375,6 +1406,8 @@ mod tests {
             cont_cpu: cpu / 2.0,
             cont_rss: rss,
             cont_mem_pct: Some(cpu * 3.0),
+            net_in_bps: cpu * 10.0,
+            net_out_bps: cpu * 100.0,
         };
         // Three samples in bucket [base, base+60), one in the next
         // 60s bucket (same 300s bucket), one in the next 300s bucket,
@@ -1394,6 +1427,8 @@ mod tests {
         assert_eq!(rows[0].ts, base);
         assert_eq!(rows[4].ts, base + 310);
         assert!((rows[1].host_cpu - 20.0).abs() < 1e-9);
+        assert!((rows[1].net_in_bps - 200.0).abs() < 1e-9);
+        assert!((rows[1].net_out_bps - 2000.0).abs() < 1e-9);
         assert_eq!(rows[5].cont_mem_pct, None, "NULL pct round-trips");
         // `since` filter applies to raw rows too.
         assert_eq!(store.system_samples_query(base + 70, 0).unwrap().len(), 3);
@@ -1406,6 +1441,10 @@ mod tests {
         assert!((rows[0].host_cpu - 20.0).abs() < 1e-9);
         assert!((rows[0].cont_mem_pct.unwrap() - 60.0).abs() < 1e-9);
         assert_eq!(rows[0].cont_rss, 200);
+        // Traffic rates average per bucket like the other rates:
+        // in = avg(100, 200, 300), out = avg(1000, 2000, 3000).
+        assert!((rows[0].net_in_bps - 200.0).abs() < 1e-9);
+        assert!((rows[0].net_out_bps - 2000.0).abs() < 1e-9);
         assert_eq!(rows[1].ts, base + 60);
         assert!((rows[1].host_cpu - 40.0).abs() < 1e-9);
         assert_eq!(rows[2].ts, base + 300);

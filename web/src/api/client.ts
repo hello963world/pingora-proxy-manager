@@ -133,7 +133,11 @@ function normalizeHistoryPoints(raw: unknown): import("./types").SystemHistoryPo
 			host_mem,
 			container_cpu,
 			container_mem: pick(o, ["container_mem", "cont_mem_pct", "container_memory", "containerMem", "containerMemory"]),
-		});
+			// Network throughput (bytes/sec) rides along on the same point;
+			// the fields are part of the /api/system/history contract.
+			netInBps: pick(o, ["net_in_bps", "netInBps"]),
+			netOutBps: pick(o, ["net_out_bps", "netOutBps"]),
+		} as import("./types").SystemHistoryPoint);
 	}
 	out.sort((a, b) => a.t - b.t);
 	return out;

@@ -523,6 +523,30 @@ impl ProxyHttp for ManagerProxy {
             .chars()
             .take(256)
             .collect();
+        // Network traffic counters for the Monitoring page's in/out
+        // graphs (reqlog.rs): outbound is the exact body bytes sent
+        // to the client; inbound is the Content-Length body size
+        // plus a request-line/header wire estimate. Both feed cheap
+        // relaxed atomics — counting never blocks the proxy.
+        let response_bytes = session.as_downstream().body_bytes_sent();
+        let content_length = session
+            .req_header()
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let request_bytes = crate::reqlog::estimate_request_bytes(
+            &method,
+            &uri,
+            content_length,
+            session
+                .req_header()
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str().len(), value.len())),
+        );
+        crate::reqlog::record_traffic(request_bytes, response_bytes as u64);
         self.reqlog.log(crate::reqlog::RequestLog {
             created_at: crate::auth::now_unix(),
             method,
@@ -530,7 +554,7 @@ impl ProxyHttp for ManagerProxy {
             path,
             status: status as i64,
             latency_ms: ctx.start.elapsed().as_millis() as i64,
-            response_bytes: session.as_downstream().body_bytes_sent() as i64,
+            response_bytes: response_bytes as i64,
             client_ip: ip,
             upstream: match &ctx.upstream {
                 Some((_, h, p)) => format!("{h}:{p}"),

@@ -260,6 +260,9 @@ export const fa = {
 	markAllRead: 'خواندن همه',
 	clearAll: 'پاک کردن همه',
 	dismiss: 'نادیده گرفتن',
+	networkTraffic: 'ترافیک شبکه',
+	inbound: 'ورودی',
+	outbound: 'خروجی',
 };
 
 export type Dict = typeof fa;

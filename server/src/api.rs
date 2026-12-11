@@ -1068,6 +1068,8 @@ async fn system_history_h(
                 "cont_cpu": r.cont_cpu,
                 "cont_rss_mb": (r.cont_rss as f64 / 1_048_576.0 * 10.0).round() / 10.0,
                 "cont_mem_pct": r.cont_mem_pct,
+                "net_in_bps": r.net_in_bps,
+                "net_out_bps": r.net_out_bps,
             })
         })
         .collect();

@@ -134,6 +134,12 @@ fn main() {
                 tick += 1;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let info = api::sysstat::sample();
+                    // Drain the proxy traffic counters fed by the
+                    // data plane (reqlog.rs) and convert this 10s
+                    // interval's bytes into bytes/sec. (`reqlog` here
+                    // would resolve to the Logger handle above, hence
+                    // the crate-qualified path.)
+                    let (net_in_bps, net_out_bps) = crate::reqlog::take_traffic_bps(10.0);
                     store.system_sample_insert(&store::SystemSample {
                         created_at: auth::now_unix(),
                         host_cpu: info.host.cpu_percent,
@@ -143,6 +149,8 @@ fn main() {
                         cont_cpu: info.container.cpu_percent,
                         cont_rss: info.container.mem_rss_bytes as i64,
                         cont_mem_pct: info.container.mem_percent,
+                        net_in_bps,
+                        net_out_bps,
                     })
                 }));
                 match result {

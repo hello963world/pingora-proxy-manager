@@ -13,6 +13,7 @@ import {
 	IconDatabase,
 	IconGauge,
 	IconMemory,
+	IconNetwork,
 } from "@tabler/icons-react";
 import { Card, CardDescription, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -38,6 +39,19 @@ function formatPercent(v: number, intl: string, digits = 0): string {
 		maximumFractionDigits: digits,
 		minimumFractionDigits: digits,
 	}).format(clampPercent(v) / 100);
+}
+
+/** Bytes/second with 1024-based units and at most one decimal. */
+function formatBytesPerSec(v: number, intl: string): string {
+	const units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+	let value = Number.isFinite(v) && v > 0 ? v : 0;
+	let u = 0;
+	while (value >= 1024 && u < units.length - 1) {
+		value /= 1024;
+		u++;
+	}
+	const nf = new Intl.NumberFormat(intl, { maximumFractionDigits: 1, minimumFractionDigits: 0 });
+	return `${nf.format(value)} ${units[u]}`;
 }
 
 function formatLoad(v: number, intl: string): string {
@@ -139,11 +153,29 @@ const Y_TICKS = [0, 25, 50, 75, 100];
 
 function AreaChart({
 	points,
+	series2,
+	color2,
+	formatValue,
+	yMax,
+	padL,
 	intl,
 	windowEnd,
 	windowSec,
 }: {
 	points: SeriesPoint[];
+	/** Optional second series over the same time domain (dual-line charts,
+	    e.g. network in/out). Aligned with `points` by timestamp. */
+	series2?: SeriesPoint[];
+	/** Stroke/fill color of the second series. */
+	color2?: string;
+	/** Value formatter for the y-axis ticks and the tooltip. Defaults to
+	    the percent formatting the original charts use. */
+	formatValue?: (v: number) => string;
+	/** Y domain top. Defaults to 100 (the percent charts); when set, the
+	    axis auto-scales to 0..yMax instead. */
+	yMax?: number;
+	/** Left padding override (wide y-axis labels, e.g. "1.9 MB/s"). */
+	padL?: number;
 	intl: string;
 	/** Live mode: anchor the x-domain to [windowEnd - windowSec, windowEnd]
 	    so the series visibly scrolls as time passes. */
@@ -154,6 +186,9 @@ function AreaChart({
 	const [width, setWidth] = useState(0);
 	const [hover, setHover] = useState<number | null>(null);
 	const gid = useId().replace(/[^a-zA-Z0-9]/g, "");
+	const PL = padL ?? PAD_L;
+	const yTop = yMax != null && yMax > 0 ? yMax : 100;
+	const yTicks = yMax != null ? [0, 0.25, 0.5, 0.75, 1].map((f) => f * yTop) : Y_TICKS;
 
 	useEffect(() => {
 		const el = wrapRef.current;
@@ -167,11 +202,12 @@ function AreaChart({
 
 	const geom = useMemo(() => {
 		if (width <= 0 || points.length < 2) return null;
-		const plotW = width - PAD_L - PAD_R;
+		const plotW = width - PL - PAD_R;
 		const plotH = CHART_H - PAD_T - PAD_B;
 		let tMin = points[0].t;
 		let tMax = points[points.length - 1].t;
 		let pts = points;
+		let pts2 = series2 ?? [];
 		if (windowEnd != null && windowSec != null) {
 			const wMin = windowEnd - windowSec;
 			const inWindow = points.filter((p) => p.t >= wMin && p.t <= windowEnd);
@@ -179,23 +215,34 @@ function AreaChart({
 				tMin = wMin;
 				tMax = windowEnd;
 				pts = inWindow;
+				pts2 = pts2.filter((p) => p.t >= wMin && p.t <= windowEnd);
 			}
 		}
 		if (tMax <= tMin) {
 			tMin -= 30;
 			tMax += 30;
 		}
-		const x = (t: number) => PAD_L + ((t - tMin) / (tMax - tMin)) * plotW;
-		const y = (v: number) => PAD_T + (1 - clampPercent(v) / 100) * plotH;
+		const x = (t: number) => PL + ((t - tMin) / (tMax - tMin)) * plotW;
+		const y = (v: number) => PAD_T + (1 - Math.min(1, Math.max(0, v / yTop))) * plotH;
 		const xs = pts.map((p) => x(p.t));
 		const line = pts
 			.map((p, i) => `${i === 0 ? "M" : "L"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`)
 			.join(" ");
 		const bottom = PAD_T + plotH;
 		const area = `${line} L${xs[xs.length - 1].toFixed(1)},${bottom} L${xs[0].toFixed(1)},${bottom} Z`;
+		let line2: string | null = null;
+		let area2: string | null = null;
+		const byTime2 = new Map<number, number>();
+		if (pts2.length >= 2) {
+			for (const p of pts2) byTime2.set(p.t, p.v);
+			line2 = pts2
+				.map((p, i) => `${i === 0 ? "M" : "L"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`)
+				.join(" ");
+			area2 = `${line2} L${x(pts2[pts2.length - 1].t).toFixed(1)},${bottom} L${x(pts2[0].t).toFixed(1)},${bottom} Z`;
+		}
 		const xTicks = Array.from({ length: 5 }, (_, i) => tMin + ((tMax - tMin) * i) / 4);
-		return { plotW, plotH, x, y, xs, pts, line, area, xTicks, span: tMax - tMin, bottom };
-	}, [width, points, windowEnd, windowSec]);
+		return { plotW, plotH, x, y, xs, pts, line, area, line2, area2, byTime2, xTicks, span: tMax - tMin, bottom };
+	}, [width, points, series2, windowEnd, windowSec, PL, yTop]);
 
 	const pctFmt = (v: number, digits = 0) => formatPercent(v, intl, digits);
 	const timeFmt = useMemo(
@@ -235,6 +282,8 @@ function AreaChart({
 
 	const hoverPoint = hover != null && geom ? geom.pts[hover] : null;
 	const hoverX = hover != null && geom ? geom.xs[hover] : 0;
+	const hover2 = hoverPoint && geom ? geom.byTime2.get(hoverPoint.t) : undefined;
+	const tipInset = series2 ? 66 : 54;
 
 	return (
 		<div ref={wrapRef} dir="ltr" className="relative w-full">
@@ -251,14 +300,20 @@ function AreaChart({
 							<stop offset="0%" stopColor="var(--accent-100, var(--primary))" stopOpacity={0.25} />
 							<stop offset="100%" stopColor="var(--accent-100, var(--primary))" stopOpacity={0} />
 						</linearGradient>
+						{series2 && color2 && (
+							<linearGradient id={`ppm-area2-${gid}`} x1="0" y1="0" x2="0" y2="1">
+								<stop offset="0%" stopColor={color2} stopOpacity={0.25} />
+								<stop offset="100%" stopColor={color2} stopOpacity={0} />
+							</linearGradient>
+						)}
 					</defs>
-					{/* grid + y labels (0..100%) */}
-					{Y_TICKS.map((tick) => {
-						const gy = PAD_T + (1 - tick / 100) * geom.plotH;
+					{/* grid + y labels (0..100%, or 0..yMax when auto-scaled) */}
+					{yTicks.map((tick) => {
+						const gy = geom.y(tick);
 						return (
 							<g key={tick}>
 								<line
-									x1={PAD_L}
+									x1={PL}
 									x2={width - PAD_R}
 									y1={gy}
 									y2={gy}
@@ -267,14 +322,14 @@ function AreaChart({
 									opacity={tick === 0 ? 0.9 : 0.55}
 								/>
 								<text
-									x={PAD_L - 6}
+									x={PL - 6}
 									y={gy}
 									textAnchor="end"
 									dominantBaseline="middle"
 									fontSize={10.5}
 									fill="var(--muted-foreground)"
 								>
-									{pctFmt(tick)}
+									{formatValue ? formatValue(tick) : pctFmt(tick)}
 								</text>
 							</g>
 						);
@@ -292,7 +347,20 @@ function AreaChart({
 							{timeFmt.format(new Date(tick * 1000))}
 						</text>
 					))}
+					{geom.area2 && color2 && (
+						<path d={geom.area2} fill={`url(#ppm-area2-${gid})`} stroke="none" />
+					)}
 					<path d={geom.area} fill={`url(#ppm-area-${gid})`} stroke="none" />
+					{geom.line2 && color2 && (
+						<path
+							d={geom.line2}
+							fill="none"
+							stroke={color2}
+							strokeWidth={1.5}
+							strokeLinejoin="round"
+							strokeLinecap="round"
+						/>
+					)}
 					<path
 						d={geom.line}
 						fill="none"
@@ -321,10 +389,20 @@ function AreaChart({
 								stroke="var(--background)"
 								strokeWidth={1.5}
 							/>
+							{hover2 != null && color2 && (
+								<circle
+									cx={hoverX}
+									cy={geom.y(hover2)}
+									r={3.5}
+									fill={color2}
+									stroke="var(--background)"
+									strokeWidth={1.5}
+								/>
+							)}
 						</g>
 					)}
 					<rect
-						x={PAD_L}
+						x={PL}
 						y={PAD_T}
 						width={geom.plotW}
 						height={geom.plotH}
@@ -336,11 +414,32 @@ function AreaChart({
 			{hoverPoint && geom && (
 				<div
 					className="pointer-events-none absolute top-0 z-10 flex -translate-x-1/2 flex-col items-center gap-0 rounded-[9px] border bg-popover px-[9px] py-[6px] whitespace-nowrap shadow-md"
-					style={{ left: Math.min(Math.max(hoverX, 54), Math.max(54, width - 54)) }}
+					style={{ left: Math.min(Math.max(hoverX, tipInset), Math.max(tipInset, width - tipInset)) }}
 				>
-					<span className="text-[13px] font-semibold text-popover-foreground tabular-nums">
-						{pctFmt(hoverPoint.v, 1)}
-					</span>
+					{series2 ? (
+						<>
+							<span className="flex items-center gap-1.5 text-[13px] font-semibold text-popover-foreground tabular-nums">
+								<span
+									className="size-2 shrink-0 rounded-full"
+									style={{ background: "var(--accent-100, var(--primary))" }}
+								/>
+								{formatValue ? formatValue(hoverPoint.v) : pctFmt(hoverPoint.v, 1)}
+							</span>
+							{hover2 != null && (
+								<span className="flex items-center gap-1.5 text-[13px] font-semibold text-popover-foreground tabular-nums">
+									<span
+										className="size-2 shrink-0 rounded-full"
+										style={{ background: color2 }}
+									/>
+									{formatValue ? formatValue(hover2) : pctFmt(hover2, 1)}
+								</span>
+							)}
+						</>
+					) : (
+						<span className="text-[13px] font-semibold text-popover-foreground tabular-nums">
+							{pctFmt(hoverPoint.v, 1)}
+						</span>
+					)}
 					<span className="text-[11px] text-muted-foreground tabular-nums">
 						{tooltipTimeFmt.format(new Date(hoverPoint.t * 1000))}
 					</span>
@@ -370,6 +469,13 @@ function ChartCard({
 	title,
 	icon,
 	series,
+	series2,
+	color2,
+	formatValue,
+	yMax,
+	padL,
+	legend,
+	className,
 	latestText,
 	loading,
 	intl,
@@ -379,6 +485,16 @@ function ChartCard({
 	title: string;
 	icon: ReactNode;
 	series: SeriesPoint[];
+	/** Optional second series (dual-line charts) + its color. */
+	series2?: SeriesPoint[];
+	color2?: string;
+	/** Value formatter + auto-scaled y domain for non-percent charts. */
+	formatValue?: (v: number) => string;
+	yMax?: number;
+	padL?: number;
+	/** Legend row (colored dot + label) rendered above the chart. */
+	legend?: { label: string; color: string }[];
+	className?: string;
 	latestText?: string;
 	loading: boolean;
 	intl: string;
@@ -386,7 +502,7 @@ function ChartCard({
 	windowSec?: number;
 }) {
 	return (
-		<Card>
+		<Card className={className}>
 			<CardHeader className="border-b px-[18px] py-3">
 				<CardTitle className="flex items-center gap-2 text-[14px]">
 					{icon}
@@ -402,7 +518,35 @@ function ChartCard({
 				) : series.length < 2 ? (
 					<ChartEmpty />
 				) : (
-					<AreaChart points={series} intl={intl} windowEnd={windowEnd} windowSec={windowSec} />
+					<>
+						{legend && (
+							<div className="mb-3 flex items-center gap-4">
+								{legend.map((item) => (
+									<span
+										key={item.label}
+										className="flex items-center gap-1.5 text-xs text-muted-foreground"
+									>
+										<span
+											className="size-2 shrink-0 rounded-full"
+											style={{ background: item.color }}
+										/>
+										{item.label}
+									</span>
+								))}
+							</div>
+						)}
+						<AreaChart
+							points={series}
+							series2={series2}
+							color2={color2}
+							formatValue={formatValue}
+							yMax={yMax}
+							padL={padL}
+							intl={intl}
+							windowEnd={windowEnd}
+							windowSec={windowSec}
+						/>
+					</>
 				)}
 			</CardPanel>
 		</Card>
@@ -509,6 +653,16 @@ export function MonitoringPage() {
 	const hostMemSeries = seriesOf((p) => p.host_mem);
 	const contCpuSeries = seriesOf((p) => p.container_cpu);
 	const contMemSeries = seriesOf((p) => p.container_mem);
+	/* Network throughput rides on the same history points (carried through
+	   by the client normalizer as netInBps/netOutBps, bytes/sec). */
+	type NetHistoryPoint = SystemHistoryPoint & {
+		netInBps?: number | null;
+		netOutBps?: number | null;
+	};
+	const netInSeries = seriesOf((p) => (p as NetHistoryPoint).netInBps ?? null);
+	const netOutSeries = seriesOf((p) => (p as NetHistoryPoint).netOutBps ?? null);
+	const netYMax =
+		Math.max(1024, ...netInSeries.map((p) => p.v), ...netOutSeries.map((p) => p.v)) * 1.15;
 	const lastText = (s: SeriesPoint[]) =>
 		s.length > 0 ? formatPercent(s[s.length - 1].v, intl, 1) : undefined;
 
@@ -673,6 +827,25 @@ export function MonitoringPage() {
 						icon={<IconDatabase size={18} stroke={1.5} className="shrink-0 text-icon" />}
 						series={contMemSeries}
 						latestText={lastText(contMemSeries)}
+						loading={history === null}
+						intl={intl}
+						windowEnd={live ? now : undefined}
+						windowSec={rangeSec}
+					/>
+					<ChartCard
+						className="col-span-full"
+						title={t("networkTraffic")}
+						icon={<IconNetwork size={18} stroke={1.5} className="shrink-0 text-icon" />}
+						series={netInSeries}
+						series2={netOutSeries}
+						color2="var(--info)"
+						formatValue={(v) => formatBytesPerSec(v, intl)}
+						yMax={netYMax}
+						padL={56}
+						legend={[
+							{ label: t("inbound"), color: "var(--accent-100, var(--primary))" },
+							{ label: t("outbound"), color: "var(--info)" },
+						]}
 						loading={history === null}
 						intl={intl}
 						windowEnd={live ? now : undefined}
