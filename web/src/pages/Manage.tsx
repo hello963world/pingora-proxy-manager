@@ -1,5 +1,5 @@
-import { IconDownload, IconRefresh, IconShieldCheck, IconWorldWww } from "@tabler/icons-react";
-import { useMemo } from "react";
+import { IconCertificate, IconDownload, IconKey, IconRefresh, IconShieldCheck, IconWorldWww } from "@tabler/icons-react";
+import { useMemo, type ReactNode } from "react";
 import { ApiError, resource, type Resource } from "../api/client";
 import type { AccessList, Certificate, User } from "../api/types";
 import { CrudPage, type Column } from "../components/CrudPage";
@@ -12,6 +12,49 @@ import { useToast } from "../context/ToastContext";
 const certRes = resource<Certificate>("certificates");
 const accessRes = resource<AccessList>("access-lists");
 const userRes = resource<User>("users");
+
+/* ---------- shared coss cell patterns ---------- */
+
+type PillTone = "success" | "warning" | "destructive" | "primary" | "muted";
+
+const pillTones: Record<PillTone, string> = {
+	success: "bg-success-bg text-success-text",
+	warning: "bg-warning-bg text-warning-text",
+	destructive: "bg-destructive-bg text-destructive-text",
+	primary: "bg-primary/10 text-primary-active",
+	muted: "bg-surface-muted text-muted-foreground",
+};
+
+function Pill({ tone, children }: { tone: PillTone; children: ReactNode }) {
+	return (
+		<span
+			className={`inline-flex items-center gap-1.5 rounded-full px-[9px] py-[3px] text-[12px] font-medium leading-[1.45] whitespace-nowrap tabular-nums ${pillTones[tone]}`}
+		>
+			{children}
+		</span>
+	);
+}
+
+/** Two-line table cell: title on the first line, muted sub-line below. */
+function TwoLine({ title, sub }: { title: ReactNode; sub: ReactNode }) {
+	return (
+		<div>
+			<div className="font-medium">{title}</div>
+			<div className="mt-[3px] flex items-center gap-1.5 text-[12px] text-muted-foreground">{sub}</div>
+		</div>
+	);
+}
+
+/* ---------- Certificates ---------- */
+
+/** Whole calendar days from today until `iso` (negative = already past). */
+function daysUntil(iso: string): number {
+	const now = new Date();
+	const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+	const d = new Date(iso);
+	const startExpiry = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+	return Math.round((startExpiry - startToday) / 86_400_000);
+}
 
 export function CertificatesPage() {
 	const { t } = useLocale();
@@ -47,11 +90,45 @@ export function CertificatesPage() {
 			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
 		}
 	};
+	const expiryCell = (r: Certificate) => {
+		if (!r.expires_on) return <span className="text-muted-foreground">—</span>;
+		const days = daysUntil(r.expires_on);
+		const pill =
+			days < 0 ? (
+				<Pill tone="destructive">{t("expired")}</Pill>
+			) : days === 0 ? (
+				<Pill tone="warning">{t("expiresToday")}</Pill>
+			) : (
+				<Pill tone={days <= 30 ? "warning" : "success"}>
+					{days} {t("daysLeft")}
+				</Pill>
+			);
+		return (
+			<div>
+				<div>{pill}</div>
+				<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums" dir="ltr">
+					{new Date(r.expires_on).toLocaleDateString()}
+				</div>
+			</div>
+		);
+	};
 	const columns: Column<Certificate>[] = [
+		{
+			label: "domains",
+			render: (r) => (
+				<TwoLine
+					title={<span dir="ltr">{r.domain_names.join(", ")}</span>}
+					sub={
+						<>
+							{r.provider === "letsencrypt" ? <IconCertificate size={14} /> : <IconKey size={14} />}
+							{r.provider === "letsencrypt" ? t("letsencrypt") : t("customCert")}
+						</>
+					}
+				/>
+			),
+		},
 		{ label: "niceName", render: (r) => r.nice_name },
-		{ label: "domains", render: (r) => <span dir="ltr">{r.domain_names.join(", ")}</span> },
-		{ label: "provider", render: (r) => (r.provider === "letsencrypt" ? t("letsencrypt") : t("customCert")) },
-		{ label: "expires", render: (r) => (r.expires_on ? <span dir="ltr">{new Date(r.expires_on).toLocaleDateString()}</span> : "—") },
+		{ label: "expires", render: expiryCell },
 	];
 	return (
 		<CrudPage<Certificate>
@@ -83,6 +160,8 @@ export function CertificatesPage() {
 	);
 }
 
+/* ---------- Access Lists ---------- */
+
 export function AccessListsPage() {
 	const { t } = useLocale();
 	const fields: FieldDef[] = [
@@ -93,10 +172,23 @@ export function AccessListsPage() {
 		{ key: "clients", label: "clients", type: "clients" },
 	];
 	const columns: Column<AccessList>[] = [
-		{ label: "name", render: (r) => r.name },
-		{ label: "authItems", render: (r) => r.items?.length ?? 0 },
-		{ label: "clients", render: (r) => r.clients?.length ?? 0 },
-		{ label: "proxyHosts", render: (r) => r.proxy_host_count ?? "—" },
+		{
+			label: "name",
+			render: (r) => (
+				<TwoLine
+					title={r.name}
+					sub={
+						<span className="tabular-nums">
+							{r.items?.length ?? 0} {t("authItems")} · {r.clients?.length ?? 0} {t("clients")}
+						</span>
+					}
+				/>
+			),
+		},
+		{
+			label: "proxyHosts",
+			render: (r) => <span className="tabular-nums">{r.proxy_host_count ?? "—"}</span>,
+		},
 	];
 	return (
 		<CrudPage<AccessList>
@@ -111,6 +203,8 @@ export function AccessListsPage() {
 		/>
 	);
 }
+
+/* ---------- Users ---------- */
 
 export function UsersPage() {
 	const { t } = useLocale();
@@ -145,10 +239,32 @@ export function UsersPage() {
 		{ key: "password", label: "newPassword", type: "password", validate: "password" },
 		{ key: "is_disabled", label: "disabled", type: "checkbox" },
 	];
+	const rolePill = (role: string) => {
+		if (role === "admin") return <Pill tone="primary">{t("roleAdmin")}</Pill>;
+		if (role === "viewer") return <Pill tone="muted">{t("roleViewer")}</Pill>;
+		if (role === "user") return <Pill tone="muted">{t("user")}</Pill>;
+		return <Pill tone="muted">{role}</Pill>;
+	};
 	const columns: Column<User>[] = [
-		{ label: "name", render: (r) => r.name },
-		{ label: "email", render: (r) => <span dir="ltr">{r.email}</span> },
-		{ label: "roles", render: (r) => (Array.isArray(r.roles) ? r.roles.join(", ") : String(r.roles)) },
+		{
+			label: "name",
+			render: (r) => (
+				<TwoLine
+					title={r.name}
+					sub={<span dir="ltr">{r.email}</span>}
+				/>
+			),
+		},
+		{
+			label: "roles",
+			render: (r) => (
+				<span className="inline-flex flex-wrap gap-1.5">
+					{(Array.isArray(r.roles) ? r.roles : [String(r.roles)]).map((role) => (
+						<span key={role}>{rolePill(role)}</span>
+					))}
+				</span>
+			),
+		},
 		{ label: "status", render: (r) => <Badge on={!r.is_disabled} labelOn={t("enabled")} labelOff={t("disabled")} /> },
 	];
 	return (

@@ -117,18 +117,35 @@ export function Textarea({
 	);
 }
 
-/* ---------- Field label / error ---------- */
+/* ---------- Field label / help / error ---------- */
 
-export function FieldLabel({ children, htmlFor }: { children: ReactNode; htmlFor?: string }) {
+export function FieldLabel({
+	children,
+	htmlFor,
+	required,
+}: {
+	children: ReactNode;
+	htmlFor?: string;
+	required?: boolean;
+}) {
 	return (
-		<label htmlFor={htmlFor} className="block mb-1.5 text-[13px] font-medium text-foreground">
+		<label htmlFor={htmlFor} className="block mb-1.5 text-[12.5px] font-medium text-foreground">
 			{children}
+			{required && (
+				<span aria-hidden="true" className="ms-1 text-primary">
+					*
+				</span>
+			)}
 		</label>
 	);
 }
 
+export function FieldHelp({ children }: { children: ReactNode }) {
+	return <div className="mt-1.5 text-[12px] leading-normal text-muted-foreground">{children}</div>;
+}
+
 export function FieldError({ children }: { children: ReactNode }) {
-	return <div className="block mt-1.5 text-[12.5px] text-destructive-text">{children}</div>;
+	return <div className="block mt-1.5 text-[12px] text-destructive-text">{children}</div>;
 }
 
 /* ---------- Select (Base UI) ---------- */
@@ -144,12 +161,14 @@ export function SelectField({
 	options,
 	ariaLabel,
 	className,
+	invalid,
 }: {
 	value: string;
 	onChange: (value: string) => void;
 	options: SelectOption[];
 	ariaLabel?: string;
 	className?: string;
+	invalid?: boolean;
 }) {
 	return (
 		<Select.Root
@@ -159,10 +178,12 @@ export function SelectField({
 		>
 			<Select.Trigger
 				aria-label={ariaLabel}
+				aria-invalid={invalid || undefined}
 				className={cx(
 					fieldBase,
 					focusRing,
 					"flex items-center justify-between gap-1.5 cursor-pointer data-[popup-open]:border-info data-[popup-open]:shadow-[0_0_0_3px_var(--ring)]",
+					invalid && "border-destructive data-[popup-open]:border-destructive data-[popup-open]:shadow-[0_0_0_3px_rgba(217,48,37,0.24)]",
 					className,
 				)}
 			>
@@ -179,9 +200,12 @@ export function SelectField({
 								<Select.Item
 									key={o.value}
 									value={o.value}
-									className="flex items-center gap-1.5 px-3 py-1.5 text-[13.5px] cursor-pointer outline-none data-highlighted:bg-surface-hover data-selected:font-semibold"
+									className="flex items-center gap-1.5 px-[9px] py-1.5 text-[13.5px] cursor-pointer outline-none data-highlighted:bg-surface-hover data-selected:font-semibold"
 								>
 									<Select.ItemText>{o.label}</Select.ItemText>
+									<Select.ItemIndicator className="ms-auto flex text-foreground">
+										<IconCheck size={15} />
+									</Select.ItemIndicator>
 								</Select.Item>
 							))}
 						</Select.List>
@@ -295,13 +319,17 @@ export function ModalDialog({
 	open,
 	onClose,
 	title,
+	description,
 	closeLabel,
+	wide,
 	children,
 }: {
 	open: boolean;
 	onClose: () => void;
 	title: string;
+	description?: string;
 	closeLabel: string;
+	wide?: boolean;
 	children: ReactNode;
 }) {
 	return (
@@ -313,12 +341,24 @@ export function ModalDialog({
 		>
 			<Dialog.Portal>
 				<Dialog.Backdrop className="fixed inset-0 z-[1100] bg-(--overlay) transition-opacity duration-150 data-starting-style:opacity-0 data-ending-style:opacity-0" />
-				<Dialog.Popup className="fixed inset-x-0 top-9 z-[1100] mx-auto w-[calc(100vw-36px)] max-w-[666px] rounded-xl border border-border bg-surface text-foreground shadow-[var(--shadow-lg)] outline-none transition-all duration-150 data-starting-style:opacity-0 data-starting-style:translate-y-1.5 data-ending-style:opacity-0 max-h-[calc(100vh-72px)] overflow-y-auto">
-					<div className="card-header">
-						<Dialog.Title className="card-title">{title}</Dialog.Title>
+				<Dialog.Popup
+					className={cx(
+						"fixed inset-x-0 top-9 z-[1100] mx-auto w-[calc(100vw-36px)] rounded-xl border border-border bg-surface text-foreground shadow-[var(--shadow-lg)] outline-none transition-all duration-150 data-starting-style:opacity-0 data-starting-style:translate-y-1.5 data-ending-style:opacity-0 max-h-[calc(100vh-72px)] overflow-y-auto",
+						wide ? "max-w-[720px]" : "max-w-[540px]",
+					)}
+				>
+					<div className="flex items-start justify-between gap-3 px-[18px] pt-[18px]">
+						<div className="min-w-0">
+							<Dialog.Title className="m-0 text-[15px] font-semibold leading-snug">{title}</Dialog.Title>
+							{description && (
+								<Dialog.Description className="m-0 mt-1 text-[13px] leading-normal text-muted-foreground">
+									{description}
+								</Dialog.Description>
+							)}
+						</div>
 						<Dialog.Close
 							aria-label={closeLabel}
-							className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-ppm border-none bg-transparent text-muted-foreground cursor-pointer hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:shadow-[0_0_0_3px_var(--ring)]"
+							className="inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-ppm border-none bg-transparent text-muted-foreground cursor-pointer hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:shadow-[0_0_0_3px_var(--ring)]"
 						>
 							<IconX size={18} />
 						</Dialog.Close>
@@ -360,13 +400,13 @@ export function ConfirmDialog({
 				<AlertDialog.Backdrop className="fixed inset-0 z-[1100] bg-(--overlay) transition-opacity duration-150 data-starting-style:opacity-0 data-ending-style:opacity-0" />
 				<AlertDialog.Popup className="fixed inset-x-0 top-1/2 z-[1100] mx-auto w-[calc(100vw-36px)] max-w-[444px] -translate-y-1/2 rounded-xl border border-border bg-surface text-foreground shadow-[var(--shadow-lg)] outline-none transition-all duration-150 data-starting-style:opacity-0 data-starting-style:scale-[0.99] data-ending-style:opacity-0">
 					<div className="card-body">
-						<AlertDialog.Title className="card-title mb-3">{title}</AlertDialog.Title>
-						<p className="m-0 text-[13.5px]">{body}</p>
+						<AlertDialog.Title className="m-0 mb-3 text-[15px] font-semibold leading-snug">{title}</AlertDialog.Title>
+						<p className="m-0 text-[13.5px] leading-normal text-muted-foreground">{body}</p>
 						<div className="ppm-actions mt-[18px]">
+							<AlertDialog.Close render={<Button />}>{cancelLabel}</AlertDialog.Close>
 							<Button variant="danger" onClick={onConfirm}>
 								{confirmLabel}
 							</Button>
-							<AlertDialog.Close render={<Button />}>{cancelLabel}</AlertDialog.Close>
 						</div>
 					</div>
 				</AlertDialog.Popup>

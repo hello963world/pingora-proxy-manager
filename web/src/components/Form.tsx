@@ -1,8 +1,8 @@
-import { IconPlus, IconTrash } from "@tabler/icons-react";
+import { IconLoader2, IconPlus, IconTrash } from "@tabler/icons-react";
 import { useMemo, useState } from "react";
 import { ApiError } from "../api/client";
 import { useLocale, type Dict } from "../context/LocaleContext";
-import { Alert, Button, FieldError, FieldLabel, Input, SelectField, Switch, Textarea } from "./primitives";
+import { Alert, Button, FieldError, FieldHelp, FieldLabel, Input, SelectField, Switch, Textarea } from "./primitives";
 import { Modal } from "./ui";
 
 export type FieldType =
@@ -24,6 +24,7 @@ export interface FieldDef {
 	type: FieldType;
 	options?: { value: string | number; label: string }[];
 	required?: boolean;
+	help?: keyof Dict;
 	validate?: "email" | "port" | "password";
 	hideOnEdit?: boolean;
 }
@@ -43,21 +44,32 @@ function FieldInput({
 }) {
 	const { t } = useLocale();
 	if (field.type === "checkbox") {
+		// coss settings-row: title + muted description at the start, switch at the end.
 		return (
-			<div className="ppm-field">
-				<Switch checked={Boolean(value)} onChange={onChange} label={t(field.label)} />
+			<div className="ppm-field ppm-field-wide">
+				<label className="flex cursor-pointer items-center justify-between gap-3 py-1.5">
+					<span className="min-w-0">
+						<span className="block text-[13.5px] font-medium text-foreground">{t(field.label)}</span>
+						{field.help && (
+							<span className="mt-0.5 block text-[12px] leading-normal text-muted-foreground">{t(field.help)}</span>
+						)}
+					</span>
+					<Switch checked={Boolean(value)} onChange={onChange} />
+				</label>
 			</div>
 		);
 	}
 	if (field.type === "select") {
 		return (
 			<div className="ppm-field">
-				<FieldLabel>{t(field.label)}</FieldLabel>
+				<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
 				<SelectField
 					value={String(value ?? "")}
 					onChange={onChange}
+					invalid={Boolean(invalid)}
 					options={(field.options ?? []).map((o) => ({ value: String(o.value), label: o.label }))}
 				/>
+				{field.help && <FieldHelp>{t(field.help)}</FieldHelp>}
 				{invalid && <FieldError>{invalid}</FieldError>}
 			</div>
 		);
@@ -66,7 +78,7 @@ function FieldInput({
 		const text = Array.isArray(value) ? (value as string[]).join("\n") : "";
 		return (
 			<div className="ppm-field ppm-field-wide">
-				<FieldLabel>{t(field.label)}</FieldLabel>
+				<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
 				<Textarea
 					rows={3}
 					dir="ltr"
@@ -74,7 +86,7 @@ function FieldInput({
 					invalid={Boolean(invalid)}
 					onChange={(e) => onChange(e.target.value.split("\n").map((s) => s.trim()).filter(Boolean))}
 				/>
-				<div className="ppm-help">{t("domainsHint")}</div>
+				<FieldHelp>{t("domainsHint")}</FieldHelp>
 				{invalid && <FieldError>{invalid}</FieldError>}
 			</div>
 		);
@@ -82,8 +94,9 @@ function FieldInput({
 	if (field.type === "textarea") {
 		return (
 			<div className="ppm-field ppm-field-wide">
-				<FieldLabel>{t(field.label)}</FieldLabel>
+				<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
 				<Textarea rows={4} dir="ltr" value={String(value ?? "")} invalid={Boolean(invalid)} onChange={(e) => onChange(e.target.value)} />
+				{field.help && <FieldHelp>{t(field.help)}</FieldHelp>}
 				{invalid && <FieldError>{invalid}</FieldError>}
 			</div>
 		);
@@ -115,49 +128,67 @@ function FieldInput({
 					: { address: "", directive: "allow" };
 		return (
 			<div className="ppm-field ppm-field-wide">
-				<FieldLabel>{t(field.label)}</FieldLabel>
+				<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
 				{rows.map((row, i) => (
-					<div key={i} className="ppm-subrow">
-						{cols.map((c) =>
-							c.type === "select" ? (
-								<SelectField
-									key={c.key}
-									value={String(row[c.key] ?? "")}
-									onChange={(v) => {
-										const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
-										onChange(next);
-									}}
-									options={(c.options ?? []).map((o) => ({ value: o, label: o }))}
-								/>
-							) : (
-								<Input
-									key={c.key}
-									dir="ltr"
-									type={c.type}
-									placeholder={t(c.label)}
-									value={String(row[c.key] ?? "")}
-									onChange={(e) => {
-										const v = c.type === "number" ? Number(e.target.value) : e.target.value;
-										const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
-										onChange(next);
-									}}
-								/>
-							),
-						)}
-						<Button variant="ghost-danger" iconOnly aria-label={t("delete")} onClick={() => onChange(rows.filter((_, j) => j !== i))}>
-							<IconTrash size={18} />
-						</Button>
+					<div key={i} className="mb-3 rounded-ppm-lg border border-border bg-surface-muted p-3">
+						<div className="flex items-center gap-1.5">
+							{cols.map((c) =>
+								c.type === "select" ? (
+									<SelectField
+										key={c.key}
+										className="min-w-0 flex-1"
+										ariaLabel={t(c.label)}
+										value={String(row[c.key] ?? "")}
+										onChange={(v) => {
+											const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
+											onChange(next);
+										}}
+										options={(c.options ?? []).map((o) => ({ value: o, label: o }))}
+									/>
+								) : (
+									<Input
+										key={c.key}
+										className="min-w-0 flex-1"
+										dir="ltr"
+										type={c.type}
+										placeholder={t(c.label)}
+										aria-label={t(c.label)}
+										value={String(row[c.key] ?? "")}
+										onChange={(e) => {
+											const v = c.type === "number" ? Number(e.target.value) : e.target.value;
+											const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
+											onChange(next);
+										}}
+									/>
+								),
+							)}
+							<Button
+								variant="ghost-danger"
+								iconOnly
+								className="shrink-0"
+								aria-label={t("delete")}
+								onClick={() => onChange(rows.filter((_, j) => j !== i))}
+							>
+								<IconTrash size={18} />
+							</Button>
+						</div>
 					</div>
 				))}
-				<Button variant="outline-primary" size="sm" onClick={() => onChange([...rows, blank])}>
-					<IconPlus size={18} /> {t("addRow")}
-				</Button>
+				<button
+					type="button"
+					onClick={() => onChange([...rows, blank])}
+					className="flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-ppm border border-dashed border-border-strong bg-transparent text-[13px] font-medium text-muted-foreground transition-colors duration-100 hover:border-primary hover:text-primary focus-visible:outline-none focus-visible:shadow-[0_0_0_3px_var(--ring)]"
+				>
+					<IconPlus size={15} /> {t("addRow")}
+				</button>
+				{field.help && <FieldHelp>{t(field.help)}</FieldHelp>}
+				{invalid && <FieldError>{invalid}</FieldError>}
 			</div>
 		);
 	}
 	return (
 		<div className="ppm-field">
-			<FieldLabel>{t(field.label)}</FieldLabel>
+			<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
 			<Input
 				dir={field.type === "email" || field.type === "number" ? "ltr" : undefined}
 				type={field.type === "number" ? "number" : field.type}
@@ -165,19 +196,44 @@ function FieldInput({
 				invalid={Boolean(invalid)}
 				onChange={(e) => onChange(field.type === "number" ? Number(e.target.value) : e.target.value)}
 			/>
+			{field.help && <FieldHelp>{t(field.help)}</FieldHelp>}
 			{invalid && <FieldError>{invalid}</FieldError>}
 		</div>
 	);
 }
 
+/**
+ * Field-level errors from an API error body, when the API provides them
+ * (`{ fields: { key: msg } }` or `{ errors: { key: msg } }`). The current
+ * API returns a flat `{ error: msg }` only, so this normally yields {}
+ * and the message stays at form level.
+ */
+function apiFieldErrors(err: unknown): Record<string, string> {
+	if (!(err instanceof ApiError)) return {};
+	const body = err.body;
+	if (!body || typeof body !== "object") return {};
+	const rec = body as Record<string, unknown>;
+	const src = rec.fields ?? rec.errors;
+	if (!src || typeof src !== "object") return {};
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+		if (typeof v === "string" && v) out[k] = v;
+	}
+	return out;
+}
+
+const SUBTABLE_TYPES: FieldType[] = ["locations", "authItems", "clients"];
+
 export function EntityForm({
 	title,
+	description,
 	fields,
 	initial,
 	onClose,
 	onSubmit,
 }: {
 	title: string;
+	description?: string;
 	fields: FieldDef[];
 	initial: Values;
 	onClose: () => void;
@@ -209,13 +265,20 @@ export function EntityForm({
 		try {
 			await onSubmit(values);
 		} catch (err) {
-			setServerError(err instanceof ApiError ? err.message : t("serverError"));
+			const fieldErrs = apiFieldErrors(err);
+			if (Object.keys(fieldErrs).length) {
+				setErrors((p) => ({ ...p, ...fieldErrs }));
+			} else {
+				setServerError(err instanceof ApiError ? err.message : t("serverError"));
+			}
 			setSubmitting(false);
 		}
 	};
 
+	const wide = fields.some((f) => SUBTABLE_TYPES.includes(f.type));
+
 	return (
-		<Modal title={title} onClose={onClose} dirty={dirty && !submitting}>
+		<Modal title={title} description={description} wide={wide} onClose={onClose} dirty={dirty && !submitting}>
 			<form onSubmit={submit} noValidate>
 				<div className="card-body ppm-form-grid">
 					{serverError && (
@@ -231,16 +294,30 @@ export function EntityForm({
 							field={f}
 							value={values[f.key]}
 							invalid={errors[f.key]}
-							onChange={(v) => setValues((p) => ({ ...p, [f.key]: v }))}
+							onChange={(v) => {
+								setValues((p) => ({ ...p, [f.key]: v }));
+								setErrors((p) => {
+									if (!(f.key in p)) return p;
+									const next = { ...p };
+									delete next[f.key];
+									return next;
+								});
+							}}
 						/>
 					))}
 				</div>
 				<div className="card-footer ppm-actions">
-					<Button type="submit" variant="primary" disabled={submitting}>
-						{submitting ? t("loading") : t("save")}
-					</Button>
 					<Button onClick={onClose} disabled={submitting}>
 						{t("cancel")}
+					</Button>
+					<Button type="submit" variant="primary" disabled={submitting}>
+						{submitting ? (
+							<>
+								<IconLoader2 className="ppm-spin" size={15} /> {t("loading")}
+							</>
+						) : (
+							t("save")
+						)}
 					</Button>
 				</div>
 			</form>

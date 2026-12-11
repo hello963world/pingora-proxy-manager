@@ -1,7 +1,8 @@
+import { IconLoader2 } from "@tabler/icons-react";
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, ApiError, setToken } from "../api/client";
-import { Alert, Button, FieldLabel, Input } from "../components/primitives";
+import { Alert, Button, FieldError, FieldLabel, Input } from "../components/primitives";
 import { LangSwitch, ThemeSwitch } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
 
@@ -56,15 +57,21 @@ export function LoginPage() {
 			<form onSubmit={submit} noValidate>
 				{error && <Alert>{error}</Alert>}
 				<div className="ppm-field">
-					<FieldLabel>{t("email")}</FieldLabel>
+					<FieldLabel required>{t("email")}</FieldLabel>
 					<Input dir="ltr" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
 				</div>
 				<div className="ppm-field">
-					<FieldLabel>{t("password")}</FieldLabel>
+					<FieldLabel required>{t("password")}</FieldLabel>
 					<Input dir="ltr" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
 				</div>
 				<Button type="submit" variant="primary" className="w-full" disabled={submitting}>
-					{submitting ? t("loading") : t("login")}
+					{submitting ? (
+						<>
+							<IconLoader2 className="ppm-spin" size={15} /> {t("loading")}
+						</>
+					) : (
+						t("login")
+					)}
 				</Button>
 			</form>
 		</AuthShell>
@@ -78,17 +85,16 @@ export function SetupPage() {
 	const [email, setEmail] = useState("");
 	const [password, setPassword] = useState("");
 	const [error, setError] = useState("");
+	const [fieldErrors, setFieldErrors] = useState<{ name?: string; email?: string; password?: string }>({});
 	const [submitting, setSubmitting] = useState(false);
 	const submit = async (e: React.FormEvent) => {
 		e.preventDefault();
-		if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-			setError(t("validationEmail"));
-			return;
-		}
-		if (password.length < 9) {
-			setError(t("validationPassword"));
-			return;
-		}
+		const errs: typeof fieldErrors = {};
+		if (!name) errs.name = t("validationRequired");
+		if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) errs.email = t("validationEmail");
+		if (password.length < 9) errs.password = t("validationPassword");
+		setFieldErrors(errs);
+		if (Object.keys(errs).length) return;
 		setSubmitting(true);
 		setError("");
 		try {
@@ -112,19 +118,28 @@ export function SetupPage() {
 			<form onSubmit={submit} noValidate>
 				{error && <Alert>{error}</Alert>}
 				<div className="ppm-field">
-					<FieldLabel>{t("name")}</FieldLabel>
-					<Input value={name} onChange={(e) => setName(e.target.value)} required />
+					<FieldLabel required>{t("name")}</FieldLabel>
+					<Input value={name} invalid={Boolean(fieldErrors.name)} onChange={(e) => setName(e.target.value)} required />
+					{fieldErrors.name && <FieldError>{fieldErrors.name}</FieldError>}
 				</div>
 				<div className="ppm-field">
-					<FieldLabel>{t("email")}</FieldLabel>
-					<Input dir="ltr" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+					<FieldLabel required>{t("email")}</FieldLabel>
+					<Input dir="ltr" type="email" value={email} invalid={Boolean(fieldErrors.email)} onChange={(e) => setEmail(e.target.value)} required />
+					{fieldErrors.email && <FieldError>{fieldErrors.email}</FieldError>}
 				</div>
 				<div className="ppm-field">
-					<FieldLabel>{t("password")}</FieldLabel>
-					<Input dir="ltr" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+					<FieldLabel required>{t("password")}</FieldLabel>
+					<Input dir="ltr" type="password" value={password} invalid={Boolean(fieldErrors.password)} onChange={(e) => setPassword(e.target.value)} required />
+					{fieldErrors.password && <FieldError>{fieldErrors.password}</FieldError>}
 				</div>
 				<Button type="submit" variant="primary" className="w-full" disabled={submitting}>
-					{submitting ? t("loading") : t("createAdmin")}
+					{submitting ? (
+						<>
+							<IconLoader2 className="ppm-spin" size={15} /> {t("loading")}
+						</>
+					) : (
+						t("createAdmin")
+					)}
 				</Button>
 			</form>
 		</AuthShell>

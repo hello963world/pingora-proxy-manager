@@ -1,13 +1,23 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, resource } from "../api/client";
 import type { AuditLogEntry, ProxyHost, SettingsData } from "../api/types";
-import { Alert, Button, FieldLabel, Input, SelectField, Switch, Textarea } from "../components/primitives";
+import { Alert, Button, Input, SelectField, Switch, Textarea } from "../components/primitives";
 import { EmptyState, ErrorState, PageHeader, Spinner } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
 
 const auditRes = resource<AuditLogEntry>("audit-log");
 const proxyRes = resource<ProxyHost>("proxy-hosts");
+
+/* ---------- Audit Log ---------- */
+
+function ActionPill({ children }: { children: ReactNode }) {
+	return (
+		<span className="inline-flex items-center rounded-full bg-surface-muted px-[9px] py-[3px] text-[12px] font-medium leading-[1.45] whitespace-nowrap text-muted-foreground">
+			{children}
+		</span>
+	);
+}
 
 export function AuditLogPage() {
 	const { t } = useLocale();
@@ -71,9 +81,26 @@ export function AuditLogPage() {
 									{filtered.map((r) => (
 										<tr key={r.id}>
 											<td>{r.user_name ?? r.user_id}</td>
-											<td dir="ltr">{r.action}</td>
-											<td dir="ltr">{`${r.object_type}${r.object_id ? ` #${r.object_id}` : ""}`}</td>
-											<td dir="ltr">{new Date(r.created_on).toLocaleString()}</td>
+											<td>
+												<ActionPill>
+													<span dir="ltr">{r.action}</span>
+												</ActionPill>
+											</td>
+											<td>
+												<div className="font-medium" dir="ltr">
+													{r.object_type}
+												</div>
+												{r.object_id != null && (
+													<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums" dir="ltr">
+														#{r.object_id}
+													</div>
+												)}
+											</td>
+											<td>
+												<span className="text-muted-foreground tabular-nums" dir="ltr">
+													{new Date(r.created_on).toLocaleString()}
+												</span>
+											</td>
 										</tr>
 									))}
 								</tbody>
@@ -82,6 +109,46 @@ export function AuditLogPage() {
 					)}
 				</div>
 			</div>
+		</div>
+	);
+}
+
+/* ---------- Logs ---------- */
+
+/**
+ * One access-log line. Backend lines are space-separated key=value pairs
+ * (`ts= host= ip= method= uri= status= tls=`): keys and the timestamp are
+ * muted, the HTTP status is colored by its class (2xx/3xx success,
+ * 4xx warning, 5xx destructive). Lines that do not match the format are
+ * rendered verbatim.
+ */
+function LogLine({ line }: { line: string }) {
+	const pairs = line
+		.trim()
+		.split(/\s+/)
+		.map((part) => {
+			const i = part.indexOf("=");
+			return i > 0 ? ([part.slice(0, i), part.slice(i + 1)] as const) : null;
+		});
+	if (pairs.some((p) => p === null) || !pairs.some((p) => p?.[0] === "ts")) {
+		return <div className="whitespace-pre-wrap break-all">{line}</div>;
+	}
+	return (
+		<div className="whitespace-pre-wrap break-all">
+			{(pairs as (readonly [string, string])[]).map(([key, value], idx) => {
+				let valueClass = "";
+				if (key === "ts") valueClass = "opacity-60 tabular-nums";
+				if (key === "status") {
+					const n = Number(value);
+					valueClass = n >= 500 ? "text-destructive" : n >= 400 ? "text-warning" : n >= 200 ? "text-success" : "";
+				}
+				return (
+					<span key={idx}>
+						<span className="opacity-55">{key}=</span>
+						<span className={valueClass}>{value}</span>{" "}
+					</span>
+				);
+			})}
 		</div>
 	);
 }
@@ -164,12 +231,32 @@ export function LogsPage() {
 					) : shown.length === 0 ? (
 						<EmptyState text={t("noLogs")} />
 					) : (
-						<pre className="ppm-log" dir="ltr">
-							{shown.join("\n")}
-						</pre>
+						<div
+							className="max-h-[540px] overflow-auto bg-code-bg p-[18px] font-mono text-[12.5px] leading-[1.8] text-code-text"
+							dir="ltr"
+						>
+							{shown.map((line, i) => (
+								<LogLine key={i} line={line} />
+							))}
+						</div>
 					)}
 				</div>
 			</div>
+		</div>
+	);
+}
+
+/* ---------- Settings ---------- */
+
+/** coss settings row: title + muted description at the start, control at the end. */
+function SettingRow({ title, desc, children }: { title: string; desc?: string; children: ReactNode }) {
+	return (
+		<div className="flex items-center justify-between gap-[18px] py-[12px]">
+			<div className="min-w-0">
+				<div className="text-[13.5px] font-medium">{title}</div>
+				{desc && <div className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">{desc}</div>}
+			</div>
+			<div className="shrink-0">{children}</div>
 		</div>
 	);
 }
@@ -227,83 +314,104 @@ export function SettingsPage() {
 		<div className="ppm-page">
 			<PageHeader title={t("settings")} description={t("descSettings")} />
 			<div className="ppm-page-body">
-				<div className="card">
-					<form onSubmit={submit}>
-						<div className="card-body ppm-form-grid">
+				<form onSubmit={submit} className="flex flex-col gap-[18px]">
+					<div className="card">
+						<div className="card-header">
+							<h2 className="card-title">{t("generalGroup")}</h2>
+						</div>
+						<div className="card-body">
 							{serverError && (
-								<div className="ppm-field-wide">
+								<div className="pb-[12px]">
 									<Alert>{serverError}</Alert>
 								</div>
 							)}
-					<div className="ppm-field">
-						<FieldLabel>{t("defaultHost")}</FieldLabel>
-						<SelectField
-							value={data.default_host ?? "404"}
-							onChange={(v) => setData((p) => ({ ...p, default_host: v }))}
-							options={[
-								{ value: "404", label: "404" },
-								{ value: "redirect", label: "redirect" },
-								{ value: "custom", label: "custom" },
-							]}
-						/>
-					</div>
-					{data.default_host === "redirect" && (
-						<div className="ppm-field">
-							<FieldLabel>{t("forwardDomain")}</FieldLabel>
-							<Input
-								dir="ltr"
-								value={data.default_redirect_url ?? ""}
-								onChange={(e) => setData((p) => ({ ...p, default_redirect_url: e.target.value }))}
-							/>
+							<div className="divide-y divide-border">
+								<SettingRow title={t("defaultHost")} desc={t("defaultHostDesc")}>
+									<SelectField
+										className="w-[180px]"
+										value={data.default_host ?? "404"}
+										onChange={(v) => setData((p) => ({ ...p, default_host: v }))}
+										options={[
+											{ value: "404", label: "404" },
+											{ value: "redirect", label: "redirect" },
+											{ value: "custom", label: "custom" },
+										]}
+									/>
+								</SettingRow>
+								{data.default_host === "redirect" && (
+									<SettingRow title={t("forwardDomain")}>
+										<Input
+											className="w-[270px] tabular-nums"
+											dir="ltr"
+											value={data.default_redirect_url ?? ""}
+											onChange={(e) => setData((p) => ({ ...p, default_redirect_url: e.target.value }))}
+										/>
+									</SettingRow>
+								)}
+								{data.default_host === "custom" && (
+									<div className="py-[12px]">
+										<div className="text-[13.5px] font-medium">{t("advancedConfig")}</div>
+										<div className="mt-[9px]">
+											<Textarea
+												rows={4}
+												dir="ltr"
+												value={data.default_custom_html ?? ""}
+												onChange={(e) => setData((p) => ({ ...p, default_custom_html: e.target.value }))}
+											/>
+										</div>
+									</div>
+								)}
+								<SettingRow title={t("language")} desc={t("languageDesc")}>
+									<SelectField
+										className="w-[180px]"
+										value={lang}
+										onChange={(v) => setLang(v as "fa" | "en")}
+										options={[
+											{ value: "fa", label: "فارسی" },
+											{ value: "en", label: "English" },
+										]}
+									/>
+								</SettingRow>
+							</div>
 						</div>
-					)}
-					{data.default_host === "custom" && (
-						<div className="ppm-field ppm-field-wide">
-							<FieldLabel>{t("advancedConfig")}</FieldLabel>
-							<Textarea
-								rows={4}
-								dir="ltr"
-								value={data.default_custom_html ?? ""}
-								onChange={(e) => setData((p) => ({ ...p, default_custom_html: e.target.value }))}
-							/>
+					</div>
+					<div className="card">
+						<div className="card-header">
+							<h2 className="card-title">{t("settingsSecurity")}</h2>
 						</div>
-					)}
-					<div className="ppm-field">
-						<Switch
-							checked={Boolean(data.force_ssl_admin)}
-							onChange={(c) => setData((p) => ({ ...p, force_ssl_admin: c }))}
-							label={t("forceSslAdmin")}
-						/>
-					</div>
-					<div className="ppm-field">
-						<FieldLabel>{t("sessionTimeout")}</FieldLabel>
-						<Input
-							dir="ltr"
-							type="number"
-							min={3}
-							value={data.session_timeout_minutes ?? ""}
-							onChange={(e) => setData((p) => ({ ...p, session_timeout_minutes: Number(e.target.value) }))}
-						/>
-					</div>
-					<div className="ppm-field">
-						<FieldLabel>{t("language")}</FieldLabel>
-						<SelectField
-							value={lang}
-							onChange={(v) => setLang(v as "fa" | "en")}
-							options={[
-								{ value: "fa", label: "فارسی" },
-								{ value: "en", label: "English" },
-							]}
-						/>
-					</div>
+						<div className="card-body">
+							<div className="divide-y divide-border">
+								<SettingRow title={t("forceSslAdmin")} desc={t("forceSslAdminDesc")}>
+									<Switch
+										checked={Boolean(data.force_ssl_admin)}
+										onChange={(c) => setData((p) => ({ ...p, force_ssl_admin: c }))}
+									/>
+								</SettingRow>
+								<SettingRow title={t("allowPrivateUpstreams")} desc={t("allowPrivateUpstreamsDesc")}>
+									<Switch
+										checked={Boolean(data.allow_private_upstreams)}
+										onChange={(c) => setData((p) => ({ ...p, allow_private_upstreams: c }))}
+									/>
+								</SettingRow>
+								<SettingRow title={t("sessionTimeout")} desc={t("sessionTimeoutDesc")}>
+									<Input
+										className="w-[120px] tabular-nums"
+										dir="ltr"
+										type="number"
+										min={3}
+										value={data.session_timeout_minutes ?? ""}
+										onChange={(e) => setData((p) => ({ ...p, session_timeout_minutes: Number(e.target.value) }))}
+									/>
+								</SettingRow>
+							</div>
 						</div>
 						<div className="card-footer ppm-actions">
 							<Button type="submit" variant="primary" disabled={submitting}>
 								{submitting ? t("loading") : t("save")}
 							</Button>
 						</div>
-					</form>
-				</div>
+					</div>
+				</form>
 			</div>
 		</div>
 	);

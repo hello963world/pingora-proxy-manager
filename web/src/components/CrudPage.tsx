@@ -87,6 +87,15 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 		}
 	};
 
+	const rowLabel = (row: T): string => {
+		const r = row as Record<string, unknown>;
+		if (typeof r.name === "string" && r.name) return r.name;
+		if (typeof r.nice_name === "string" && r.nice_name) return r.nice_name;
+		if (Array.isArray(r.domain_names) && r.domain_names.length) return r.domain_names.join(", ");
+		if (typeof r.incoming_port === "number") return `:${r.incoming_port}`;
+		return `#${row.id}`;
+	};
+
 	const doDelete = async () => {
 		if (!deleting) return;
 		try {
@@ -172,7 +181,8 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 			</div>
 			{(creating || editing) && (
 				<EntityForm
-					title={editing ? t("edit") : t("create")}
+					title={`${editing ? t("edit") : t("create")} · ${t(title)}`}
+					description={description ? t(description) : undefined}
 					fields={fields}
 					initial={{ ...defaults, ...(editing ?? {}) } as Record<string, unknown>}
 					onClose={() => {
@@ -182,7 +192,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 					onSubmit={submit}
 				/>
 			)}
-			{deleting && <ConfirmDelete onCancel={() => setDeleting(null)} onConfirm={doDelete} />}
+			{deleting && <ConfirmDelete name={rowLabel(deleting)} onCancel={() => setDeleting(null)} onConfirm={doDelete} />}
 		</div>
 	);
 }

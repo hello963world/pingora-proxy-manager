@@ -140,14 +140,18 @@ export function ErrorState({ onRetry }: { onRetry: () => void }) {
  */
 export function Modal({
 	title,
+	description,
 	onClose,
 	children,
 	dirty,
+	wide,
 }: {
 	title: string;
+	description?: string;
 	onClose: () => void;
 	children: ReactNode;
 	dirty?: boolean;
+	wide?: boolean;
 }) {
 	const { t } = useLocale();
 	const [confirming, setConfirming] = useState(false);
@@ -156,7 +160,7 @@ export function Modal({
 		else onClose();
 	};
 	return (
-		<ModalDialog open onClose={tryClose} title={title} closeLabel={t("cancel")}>
+		<ModalDialog open onClose={tryClose} title={title} description={description} wide={wide} closeLabel={t("cancel")}>
 			{confirming ? (
 				<div className="card-body">
 					<p>{t("confirmCloseDirty")}</p>
@@ -174,7 +178,15 @@ export function Modal({
 	);
 }
 
-export function ConfirmDelete({ onCancel, onConfirm }: { onCancel: () => void; onConfirm: () => void }) {
+export function ConfirmDelete({
+	onCancel,
+	onConfirm,
+	name,
+}: {
+	onCancel: () => void;
+	onConfirm: () => void;
+	name?: string;
+}) {
 	const { t } = useLocale();
 	return (
 		<ConfirmDialog
@@ -182,7 +194,7 @@ export function ConfirmDelete({ onCancel, onConfirm }: { onCancel: () => void; o
 			onCancel={onCancel}
 			onConfirm={onConfirm}
 			title={t("delete")}
-			body={t("confirmDelete")}
+			body={name ? t("confirmDeleteNamed").replace("{name}", name) : t("confirmDelete")}
 			confirmLabel={t("delete")}
 			cancelLabel={t("cancel")}
 		/>
