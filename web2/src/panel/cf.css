@@ -1,8 +1,11 @@
 /* ============================================================
    Cloudflare Dashboard design system (web2 / cf)
-   Hand-written CSS — no Tailwind, no Base UI. Tokens mirror
-   dash.cloudflare.com: blue primary #0051C3, neutral grays,
-   6px control radius, 8px card radius, border-only cards.
+   Hand-written CSS — no Tailwind, no Base UI. Token values are
+   Cloudflare's extracted design-system palette (cloudflare.com
+   CSS custom properties, light + dark, extracted 2026-12-11):
+   orange accent #ff5e1f primary actions, blue-800 links,
+   warm neutrals, Kumo status colors. 6px control radius,
+   8px card radius, border-only cards.
    ============================================================ */
 
 /* ---------- Bundled fonts (same files as web/) ---------- */
@@ -76,29 +79,39 @@
 	line-gap-override: 0%;
 }
 
-/* ---------- Tokens ---------- */
+/* ---------- Tokens (extracted Cloudflare palette) ---------- */
 :root {
-	--cf-blue: #0051c3;
-	--cf-blue-hover: #003e94;
-	--cf-blue-active-bg: #eaf1fc;
-	--cf-blue-disabled: #b3cff2;
-	--cf-brand: #f6821f;
-	--cf-text: #1d1d1d;
-	--cf-text-2: #616161;
-	--cf-text-3: #8c8c8c;
-	--cf-border: #d9d9d9;
-	--cf-divider: #eaeaea;
-	--cf-bg: #fbfbfb;
+	--cf-accent: #ff5e1f;
+	--cf-accent-hover: #ff7038;
+	--cf-accent-muted: #bf4c14;
+	--cf-on-accent: #1f1f1f;
+	--cf-accent-active-bg: #ffe9e0;
+	--cf-accent-active-text: #c33d08;
+	--cf-link: oklch(42.4% 0.199 265.638);
+	--cf-brand: #ff5e1f;
+	--cf-text: #262626;
+	--cf-text-2: #707070;
+	--cf-text-3: #727272;
+	--cf-border: #e5e5e5;
+	--cf-border-strong: #cccccc;
+	--cf-divider: #f0f0f0;
+	--cf-bg: #ffffff;
 	--cf-surface: #ffffff;
-	--cf-surface-2: #f7f7f8;
-	--cf-hover: #f2f2f2;
-	--cf-success: #137333;
-	--cf-success-bg: #e6f4ea;
-	--cf-warning: #b54708;
-	--cf-warning-bg: #fffaeb;
-	--cf-error: #d92d20;
-	--cf-error-bg: #fef3f2;
-	--cf-focus: rgba(246, 130, 31, 0.35);
+	--cf-surface-2: #fdfdfc;
+	--cf-surface-3: #f9f7f6;
+	--cf-hover: #f5f5f5;
+	--cf-success: oklch(59.6% 0.145 163.225);
+	--cf-success-bg: oklch(96.2% 0.043 156.7 / 0.57);
+	--cf-success-text: oklch(43.2% 0.095 166.913);
+	--cf-warning: oklch(73.9% 0.177 58.2);
+	--cf-warning-bg: oklch(93.1% 0.107 94.6 / 0.2);
+	--cf-warning-text: oklch(59.7% 0.144 57.5);
+	--cf-error: oklch(63.7% 0.237 25.331);
+	--cf-error-bg: oklch(93.6% 0.032 17.7 / 0.42);
+	--cf-error-text: oklch(50.5% 0.213 27.518);
+	--cf-info: oklch(68.5% 0.169 237.323);
+	--cf-info-bg: oklch(93.2% 0.032 255.6 / 0.45);
+	--cf-focus: rgba(255, 94, 31, 0.35);
 	--cf-shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.12);
 	--cf-radius: 6px;
 	--cf-radius-card: 8px;
@@ -106,26 +119,37 @@
 	--cf-font-mono: "Geist Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 }
 html[data-theme="dark"] {
-	--cf-blue: #4c94e8;
-	--cf-blue-hover: #6cabf0;
-	--cf-blue-active-bg: #16324f;
-	--cf-blue-disabled: #33506e;
-	--cf-text: #f2f2f2;
-	--cf-text-2: #a6a6a6;
-	--cf-text-3: #8c8c8c;
-	--cf-border: #424242;
-	--cf-divider: #333333;
-	--cf-bg: #1d1d1d;
-	--cf-surface: #262626;
-	--cf-surface-2: #2e2e2e;
-	--cf-hover: #333333;
-	--cf-success: #5fb878;
-	--cf-success-bg: #17351f;
-	--cf-warning: #fdb022;
-	--cf-warning-bg: #3a2e10;
-	--cf-error: #f97066;
-	--cf-error-bg: #3d1a16;
-	--cf-focus: rgba(246, 130, 31, 0.45);
+	--cf-accent: #ff5e1f;
+	--cf-accent-hover: #ff7038;
+	--cf-accent-muted: #ff5e1f;
+	--cf-on-accent: #1f1f1f;
+	--cf-accent-active-bg: #3d1f0f;
+	--cf-accent-active-text: #ff7038;
+	--cf-link: oklch(70.7% 0.165 254.624);
+	--cf-brand: #ff5e1f;
+	--cf-text: #f0e3de;
+	--cf-text-2: #a3a3a3;
+	--cf-text-3: #9a9390;
+	--cf-border: #262626;
+	--cf-border-strong: #2a2927;
+	--cf-divider: rgba(240, 227, 222, 0.125);
+	--cf-bg: #151414;
+	--cf-surface: #1a1a1a;
+	--cf-surface-2: #191817;
+	--cf-surface-3: #2a2927;
+	--cf-hover: #262626;
+	--cf-success: oklch(76.5% 0.177 163.223);
+	--cf-success-bg: oklch(39.3% 0.096 152.3 / 0.2);
+	--cf-success-text: oklch(90.5% 0.093 164.15);
+	--cf-warning: oklch(64.5% 0.168 50);
+	--cf-warning-bg: oklch(35.3% 0.079 65 / 0.37);
+	--cf-warning-text: oklch(75% 0.183 55.934);
+	--cf-error: oklch(57.7% 0.245 27.325);
+	--cf-error-bg: oklch(42.9% 0.176 28.7 / 0.17);
+	--cf-error-text: oklch(70.4% 0.191 22.216);
+	--cf-info: oklch(68.5% 0.169 237.323);
+	--cf-info-bg: oklch(38% 0.145 265.5 / 0.22);
+	--cf-focus: rgba(255, 94, 31, 0.45);
 	--cf-shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.5);
 }
 /* Per-language font stacks — same rules as web/ (fa/ar lead with
@@ -161,7 +185,7 @@ body {
 	-webkit-font-smoothing: antialiased;
 }
 a {
-	color: var(--cf-blue);
+	color: var(--cf-link);
 	text-decoration: none;
 }
 a.cf-btn:hover,
@@ -177,6 +201,14 @@ button {
 }
 ::placeholder {
 	color: var(--cf-text-3);
+}
+::selection {
+	background: #ffe9e0;
+	color: #c33d08;
+}
+html[data-theme="dark"] ::selection {
+	background: #3d1f0f;
+	color: #ff7038;
 }
 
 /* ---------- Buttons ---------- */
@@ -207,25 +239,18 @@ button {
 	opacity: 0.65;
 }
 .cf-btn--primary {
-	background: var(--cf-blue);
-	border-color: var(--cf-blue);
-	color: #fff;
+	background: var(--cf-accent);
+	border-color: var(--cf-accent);
+	color: var(--cf-on-accent);
 }
 .cf-btn--primary:hover:not(:disabled) {
-	background: var(--cf-blue-hover);
-	border-color: var(--cf-blue-hover);
+	background: var(--cf-accent-hover);
+	border-color: var(--cf-accent-hover);
 }
 .cf-btn--primary:disabled {
-	background: var(--cf-blue-disabled);
-	border-color: var(--cf-blue-disabled);
-	color: #fff;
-	opacity: 1;
-}
-html[data-theme="dark"] .cf-btn--primary {
-	color: #0b1526;
-}
-html[data-theme="dark"] .cf-btn--primary:disabled {
-	color: var(--cf-text-3);
+	background: var(--cf-accent);
+	border-color: var(--cf-accent);
+	color: var(--cf-on-accent);
 }
 .cf-btn--secondary {
 	background: var(--cf-surface);
@@ -246,15 +271,15 @@ html[data-theme="dark"] .cf-btn--primary:disabled {
 .cf-btn--ghost {
 	background: transparent;
 	border-color: transparent;
-	color: var(--cf-blue);
+	color: var(--cf-link);
 }
 .cf-btn--ghost:hover:not(:disabled) {
-	background: var(--cf-blue-active-bg);
+	background: var(--cf-accent-active-bg);
 }
 .cf-btn--ghost-danger {
 	background: transparent;
 	border-color: transparent;
-	color: var(--cf-error);
+	color: var(--cf-error-text);
 }
 .cf-btn--ghost-danger:hover:not(:disabled) {
 	background: var(--cf-error-bg);
@@ -326,7 +351,7 @@ html[data-theme="dark"] .cf-btn--primary:disabled {
 	color: var(--cf-text);
 }
 .cf-field-label .cf-required {
-	color: var(--cf-blue);
+	color: var(--cf-link);
 	margin-inline-start: 2px;
 }
 .cf-field-help {
@@ -335,7 +360,7 @@ html[data-theme="dark"] .cf-btn--primary:disabled {
 }
 .cf-field-error {
 	font-size: 12.5px;
-	color: var(--cf-error);
+	color: var(--cf-error-text);
 }
 .cf-input,
 .cf-textarea,
@@ -359,7 +384,7 @@ html[data-theme="dark"] .cf-btn--primary:disabled {
 .cf-textarea:focus,
 .cf-select:focus {
 	outline: none;
-	border-color: #f6821f;
+	border-color: var(--cf-accent);
 	box-shadow: 0 0 0 3px var(--cf-focus);
 }
 .cf-input:disabled,
@@ -377,7 +402,7 @@ html[data-theme="dark"] .cf-btn--primary:disabled {
 .cf-input.is-invalid:focus,
 .cf-textarea.is-invalid:focus,
 .cf-select.is-invalid:focus {
-	box-shadow: 0 0 0 3px rgba(217, 45, 32, 0.25);
+	box-shadow: 0 0 0 3px oklch(63.7% 0.237 25.331 / 0.25);
 }
 .cf-mono {
 	font-family: var(--cf-font-mono);
@@ -456,7 +481,7 @@ html[data-theme="dark"] .cf-btn--primary:disabled {
 	transition: transform 0.15s;
 }
 .cf-switch input:checked + .cf-switch-track {
-	background: var(--cf-blue);
+	background: var(--cf-accent);
 }
 .cf-switch input:checked + .cf-switch-track::after {
 	transform: translateX(16px);
@@ -588,7 +613,7 @@ html[dir="rtl"] .cf-switch input:checked + .cf-switch-track::after {
 }
 .cf-badge--success {
 	background: var(--cf-success-bg);
-	color: var(--cf-success);
+	color: var(--cf-success-text);
 }
 .cf-badge--muted {
 	background: var(--cf-surface-2);
@@ -596,15 +621,15 @@ html[dir="rtl"] .cf-switch input:checked + .cf-switch-track::after {
 }
 .cf-badge--warning {
 	background: var(--cf-warning-bg);
-	color: var(--cf-warning);
+	color: var(--cf-warning-text);
 }
 .cf-badge--danger {
 	background: var(--cf-error-bg);
-	color: var(--cf-error);
+	color: var(--cf-error-text);
 }
 .cf-badge--info {
-	background: var(--cf-blue-active-bg);
-	color: var(--cf-blue);
+	background: var(--cf-info-bg);
+	color: var(--cf-link);
 }
 .cf-badge--plain::before {
 	display: none;
@@ -627,7 +652,7 @@ html[dir="rtl"] .cf-switch input:checked + .cf-switch-track::after {
 }
 .cf-alert--warning {
 	background: var(--cf-warning-bg);
-	border-color: var(--cf-warning);
+	border-color: var(--cf-warning-text);
 	color: var(--cf-text);
 }
 .cf-alert--danger {
@@ -668,7 +693,7 @@ html[dir="rtl"] .cf-switch input:checked + .cf-switch-track::after {
 	height: 22px;
 	border-radius: 50%;
 	border: 3px solid var(--cf-border);
-	border-top-color: var(--cf-blue);
+	border-top-color: var(--cf-accent);
 	animation: cf-spin 0.8s linear infinite;
 }
 @keyframes cf-spin {
@@ -850,11 +875,13 @@ html[dir="rtl"] .cf-pagination .cf-page-link svg {
 	font-size: 13.5px;
 	box-shadow: var(--cf-shadow-pop);
 }
+/* Toast sits on an inverted surface in both themes, so its status
+   icons use the palette's dark-set accents (emerald-400 / red-400). */
 .cf-toast--success svg {
-	color: #5fb878;
+	color: oklch(76.5% 0.177 163.223);
 }
 .cf-toast--error svg {
-	color: #f97066;
+	color: oklch(70.4% 0.191 22.216);
 }
 
 /* ---------- Shell (dash layout) ---------- */
@@ -958,12 +985,12 @@ html[dir="rtl"] .cf-pagination .cf-page-link svg {
 	text-decoration: none;
 }
 .cf-nav-item.is-active {
-	background: var(--cf-blue-active-bg);
-	color: var(--cf-blue);
+	background: var(--cf-accent-active-bg);
+	color: var(--cf-accent-active-text);
 	font-weight: 500;
 }
 .cf-nav-item.is-active svg {
-	color: var(--cf-blue);
+	color: var(--cf-accent-active-text);
 }
 .cf-sidebar-footer {
 	margin-top: auto;
@@ -1133,7 +1160,7 @@ html[dir="rtl"] .cf-pagination .cf-page-link svg {
 }
 .cf-menu-item .cf-menu-check {
 	margin-inline-start: auto;
-	color: var(--cf-blue);
+	color: var(--cf-accent);
 }
 .cf-flag {
 	width: 18px;

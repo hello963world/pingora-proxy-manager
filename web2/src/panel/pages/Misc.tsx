@@ -170,7 +170,7 @@ function LogLine({ line }: { line: string }) {
 				if (key === "ts") valueStyle = { opacity: 0.6, fontVariantNumeric: "tabular-nums" };
 				if (key === "status") {
 					const n = Number(value);
-					valueStyle = { color: n >= 500 ? "#d93025" : n >= 400 ? "#d97706" : n >= 200 ? "#17b169" : undefined };
+					valueStyle = { color: n >= 500 ? "var(--cf-error-text)" : n >= 400 ? "var(--cf-warning-text)" : n >= 200 ? "var(--cf-success-text)" : undefined };
 				}
 				return (
 					<span key={idx}>

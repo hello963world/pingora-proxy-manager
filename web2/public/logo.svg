@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Pingora Proxy Manager">
   <defs>
     <linearGradient id="ppm-g" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#F6821F"/>
-      <stop offset="1" stop-color="#FBAD41"/>
+      <stop offset="0" stop-color="#ff5e1f"/>
+      <stop offset="1" stop-color="#ff7038"/>
     </linearGradient>
   </defs>
   <rect x="3" y="3" width="42" height="42" rx="9" fill="url(#ppm-g)"/>

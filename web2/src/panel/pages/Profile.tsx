@@ -99,7 +99,7 @@ function SummaryCard({ user }: { user: User }) {
 						<Avatar style={{ width: 54, height: 54, flexShrink: 0 }}>
 							<AvatarFallback
 								style={{
-									background: "linear-gradient(135deg, #f6821f, #fbad41)",
+									background: "linear-gradient(135deg, #ff5e1f, #ff7038)",
 									color: "#fff",
 									fontSize: 20,
 									fontWeight: 700,
