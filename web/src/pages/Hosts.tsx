@@ -44,21 +44,21 @@ export function ProxyHostsPage() {
 	const res = useMemo(() => coerce(proxyRes, ["certificate_id", "access_list_id", "forward_port"]), [certs, lists]);
 	const fields: FieldDef[] = [
 		{ key: "domain_names", label: "domains", type: "domains", required: true },
-		{ key: "forward_scheme", label: "scheme", type: "select", options: schemeOptions },
-		{ key: "forward_host", label: "forwardHost", type: "text", required: true },
-		{ key: "forward_port", label: "forwardPort", type: "number", required: true, validate: "port" },
+		{ key: "forward_scheme", label: "scheme", type: "select", options: schemeOptions, row: "forward", width: 144 },
+		{ key: "forward_host", label: "forwardHost", type: "text", required: true, row: "forward" },
+		{ key: "forward_port", label: "forwardPort", type: "number", required: true, validate: "port", row: "forward", width: 120 },
 		{
 			key: "certificate_id",
 			label: "certificate",
 			type: "select",
 			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.nice_name }))],
 		},
-		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc" },
-		{ key: "http2_support", label: "http2", type: "checkbox", help: "http2Desc" },
-		{ key: "hsts_enabled", label: "hsts", type: "checkbox", help: "hstsDesc" },
-		{ key: "hsts_subdomains", label: "hstsSubdomains", type: "checkbox", help: "hstsSubdomainsDesc" },
-		{ key: "block_exploits", label: "blockExploits", type: "checkbox", help: "blockExploitsDesc" },
-		{ key: "websocket_support", label: "websocket", type: "checkbox", help: "websocketDesc" },
+		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc", half: true },
+		{ key: "http2_support", label: "http2", type: "checkbox", help: "http2Desc", half: true },
+		{ key: "hsts_enabled", label: "hsts", type: "checkbox", help: "hstsDesc", half: true },
+		{ key: "hsts_subdomains", label: "hstsSubdomains", type: "checkbox", help: "hstsSubdomainsDesc", half: true },
+		{ key: "block_exploits", label: "blockExploits", type: "checkbox", help: "blockExploitsDesc", half: true },
+		{ key: "websocket_support", label: "websocket", type: "checkbox", help: "websocketDesc", half: true },
 		{
 			key: "access_list_id",
 			label: "accessList",
@@ -128,26 +128,28 @@ export function RedirectionHostsPage() {
 	const res = useMemo(() => coerce(redirectRes, ["certificate_id"]), [certs]);
 	const fields: FieldDef[] = [
 		{ key: "domain_names", label: "domains", type: "domains", required: true },
-		{ key: "forward_scheme", label: "scheme", type: "select", options: schemeOptions },
-		{ key: "forward_domain_name", label: "forwardDomain", type: "text", required: true },
+		{ key: "forward_scheme", label: "scheme", type: "select", options: schemeOptions, row: "forward", width: 160 },
 		{
 			key: "forward_http_code",
 			label: "httpCode",
 			type: "select",
 			options: [301, 302, 307, 308].map((c) => ({ value: String(c), label: String(c) })),
+			row: "forward",
+			width: 120,
 		},
-		{ key: "preserve_path", label: "preservePath", type: "checkbox", help: "preservePathDesc" },
+		{ key: "forward_domain_name", label: "forwardDomain", type: "text", required: true },
 		{
 			key: "certificate_id",
 			label: "certificate",
 			type: "select",
 			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.nice_name }))],
 		},
-		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc" },
-		{ key: "http2_support", label: "http2", type: "checkbox", help: "http2Desc" },
-		{ key: "hsts_enabled", label: "hsts", type: "checkbox", help: "hstsDesc" },
-		{ key: "block_exploits", label: "blockExploits", type: "checkbox", help: "blockExploitsDesc" },
-		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc" },
+		{ key: "preserve_path", label: "preservePath", type: "checkbox", help: "preservePathDesc", half: true },
+		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc", half: true },
+		{ key: "http2_support", label: "http2", type: "checkbox", help: "http2Desc", half: true },
+		{ key: "hsts_enabled", label: "hsts", type: "checkbox", help: "hstsDesc", half: true },
+		{ key: "block_exploits", label: "blockExploits", type: "checkbox", help: "blockExploitsDesc", half: true },
+		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc", half: true },
 	];
 	const columns: Column<RedirectionHost>[] = [
 		{ label: "domains", render: (r) => <span dir="ltr">{r.domain_names.join(", ")}</span> },
@@ -193,10 +195,10 @@ export function DeadHostsPage() {
 			type: "select",
 			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.nice_name }))],
 		},
-		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc" },
-		{ key: "http2_support", label: "http2", type: "checkbox", help: "http2Desc" },
-		{ key: "hsts_enabled", label: "hsts", type: "checkbox", help: "hstsDesc" },
-		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc" },
+		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc", half: true },
+		{ key: "http2_support", label: "http2", type: "checkbox", help: "http2Desc", half: true },
+		{ key: "hsts_enabled", label: "hsts", type: "checkbox", help: "hstsDesc", half: true },
+		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc", half: true },
 	];
 	const columns: Column<DeadHost>[] = [
 		{ label: "domains", render: (r) => <span dir="ltr">{r.domain_names.join(", ")}</span> },
@@ -225,19 +227,19 @@ export function StreamsPage() {
 	const { certs } = useSelectOptions();
 	const res = useMemo(() => coerce(streamRes, ["certificate_id", "incoming_port", "forwarding_port"]), [certs]);
 	const fields: FieldDef[] = [
-		{ key: "incoming_port", label: "incomingPort", type: "number", required: true, validate: "port" },
-		{ key: "forwarding_host", label: "forwardHost", type: "text", required: true },
-		{ key: "forwarding_port", label: "forwardPort", type: "number", required: true, validate: "port" },
-		{ key: "tcp_forwarding", label: "tcp", type: "checkbox", help: "tcpDesc" },
-		{ key: "udp_forwarding", label: "udp", type: "checkbox", help: "udpDesc" },
+		{ key: "incoming_port", label: "incomingPort", type: "number", required: true, validate: "port", half: true },
+		{ key: "forwarding_host", label: "forwardHost", type: "text", required: true, row: "forward" },
+		{ key: "forwarding_port", label: "forwardPort", type: "number", required: true, validate: "port", row: "forward", width: 120 },
+		{ key: "tcp_forwarding", label: "tcp", type: "checkbox", help: "tcpDesc", half: true },
+		{ key: "udp_forwarding", label: "udp", type: "checkbox", help: "udpDesc", half: true },
 		{
 			key: "certificate_id",
 			label: "certificate",
 			type: "select",
 			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.nice_name }))],
 		},
-		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc" },
-		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc" },
+		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc", half: true },
+		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc", half: true },
 	];
 	const columns: Column<Stream>[] = [
 		{ label: "incomingPort", render: (r) => r.incoming_port },

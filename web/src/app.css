@@ -328,18 +328,6 @@ html[lang="fa"] {
 	--font-sans: "IRANSans", "IRANSansX", "Inter", "Vazirmatn", system-ui, -apple-system, "Segoe UI", Tahoma, Arial, sans-serif;
 }
 
-html[lang="ar"] {
-	--font-sans: "IRANSans", "Segoe UI", Tahoma, "Inter", system-ui, -apple-system, Arial, sans-serif;
-}
-
-html[lang="zh"] {
-	--font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-}
-
-html[lang="hi"] {
-	--font-sans: "Inter", "Noto Sans Devanagari", "Mangal", sans-serif;
-}
-
 * {
 	box-sizing: border-box;
 	font-family: var(--font-sans);

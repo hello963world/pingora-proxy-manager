@@ -140,7 +140,7 @@ export function FieldHelp({ children }: { children: ReactNode }) {
 }
 
 export function FieldError({ children }: { children: ReactNode }) {
-	return <div className="mt-1.5 block text-[12px] text-destructive-foreground">{children}</div>;
+	return <div className="mt-1.5 block text-[12px] text-destructive-text">{children}</div>;
 }
 
 /* ---------- Select ---------- */

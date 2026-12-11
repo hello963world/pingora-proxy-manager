@@ -47,6 +47,12 @@ export interface FieldDef {
 	help?: keyof Dict;
 	validate?: "email" | "port" | "password";
 	hideOnEdit?: boolean;
+	/** Consecutive fields sharing a `row` name render in one flex row (gap 12px, wrap). */
+	row?: string;
+	/** Fixed flex basis in px inside a row (a lone `width` field gets its own row). */
+	width?: number;
+	/** Consecutive `half` fields pair into a 2-column grid (gap 18px). */
+	half?: boolean;
 }
 
 type Values = Record<string, unknown>;
@@ -320,6 +326,47 @@ export function EntityForm({
 
 	const wide = fields.some((f) => SUBTABLE_TYPES.includes(f.type));
 
+	const renderField = (f: FieldDef) => (
+		<FieldInput
+			key={f.key}
+			field={f}
+			value={values[f.key]}
+			invalid={errors[f.key]}
+			onChange={(v) => {
+				setValues((p) => ({ ...p, [f.key]: v }));
+				setErrors((p) => {
+					if (!(f.key in p)) return p;
+					const next = { ...p };
+					delete next[f.key];
+					return next;
+				});
+			}}
+		/>
+	);
+
+	/* Layout grouping: consecutive fields sharing `row` form one flex row;
+	   consecutive `half` fields pair into a 2-col grid; a lone `width`
+	   field gets a row of its own; everything else stays full width. */
+	type Unit =
+		| { kind: "single"; field: FieldDef }
+		| { kind: "row"; name: string; fields: FieldDef[] }
+		| { kind: "halves"; fields: FieldDef[] };
+	const units: Unit[] = [];
+	for (const f of fields) {
+		const last = units[units.length - 1];
+		if (f.row) {
+			if (last?.kind === "row" && last.name === f.row) last.fields.push(f);
+			else units.push({ kind: "row", name: f.row, fields: [f] });
+		} else if (f.half) {
+			if (last?.kind === "halves") last.fields.push(f);
+			else units.push({ kind: "halves", fields: [f] });
+		} else if (f.width) {
+			units.push({ kind: "row", name: `w-${f.key}`, fields: [f] });
+		} else {
+			units.push({ kind: "single", field: f });
+		}
+	}
+
 	return (
 		<Modal title={title} description={description} wide={wide} onClose={onClose} dirty={dirty && !submitting}>
 			<form onSubmit={submit} noValidate style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
@@ -329,23 +376,28 @@ export function EntityForm({
 							{t("serverError")}: {serverError}
 						</Alert>
 					)}
-					{fields.map((f) => (
-						<FieldInput
-							key={f.key}
-							field={f}
-							value={values[f.key]}
-							invalid={errors[f.key]}
-							onChange={(v) => {
-								setValues((p) => ({ ...p, [f.key]: v }));
-								setErrors((p) => {
-									if (!(f.key in p)) return p;
-									const next = { ...p };
-									delete next[f.key];
-									return next;
-								});
-							}}
-						/>
-					))}
+					{units.map((u, i) => {
+						if (u.kind === "single") return renderField(u.field);
+						if (u.kind === "row") {
+							return (
+								<div key={`row-${u.name}-${i}`} className="cf-form-row">
+									{u.fields.map((f) => (
+										<div
+											key={f.key}
+											style={{ flex: f.width ? `0 0 ${f.width}px` : "1 1 0", minWidth: 0 }}
+										>
+											{renderField(f)}
+										</div>
+									))}
+								</div>
+							);
+						}
+						return (
+							<div key={`halves-${i}`} className="cf-form-halves">
+								{u.fields.map((f) => renderField(f))}
+							</div>
+						);
+					})}
 				</DialogPanel>
 				<DialogFooter>
 					<Button onClick={onClose} disabled={submitting}>

@@ -28,9 +28,9 @@
 					var theme = stored || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 					document.documentElement.dataset.theme = theme;
 					var lang = localStorage.getItem("ppm_lang");
-					if (lang) {
+					if (lang === "fa" || lang === "en") {
 						document.documentElement.lang = lang;
-						document.documentElement.dir = lang === "fa" || lang === "ar" ? "rtl" : "ltr";
+						document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
 					}
 				} catch (e) {}
 			})();

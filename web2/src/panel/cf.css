@@ -152,19 +152,9 @@ html[data-theme="dark"] {
 	--cf-focus: rgba(255, 94, 31, 0.45);
 	--cf-shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.5);
 }
-/* Per-language font stacks — same rules as web/ (fa/ar lead with
-   IRANSans; zh/hi fall back to native system stacks). */
+/* Per-language font stacks — same rules as web/ (fa leads with IRANSans). */
 html[lang="fa"] {
 	--cf-font-sans: "IRANSans", "IRANSansX", "Inter", "Vazirmatn", system-ui, -apple-system, "Segoe UI", Tahoma, Arial, sans-serif;
-}
-html[lang="ar"] {
-	--cf-font-sans: "IRANSans", "Segoe UI", Tahoma, "Inter", system-ui, -apple-system, Arial, sans-serif;
-}
-html[lang="zh"] {
-	--cf-font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-}
-html[lang="hi"] {
-	--cf-font-sans: "Inter", "Noto Sans Devanagari", "Mangal", sans-serif;
 }
 
 /* ---------- Base ---------- */
@@ -344,6 +334,34 @@ html[data-theme="dark"] ::selection {
 }
 .cf-field:last-child {
 	margin-bottom: 0;
+}
+/* Entity-form layout groups (Form.tsx): fields sharing a `row` sit in
+   one flex row; `half` fields pair into a 2-column grid. The group
+   carries the 18px rhythm; fields inside lose their own bottom margin. */
+.cf-form-row {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 12px;
+	margin-bottom: 18px;
+}
+.cf-form-halves {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 18px;
+	margin-bottom: 18px;
+}
+.cf-form-row:last-child,
+.cf-form-halves:last-child {
+	margin-bottom: 0;
+}
+.cf-form-row .cf-field,
+.cf-form-halves .cf-field {
+	margin-bottom: 0;
+}
+@media (max-width: 560px) {
+	.cf-form-halves {
+		grid-template-columns: 1fr;
+	}
 }
 .cf-field-label {
 	font-size: 13px;

@@ -69,6 +69,8 @@ export function CertificatesPage() {
 				{ value: "letsencrypt", label: t("letsencrypt") },
 				{ value: "other", label: t("customCert") },
 			],
+			row: "provider",
+			width: 200,
 		},
 		{ key: "domain_names", label: "domains", type: "domains", required: true },
 		{ key: "certificate", label: "certPem", type: "textarea" },
@@ -167,8 +169,8 @@ export function AccessListsPage() {
 	const { t } = useLocale();
 	const fields: FieldDef[] = [
 		{ key: "name", label: "name", type: "text", required: true },
-		{ key: "satisfy_any", label: "satisfyAny", type: "checkbox" },
-		{ key: "pass_auth", label: "passAuth", type: "checkbox" },
+		{ key: "satisfy_any", label: "satisfyAny", type: "checkbox", half: true },
+		{ key: "pass_auth", label: "passAuth", type: "checkbox", half: true },
 		{ key: "items", label: "authItems", type: "authItems" },
 		{ key: "clients", label: "clients", type: "clients" },
 	];
@@ -229,6 +231,7 @@ export function UsersPage() {
 		{ key: "name", label: "name", type: "text", required: true },
 		{ key: "nickname", label: "nickname", type: "text" },
 		{ key: "email", label: "email", type: "email", required: true, validate: "email" },
+		{ key: "password", label: "newPassword", type: "password", validate: "password" },
 		{
 			key: "roles",
 			label: "roles",
@@ -237,9 +240,9 @@ export function UsersPage() {
 				{ value: "admin", label: "admin" },
 				{ value: "user", label: "user" },
 			],
+			half: true,
 		},
-		{ key: "password", label: "newPassword", type: "password", validate: "password" },
-		{ key: "is_disabled", label: "disabled", type: "checkbox" },
+		{ key: "is_disabled", label: "disabled", type: "checkbox", half: true },
 	];
 	const rolePill = (role: string) => {
 		if (role === "admin") return <Pill tone="primary">{t("roleAdmin")}</Pill>;

@@ -1,5 +1,5 @@
 import { IconPlus, IconTrash } from "@tabler/icons-react";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { ApiError } from "../api/client";
@@ -29,9 +29,29 @@ export interface FieldDef {
 	help?: keyof Dict;
 	validate?: "email" | "port" | "password";
 	hideOnEdit?: boolean;
+	/** Layout group: consecutive fields sharing a `row` key render in one flex row. */
+	row?: string;
+	/** Fixed flex-basis (px) inside a `row` group; other row fields flex to fill. */
+	width?: number;
+	/** Pair consecutive `half` fields in a 2-column grid instead of full width. */
+	half?: boolean;
 }
 
 type Values = Record<string, unknown>;
+
+/**
+ * Field error text in the palette's error-text color. The coss
+ * FieldError default paints with --destructive-foreground, which in
+ * this theme is the white meant for text ON a destructive surface —
+ * error strings would render white-on-white in the light theme.
+ */
+function FormError({ children }: { children: ReactNode }) {
+	return (
+		<FieldError match className="text-destructive-text">
+			{children}
+		</FieldError>
+	);
+}
 
 /** Required asterisk inside a coss FieldLabel (primary color, as before). */
 function RequiredMark() {
@@ -79,7 +99,7 @@ function FieldInput({
 					</div>
 					<Switch checked={Boolean(value)} onChange={onChange} />
 				</div>
-				{invalid && <FieldError match>{invalid}</FieldError>}
+				{invalid && <FormError>{invalid}</FormError>}
 			</Field>
 		);
 	}
@@ -97,7 +117,7 @@ function FieldInput({
 					options={(field.options ?? []).map((o) => ({ value: String(o.value), label: o.label }))}
 				/>
 				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
-				{invalid && <FieldError match>{invalid}</FieldError>}
+				{invalid && <FormError>{invalid}</FormError>}
 			</Field>
 		);
 	}
@@ -117,7 +137,7 @@ function FieldInput({
 					onChange={(e) => onChange(e.target.value.split("\n").map((s) => s.trim()).filter(Boolean))}
 				/>
 				<FieldDescription>{t("domainsHint")}</FieldDescription>
-				{invalid && <FieldError match>{invalid}</FieldError>}
+				{invalid && <FormError>{invalid}</FormError>}
 			</Field>
 		);
 	}
@@ -130,7 +150,7 @@ function FieldInput({
 				</FieldLabel>
 				<Textarea rows={4} dir="ltr" value={String(value ?? "")} invalid={Boolean(invalid)} onChange={(e) => onChange(e.target.value)} />
 				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
-				{invalid && <FieldError match>{invalid}</FieldError>}
+				{invalid && <FormError>{invalid}</FormError>}
 			</Field>
 		);
 	}
@@ -216,7 +236,7 @@ function FieldInput({
 					</Button>
 				</div>
 				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
-				{invalid && <FieldError match>{invalid}</FieldError>}
+				{invalid && <FormError>{invalid}</FormError>}
 			</Field>
 		);
 	}
@@ -234,7 +254,7 @@ function FieldInput({
 				onChange={(e) => onChange(field.type === "number" ? Number(e.target.value) : e.target.value)}
 			/>
 			{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
-			{invalid && <FieldError match>{invalid}</FieldError>}
+			{invalid && <FormError>{invalid}</FormError>}
 		</Field>
 	);
 }
@@ -260,6 +280,35 @@ function apiFieldErrors(err: unknown): Record<string, string> {
 }
 
 const SUBTABLE_TYPES: FieldType[] = ["locations", "authItems", "clients"];
+
+/**
+ * Layout blocks for EntityForm: consecutive fields sharing a `row` key
+ * collapse into one flex row; consecutive `half` fields pair up in a
+ * 2-column grid; everything else stays full width. A field only gets
+ * full width when its content needs it (domains, hosts, URLs, names,
+ * textareas, long-option selects, sub-editors).
+ */
+type LayoutBlock =
+	| { kind: "row"; key: string; fields: FieldDef[] }
+	| { kind: "half"; fields: FieldDef[] }
+	| { kind: "full"; field: FieldDef };
+
+function layoutBlocks(fields: FieldDef[]): LayoutBlock[] {
+	const blocks: LayoutBlock[] = [];
+	for (const f of fields) {
+		const last = blocks[blocks.length - 1];
+		if (f.row) {
+			if (last?.kind === "row" && last.key === f.row) last.fields.push(f);
+			else blocks.push({ kind: "row", key: f.row, fields: [f] });
+		} else if (f.half) {
+			if (last?.kind === "half") last.fields.push(f);
+			else blocks.push({ kind: "half", fields: [f] });
+		} else {
+			blocks.push({ kind: "full", field: f });
+		}
+	}
+	return blocks;
+}
 
 export function EntityForm({
 	title,
@@ -313,35 +362,71 @@ export function EntityForm({
 	};
 
 	const wide = fields.some((f) => SUBTABLE_TYPES.includes(f.type));
+	const blocks = layoutBlocks(fields);
+
+	const renderField = (f: FieldDef) => (
+		<FieldInput
+			key={f.key}
+			field={f}
+			value={values[f.key]}
+			invalid={errors[f.key]}
+			onChange={(v) => {
+				setValues((p) => ({ ...p, [f.key]: v }));
+				setErrors((p) => {
+					if (!(f.key in p)) return p;
+					const next = { ...p };
+					delete next[f.key];
+					return next;
+				});
+			}}
+		/>
+	);
 
 	return (
 		<Modal title={title} description={description} wide={wide} onClose={onClose} dirty={dirty && !submitting}>
 			<form onSubmit={submit} noValidate className="flex min-h-0 flex-col">
-				{/* coss form particles are single-column: fields stack with
-				    an 18px rhythm inside the dialog panel. */}
+				{/* Fields stack with an 18px rhythm inside the dialog panel;
+				    `row` groups share one flex row and `half` fields pair in
+				    a 2-column grid, so short fields stay compact. */}
 				<DialogPanel className="flex flex-col gap-[18px]">
 					{serverError && (
 						<Alert>
 							{t("serverError")}: {serverError}
 						</Alert>
 					)}
-					{fields.map((f) => (
-						<FieldInput
-							key={f.key}
-							field={f}
-							value={values[f.key]}
-							invalid={errors[f.key]}
-							onChange={(v) => {
-								setValues((p) => ({ ...p, [f.key]: v }));
-								setErrors((p) => {
-									if (!(f.key in p)) return p;
-									const next = { ...p };
-									delete next[f.key];
-									return next;
-								});
-							}}
-						/>
-					))}
+					{blocks.map((b, i) => {
+						if (b.kind === "row") {
+							return (
+								<div key={`row-${b.key}-${i}`} className="flex flex-wrap gap-3">
+									{b.fields.map((f) => (
+										<div
+											key={f.key}
+											className="min-w-0"
+											style={
+												f.width
+													? { flex: `0 0 ${f.width}px`, maxWidth: "100%" }
+													: { flex: "1 1 0" }
+											}
+										>
+											{renderField(f)}
+										</div>
+									))}
+								</div>
+							);
+						}
+						if (b.kind === "half") {
+							return (
+								<div key={`half-${i}`} className="grid grid-cols-2 gap-[18px]">
+									{b.fields.map((f) => (
+										<div key={f.key} className="min-w-0">
+											{renderField(f)}
+										</div>
+									))}
+								</div>
+							);
+						}
+						return renderField(b.field);
+					})}
 				</DialogPanel>
 				<DialogFooter>
 					<Button onClick={onClose} disabled={submitting}>
