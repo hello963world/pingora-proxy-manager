@@ -1,10 +1,22 @@
 import {
 	IconActivity,
+	IconAlertTriangle,
+	IconArrowsExchange,
+	IconCalendar,
+	IconCheck,
+	IconClock,
 	IconFileText,
+	IconFlame,
 	IconHistory,
+	IconLanguage,
+	IconList,
+	IconLock,
+	IconNetwork,
+	IconRoute,
 	IconSearch,
 	IconSettings,
 	IconShieldLock,
+	IconTrash,
 	IconVolume,
 	IconWorldWww,
 } from "@tabler/icons-react";
@@ -353,10 +365,23 @@ function formatBytes(n: number): string {
 	return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function StatChip({ label, value, tone }: { label: string; value: ReactNode; tone?: string }) {
+function StatChip({
+	label,
+	value,
+	tone,
+	icon,
+}: {
+	label: string;
+	value: ReactNode;
+	tone?: string;
+	icon?: ReactNode;
+}) {
 	return (
 		<div className="min-w-[96px] rounded-lg border border-border bg-card px-3 py-2">
-			<div className="text-[11.5px] text-muted-foreground">{label}</div>
+			<div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+				{icon}
+				{label}
+			</div>
 			<div className={`mt-0.5 text-[16px] font-semibold tabular-nums ${tone ?? ""}`} dir="ltr">
 				{value}
 			</div>
@@ -448,13 +473,45 @@ function RequestLogMonitor() {
 		<div>
 			{stats && (
 				<div className="mb-[18px] flex flex-wrap gap-3">
-					<StatChip label={t("requestsToday")} value={stats.today} />
-					<StatChip label={t("requestLogs")} value={stats.total} />
-					<StatChip label="2xx" value={stats.s2xx} tone="text-success" />
-					<StatChip label="3xx" value={stats.s3xx} tone="text-info" />
-					<StatChip label="4xx" value={stats.s4xx} tone="text-warning" />
-					<StatChip label="5xx" value={stats.s5xx} tone="text-destructive" />
-					<StatChip label={t("avgLatency")} value={`${Math.round(stats.avg_latency_ms)} ms`} />
+					<StatChip
+						label={t("requestsToday")}
+						value={stats.today}
+						icon={<IconCalendar size={14} stroke={1.5} className="shrink-0 text-icon" />}
+					/>
+					<StatChip
+						label={t("requestLogs")}
+						value={stats.total}
+						icon={<IconList size={14} stroke={1.5} className="shrink-0 text-icon" />}
+					/>
+					<StatChip
+						label="2xx"
+						value={stats.s2xx}
+						tone="text-success"
+						icon={<IconCheck size={14} stroke={1.5} className="shrink-0 text-success" />}
+					/>
+					<StatChip
+						label="3xx"
+						value={stats.s3xx}
+						tone="text-info"
+						icon={<IconArrowsExchange size={14} stroke={1.5} className="shrink-0 text-info" />}
+					/>
+					<StatChip
+						label="4xx"
+						value={stats.s4xx}
+						tone="text-warning"
+						icon={<IconAlertTriangle size={14} stroke={1.5} className="shrink-0 text-warning" />}
+					/>
+					<StatChip
+						label="5xx"
+						value={stats.s5xx}
+						tone="text-destructive"
+						icon={<IconFlame size={14} stroke={1.5} className="shrink-0 text-destructive" />}
+					/>
+					<StatChip
+						label={t("avgLatency")}
+						value={`${Math.round(stats.avg_latency_ms)} ms`}
+						icon={<IconClock size={14} stroke={1.5} className="shrink-0 text-icon" />}
+					/>
 				</div>
 			)}
 			<div className="mb-[18px] flex flex-wrap items-center gap-3">
@@ -906,7 +963,12 @@ function PanelDomainSection() {
 						<div className="divide-y divide-border">
 							{pd?.domain && (
 								<SettingRow
-									title={t("domains")}
+									title={
+										<span className="flex items-center gap-2">
+											<IconWorldWww size={16} stroke={1.5} className="shrink-0 text-icon" />
+											{t("domains")}
+										</span>
+									}
 									desc={expiry ? `${t("expires")}: ${expiry}` : undefined}
 								>
 									<span dir="ltr" className="font-mono text-[13px]">
@@ -939,7 +1001,14 @@ function PanelDomainSection() {
 								{fieldError && <FieldError>{fieldError}</FieldError>}
 							</div>
 							{pd && pd.status !== "unset" && (
-								<SettingRow title={t("panelDomainRemove")}>
+								<SettingRow
+									title={
+										<span className="flex items-center gap-2">
+											<IconTrash size={16} stroke={1.5} className="shrink-0 text-destructive" />
+											{t("panelDomainRemove")}
+										</span>
+									}
+								>
 									<Button variant="outline-danger" size="sm" onClick={() => setConfirmRemove(true)}>
 										{t("panelDomainRemove")}
 									</Button>
@@ -1039,7 +1108,15 @@ export function SettingsPage() {
 							<FramePanel>
 								{serverError && <Alert>{serverError}</Alert>}
 								<div className="divide-y divide-border">
-									<SettingRow title={t("defaultHost")} desc={t("defaultHostDesc")}>
+									<SettingRow
+										title={
+											<span className="flex items-center gap-2">
+												<IconRoute size={16} stroke={1.5} className="shrink-0 text-icon" />
+												{t("defaultHost")}
+											</span>
+										}
+										desc={t("defaultHostDesc")}
+									>
 										<SelectField
 											className="w-[180px]"
 											value={data.default_host ?? "404"}
@@ -1052,7 +1129,14 @@ export function SettingsPage() {
 										/>
 									</SettingRow>
 									{data.default_host === "redirect" && (
-										<SettingRow title={t("forwardDomain")}>
+										<SettingRow
+											title={
+												<span className="flex items-center gap-2">
+													<IconWorldWww size={16} stroke={1.5} className="shrink-0 text-icon" />
+													{t("forwardDomain")}
+												</span>
+											}
+										>
 											<Input
 												className="w-[270px] tabular-nums"
 												dir="ltr"
@@ -1074,7 +1158,15 @@ export function SettingsPage() {
 											</div>
 										</div>
 									)}
-									<SettingRow title={t("language")} desc={t("languageDesc")}>
+									<SettingRow
+										title={
+											<span className="flex items-center gap-2">
+												<IconLanguage size={16} stroke={1.5} className="shrink-0 text-icon" />
+												{t("language")}
+											</span>
+										}
+										desc={t("languageDesc")}
+									>
 										<SelectField
 											className="w-[180px]"
 											value={lang}
@@ -1094,19 +1186,43 @@ export function SettingsPage() {
 							</FrameHeader>
 							<FramePanel>
 								<div className="divide-y divide-border">
-									<SettingRow title={t("forceSslAdmin")} desc={t("forceSslAdminDesc")}>
+									<SettingRow
+										title={
+											<span className="flex items-center gap-2">
+												<IconLock size={16} stroke={1.5} className="shrink-0 text-icon" />
+												{t("forceSslAdmin")}
+											</span>
+										}
+										desc={t("forceSslAdminDesc")}
+									>
 										<Switch
 											checked={Boolean(data.force_ssl_admin)}
 											onChange={(c) => setData((p) => ({ ...p, force_ssl_admin: c }))}
 										/>
 									</SettingRow>
-									<SettingRow title={t("allowPrivateUpstreams")} desc={t("allowPrivateUpstreamsDesc")}>
+									<SettingRow
+										title={
+											<span className="flex items-center gap-2">
+												<IconNetwork size={16} stroke={1.5} className="shrink-0 text-icon" />
+												{t("allowPrivateUpstreams")}
+											</span>
+										}
+										desc={t("allowPrivateUpstreamsDesc")}
+									>
 										<Switch
 											checked={Boolean(data.allow_private_upstreams)}
 											onChange={(c) => setData((p) => ({ ...p, allow_private_upstreams: c }))}
 										/>
 									</SettingRow>
-									<SettingRow title={t("sessionTimeout")} desc={t("sessionTimeoutDesc")}>
+									<SettingRow
+										title={
+											<span className="flex items-center gap-2">
+												<IconClock size={16} stroke={1.5} className="shrink-0 text-icon" />
+												{t("sessionTimeout")}
+											</span>
+										}
+										desc={t("sessionTimeoutDesc")}
+									>
 										<Input
 											className="w-[120px] tabular-nums"
 											dir="ltr"

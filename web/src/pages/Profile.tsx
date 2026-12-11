@@ -1,4 +1,4 @@
-import { IconCheck, IconCopy, IconLock, IconShieldCheck, IconShieldLock, IconUser, IconUserCircle } from "@tabler/icons-react";
+import { IconCalendar, IconCheck, IconCopy, IconLock, IconShield, IconShieldCheck, IconShieldLock, IconUser, IconUserCircle } from "@tabler/icons-react";
 import { useCallback, useEffect, useState } from "react";
 import { sfx } from "../lib/sfx";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -94,7 +94,7 @@ function SummaryCard({ user }: { user: User }) {
 				</div>
 				<div className="mt-[18px] flex flex-wrap items-center gap-x-[18px] gap-y-[9px] border-t pt-[18px]">
 					<div className="flex items-center gap-2">
-						<span className="text-[12px] text-muted-foreground">{t("roles")}</span>
+						<span className="flex items-center gap-1.5 text-[12px] text-muted-foreground"><IconShield size={14} stroke={1.5} className="shrink-0 text-icon" />{t("roles")}</span>
 						<span className="inline-flex flex-wrap gap-1.5">
 							{roles.map((role) => (
 								<CossBadge key={role} variant={role === "admin" ? "default" : "secondary"}>
@@ -105,7 +105,7 @@ function SummaryCard({ user }: { user: User }) {
 					</div>
 					{memberSince && (
 						<div className="ms-auto flex items-baseline gap-2">
-							<span className="text-[12px] text-muted-foreground">{t("memberSince")}</span>
+							<span className="flex items-center gap-1.5 text-[12px] text-muted-foreground"><IconCalendar size={14} stroke={1.5} className="shrink-0 text-icon" />{t("memberSince")}</span>
 							<span className="text-[13px] font-medium tabular-nums">{memberSince}</span>
 						</div>
 					)}

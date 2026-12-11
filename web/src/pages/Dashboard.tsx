@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
+	IconAccessPoint,
 	IconAlertTriangle,
+	IconArrowsExchange,
 	IconArrowsShuffle,
+	IconBan,
 	IconCertificate,
+	IconClock,
 	IconDashboard,
+	IconListDetails,
 	IconRoute,
 	IconServer,
 	IconTag,
@@ -210,13 +215,61 @@ export function DashboardPage() {
 			icon: <IconUsers size={18} stroke={1.5} />,
 		},
 	];
-	const hostRows: { label: string; value: ReactNode }[] = [
-		{ label: t("totalProxy"), value: data.proxy_hosts ?? 0 },
-		{ label: t("totalRedirect"), value: data.redirection_hosts ?? 0 },
-		{ label: t("totalDead"), value: data.dead_hosts ?? 0 },
-		{ label: t("totalStreams"), value: data.streams ?? 0 },
-		{ label: t("totalCerts"), value: data.certificates ?? 0 },
-		{ label: t("totalUsers"), value: data.users ?? 0 },
+	const hostRows: { label: ReactNode; value: ReactNode }[] = [
+		{
+			label: (
+				<span className="flex items-center gap-2">
+					<IconRoute size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{t("totalProxy")}
+				</span>
+			),
+			value: data.proxy_hosts ?? 0,
+		},
+		{
+			label: (
+				<span className="flex items-center gap-2">
+					<IconArrowsExchange size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{t("totalRedirect")}
+				</span>
+			),
+			value: data.redirection_hosts ?? 0,
+		},
+		{
+			label: (
+				<span className="flex items-center gap-2">
+					<IconBan size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{t("totalDead")}
+				</span>
+			),
+			value: data.dead_hosts ?? 0,
+		},
+		{
+			label: (
+				<span className="flex items-center gap-2">
+					<IconAccessPoint size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{t("totalStreams")}
+				</span>
+			),
+			value: data.streams ?? 0,
+		},
+		{
+			label: (
+				<span className="flex items-center gap-2">
+					<IconCertificate size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{t("totalCerts")}
+				</span>
+			),
+			value: data.certificates ?? 0,
+		},
+		{
+			label: (
+				<span className="flex items-center gap-2">
+					<IconUsers size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{t("totalUsers")}
+				</span>
+			),
+			value: data.users ?? 0,
+		},
 	];
 	const systemRows: { label: ReactNode; value: ReactNode }[] = [
 		{
@@ -228,10 +281,31 @@ export function DashboardPage() {
 			),
 			value: <span dir="ltr">{data.version ?? "—"}</span>,
 		},
-		{ label: t("totalHosts"), value: totalHosts },
-		{ label: t("accessLists"), value: accessLists ?? 0 },
 		{
-			label: t("expiringSoon"),
+			label: (
+				<span className="flex items-center gap-2">
+					<IconServer size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{t("totalHosts")}
+				</span>
+			),
+			value: totalHosts,
+		},
+		{
+			label: (
+				<span className="flex items-center gap-2">
+					<IconListDetails size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{t("accessLists")}
+				</span>
+			),
+			value: accessLists ?? 0,
+		},
+		{
+			label: (
+				<span className="flex items-center gap-2">
+					<IconClock size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{t("expiringSoon")}
+				</span>
+			),
 			value:
 				expiringSoon > 0 ? (
 					<span className="text-warning-foreground">{expiringSoon}</span>
