@@ -257,6 +257,9 @@ export const fa = {
 	certExpired: 'گواهی منقضی شده',
 	panelDomainIssue: 'مسئله در دامنهٔ پنل',
 	failedLogins: 'تلاش ناموفق برای ورود',
+	markAllRead: 'خواندن همه',
+	clearAll: 'پاک کردن همه',
+	dismiss: 'نادیده گرفتن',
 };
 
 export type Dict = typeof fa;

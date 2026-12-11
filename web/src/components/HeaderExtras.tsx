@@ -2,9 +2,12 @@ import {
 	IconAccessPoint,
 	IconAlertTriangle,
 	IconBell,
+	IconCheck,
 	IconCertificate,
 	IconFileText,
 	IconRoute,
+	IconTrash,
+	IconX,
 	IconSearch,
 } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
@@ -302,6 +305,9 @@ interface Notif {
 	subtitle?: string;
 	/** Count shown as a pill on the SAME line as the title. */
 	badge?: string;
+	/** Content signature: read/dismissed state sticks while the
+	    signature is unchanged; new content resurfaces the item. */
+	sig: string;
 	to: string;
 	icon: ReactNode;
 }
@@ -310,6 +316,54 @@ export function NotificationsBell() {
 	const { t } = useLocale();
 	const navigate = useNavigate();
 	const [items, setItems] = useState<Notif[]>([]);
+	const loadMap = (key: string): Record<string, string> => {
+		try {
+			return JSON.parse(localStorage.getItem(key) ?? "{}") as Record<string, string>;
+		} catch {
+			return {};
+		}
+	};
+	const [readMap, setReadMap] = useState<Record<string, string>>(() => loadMap("ppm-notif-read"));
+	const [dismissedMap, setDismissedMap] = useState<Record<string, string>>(() => loadMap("ppm-notif-dismissed"));
+	const saveMap = (key: string, map: Record<string, string>) => {
+		try {
+			localStorage.setItem(key, JSON.stringify(map));
+		} catch {
+			/* storage unavailable */
+		}
+	};
+	const visible = items.filter((n) => dismissedMap[n.id] !== n.sig);
+	const unreadCount = visible.filter((n) => readMap[n.id] !== n.sig).length;
+	const markRead = (n: Notif) => {
+		setReadMap((prev) => {
+			const next = { ...prev, [n.id]: n.sig };
+			saveMap("ppm-notif-read", next);
+			return next;
+		});
+	};
+	const markAllRead = () => {
+		setReadMap((prev) => {
+			const next = { ...prev };
+			for (const n of visible) next[n.id] = n.sig;
+			saveMap("ppm-notif-read", next);
+			return next;
+		});
+	};
+	const dismiss = (n: Notif) => {
+		setDismissedMap((prev) => {
+			const next = { ...prev, [n.id]: n.sig };
+			saveMap("ppm-notif-dismissed", next);
+			return next;
+		});
+	};
+	const clearAll = () => {
+		setDismissedMap((prev) => {
+			const next = { ...prev };
+			for (const n of visible) next[n.id] = n.sig;
+			saveMap("ppm-notif-dismissed", next);
+			return next;
+		});
+	};
 
 	/* Client-side aggregation over the existing endpoints, polled
 	   every 60s. Each source is independent: an error skips that
@@ -327,6 +381,7 @@ export function NotificationsBell() {
 						id: `cert-expired:${c.id}`,
 						severity: "danger",
 						title: t("certExpired"),
+						sig: `${c.id}:${c.expires_on}`,
 						subtitle: domain,
 						to: "/certificates",
 						icon: <IconCertificate size={18} stroke={1.5} />,
@@ -336,6 +391,7 @@ export function NotificationsBell() {
 						id: `cert-expiring:${c.id}`,
 						severity: "warning",
 						title: t("certExpiringSoon"),
+						sig: `${c.id}:${c.expires_on}`,
 						subtitle: `${domain} · ${days} ${t("daysLeft")}`,
 						to: "/certificates",
 						icon: <IconCertificate size={18} stroke={1.5} />,
@@ -352,6 +408,7 @@ export function NotificationsBell() {
 					id: "panel-domain",
 					severity: "danger",
 					title: t("panelDomainIssue"),
+					sig: `${pd.domain ?? ""}:${pd.status}`,
 					subtitle: pd.domain ?? pd.error ?? undefined,
 					to: "/settings",
 					icon: <IconAlertTriangle size={18} stroke={1.5} />,
@@ -363,12 +420,15 @@ export function NotificationsBell() {
 		try {
 			const entries = await auditRes.list();
 			const since = Math.floor(Date.now() / 1000) - 86_400;
-			const count = entries.filter((e) => e.action === "login_2fa_failed" && e.created_at >= since).length;
+			const failed = entries.filter((e) => e.action === "login_2fa_failed" && e.created_at >= since);
+			const count = failed.length;
+			const latest = failed.reduce((m, e) => Math.max(m, e.created_at), 0);
 			if (count > 0) {
 				out.push({
 					id: "failed-logins",
 					severity: "warning",
 					title: t("failedLogins"),
+					sig: `${count}:${latest}`,
 					badge: String(count),
 					to: "/audit-log",
 					icon: <IconAlertTriangle size={18} stroke={1.5} />,
@@ -403,22 +463,55 @@ export function NotificationsBell() {
 				}
 			>
 				<IconBell size={20} stroke={1.5} className="size-5 opacity-100" />
-				{items.length > 0 && (
+				{unreadCount > 0 && (
 					<span className="absolute -end-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-foreground">
-						{items.length}
+						{unreadCount}
 					</span>
 				)}
 			</MenuTrigger>
 			<MenuPopup align="end" className="w-[384px] max-w-[92vw]" data-lenis-prevent>
-				<div className="px-2 pb-1 pt-1.5 text-[13px] font-semibold">{t("notifications")}</div>
-				{items.length === 0 ? (
+				<div className="flex items-center justify-between px-2 pb-1 pt-1.5">
+					<span className="text-[13px] font-semibold">{t("notifications")}</span>
+					{visible.length > 0 && (
+						<span className="flex items-center gap-1">
+							<button
+								type="button"
+								className="flex size-7 items-center justify-center rounded-[9px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+								title={t("markAllRead")}
+								aria-label={t("markAllRead")}
+								onClick={(e) => {
+									e.stopPropagation();
+									markAllRead();
+								}}
+							>
+								<IconCheck size={16} stroke={1.5} />
+							</button>
+							<button
+								type="button"
+								className="flex size-7 items-center justify-center rounded-[9px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+								title={t("clearAll")}
+								aria-label={t("clearAll")}
+								onClick={(e) => {
+									e.stopPropagation();
+									clearAll();
+								}}
+							>
+								<IconTrash size={16} stroke={1.5} />
+							</button>
+						</span>
+					)}
+				</div>
+				{visible.length === 0 ? (
 					<div className="px-3 py-6 text-center text-[13px] text-muted-foreground">{t("noNotifications")}</div>
 				) : (
-					items.map((n) => (
+					visible.map((n) => (
 						<MenuItem
 							key={n.id}
-							className="items-start gap-[9px] py-2"
-							onClick={() => navigate(n.to)}
+							className={`items-start gap-[9px] py-2 ${readMap[n.id] === n.sig ? "opacity-55" : ""}`}
+							onClick={() => {
+								markRead(n);
+								navigate(n.to);
+							}}
 						>
 							<span className={n.severity === "danger" ? "mt-px shrink-0 text-destructive" : "mt-px shrink-0 text-warning-foreground"}>
 								{n.icon}
@@ -438,6 +531,18 @@ export function NotificationsBell() {
 									</span>
 								)}
 							</span>
+							<button
+								type="button"
+								className="mt-px flex size-6 shrink-0 items-center justify-center rounded-[9px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+								title={t("dismiss")}
+								aria-label={t("dismiss")}
+								onClick={(e) => {
+									e.stopPropagation();
+									dismiss(n);
+								}}
+							>
+								<IconX size={14} stroke={1.5} />
+							</button>
 						</MenuItem>
 					))
 				)}

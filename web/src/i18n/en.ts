@@ -259,4 +259,7 @@ export const en: Dict = {
 	certExpired: "Certificate expired",
 	panelDomainIssue: "Panel domain issue",
 	failedLogins: "Failed login attempts",
+	markAllRead: "Mark all read",
+	clearAll: "Clear all",
+	dismiss: "Dismiss",
 } as unknown as Dict;
