@@ -43,6 +43,7 @@ import { api, ApiError, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
 import { AppBackground } from "./components/AppBackground";
 import { Button } from "./components/primitives";
+import { NotificationsBell, SearchPalette } from "./components/HeaderExtras";
 import { FullPageSpinner, GitHubButton, LangSwitch, PageSpinner, ThemeSwitch } from "./components/ui";
 import { localeMeta, useLocale } from "./context/LocaleContext";
 import { LoginPage, SetupPage } from "./pages/Auth";
@@ -218,6 +219,9 @@ function Shell({
 			],
 		},
 	];
+	/* Flat page list for the global search palette — same NAV structure,
+	   single source, localized labels included. */
+	const searchPages = groups.flatMap((g) => g.items.map((i) => ({ to: i.to, label: i.label, icon: i.icon })));
 	/* Breadcrumb for the top bar, derived from the same NAV structure
 	   (single source — no duplicated strings): the dashboard carries no
 	   group, every other page shows group › page. */
@@ -302,6 +306,8 @@ function Shell({
 						</Breadcrumb>
 					)}
 					<div className="ms-auto flex items-center gap-[9px]">
+						<SearchPalette pages={searchPages} />
+						<NotificationsBell />
 						<LangSwitch />
 						<ThemeSwitch />
 						<GitHubButton />

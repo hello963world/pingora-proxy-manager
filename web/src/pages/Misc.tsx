@@ -36,6 +36,7 @@ import {
 } from "../components/primitives";
 import { EmptyState, ErrorState, PageHeader, Spinner } from "../components/ui";
 import { LOCALES, localeMeta, useLocale, type Lang } from "../context/LocaleContext";
+import { sfx } from "../lib/sfx";
 import { useToast } from "../context/ToastContext";
 
 const auditRes = resource<AuditLogEntry>("audit-log");
@@ -938,6 +939,14 @@ function PanelDomainSection() {
 export function SettingsPage() {
 	const { t, lang, setLang } = useLocale();
 	const toast = useToast();
+	/* UI sounds are a local browser preference (localStorage), NOT a
+	   server setting: this state never enters the settings payload. */
+	const [sfxOn, setSfxOn] = useState<boolean>(() => sfx.enabled());
+	const toggleSfx = (on: boolean) => {
+		sfx.setEnabled(on);
+		setSfxOn(on);
+		if (on) sfx.play("success");
+	};
 	const [data, setData] = useState<SettingsData>({});
 	const [state, setState] = useState<"loading" | "error" | "ready">("loading");
 	const [serverError, setServerError] = useState("");
@@ -1082,6 +1091,15 @@ export function SettingsPage() {
 							</FrameFooter>
 						</Frame>
 					</form>
+					{/* Local preferences: kept outside the server-backed form
+					    above — this frame never submits to /api/settings. */}
+					<Frame>
+						<FramePanel>
+							<SettingRow title={t("soundEffects")}>
+								<Switch checked={sfxOn} onChange={toggleSfx} />
+							</SettingRow>
+						</FramePanel>
+					</Frame>
 					<PanelDomainSection />
 				</div>
 			</div>

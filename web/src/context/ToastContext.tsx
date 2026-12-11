@@ -1,7 +1,16 @@
 import { createContext, useContext, type ReactNode } from "react";
 import { ToastProvider as CossToastProvider, toastManager } from "@/components/ui/toast";
+import { sfx } from "@/lib/sfx";
 
 type ToastKind = "success" | "error";
+
+/** The single toast emit path for the whole panel: every toast also
+    plays its UI sound here (success blip / error buzz), so individual
+    pages never wire sounds themselves. */
+const pushToast = (kind: ToastKind, text: string) => {
+	sfx.play(kind === "success" ? "success" : "error");
+	toastManager.add({ title: text, type: kind, timeout: 3600 });
+};
 
 /**
  * Adapter over the real coss Toast system (provider + toastManager
@@ -9,16 +18,12 @@ type ToastKind = "success" | "error";
  * long-standing useToast().push(kind, text) call sites are unchanged.
  */
 const ToastCtx = createContext<{ push: (kind: ToastKind, text: string) => void }>({
-	push: (kind, text) => {
-		toastManager.add({ title: text, type: kind, timeout: 3600 });
-	},
+	push: pushToast,
 });
 
 export function ToastProvider({ children }: { children: ReactNode }) {
 	return (
-		<ToastCtx.Provider
-			value={{ push: (kind, text) => toastManager.add({ title: text, type: kind, timeout: 3600 }) }}
-		>
+		<ToastCtx.Provider value={{ push: pushToast }}>
 			<CossToastProvider timeout={3600}>{children}</CossToastProvider>
 		</ToastCtx.Provider>
 	);

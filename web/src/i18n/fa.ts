@@ -247,6 +247,16 @@ export const fa = {
 	containerMemory: 'حافظهٔ کانتینر',
 	range5m: '۵ دقیقهٔ اخیر',
 	range10m: '۱۰ دقیقهٔ اخیر',
+	pages: 'صفحات',
+	searchPlaceholder: 'جستجو در هاست‌ها، گواهی‌ها و صفحات…',
+	noResults: 'نتیجه‌ای یافت نشد',
+	notifications: 'اعلان‌ها',
+	noNotifications: 'اعلان تازه‌ای نیست',
+	soundEffects: 'جلوه‌های صوتی',
+	certExpiringSoon: 'گواهی در آستانهٔ انقضا',
+	certExpired: 'گواهی منقضی شده',
+	panelDomainIssue: 'مسئله در دامنهٔ پنل',
+	failedLogins: 'تلاش ناموفق برای ورود',
 };
 
 export type Dict = typeof fa;

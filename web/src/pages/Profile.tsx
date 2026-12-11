@@ -1,5 +1,6 @@
 import { IconCheck, IconCopy, IconShieldCheck, IconUserCircle } from "@tabler/icons-react";
 import { useCallback, useEffect, useState } from "react";
+import { sfx } from "../lib/sfx";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge as CossBadge } from "@/components/ui/badge";
 import { Card, CardPanel } from "@/components/ui/card";
@@ -22,6 +23,7 @@ function notifyMeChanged() {
 async function copyText(text: string): Promise<boolean> {
 	try {
 		await navigator.clipboard.writeText(text);
+		sfx.play("copy");
 		return true;
 	} catch {
 		try {

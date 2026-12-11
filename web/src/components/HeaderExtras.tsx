@@ -1,0 +1,438 @@
+import {
+	IconAccessPoint,
+	IconAlertTriangle,
+	IconBell,
+	IconCertificate,
+	IconFileText,
+	IconRoute,
+	IconSearch,
+} from "@tabler/icons-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
+import { buttonVariants } from "@/components/ui/button";
+import { Dialog, DialogPopup } from "@/components/ui/dialog";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
+import { cn } from "@/lib/utils";
+import { api, resource } from "../api/client";
+import type { AuditLogEntry, Certificate, DeadHost, ProxyHost, RedirectionHost, Stream } from "../api/types";
+import { useLocale } from "../context/LocaleContext";
+
+/* Same 36px square box as the rest of the header control family
+   (controlBoxClass in components/ui.tsx — kept in sync by hand). */
+const controlBoxClass = "size-9 shrink-0 self-center rounded-[9px] p-0 sm:size-9";
+
+const proxyRes = resource<ProxyHost>("proxy-hosts");
+const redirectRes = resource<RedirectionHost>("redirection-hosts");
+const deadRes = resource<DeadHost>("dead-hosts");
+const streamRes = resource<Stream>("streams");
+const certRes = resource<Certificate>("certificates");
+const auditRes = resource<AuditLogEntry>("audit-log");
+
+/** Whole calendar days from today until `iso` (negative = already past). */
+function daysUntil(iso: string): number {
+	const now = new Date();
+	const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+	const d = new Date(iso);
+	const startExpiry = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+	return Math.round((startExpiry - startToday) / 86_400_000);
+}
+
+/* ================= Global search palette ================= */
+
+export interface SearchPage {
+	to: string;
+	label: string;
+	icon: ReactNode;
+}
+
+interface SearchResult {
+	key: string;
+	label: string;
+	hint?: string;
+	ltr?: boolean;
+	to: string;
+	icon: ReactNode;
+}
+
+interface SearchGroup {
+	title: string;
+	items: SearchResult[];
+}
+
+const GROUP_CAP = 8;
+
+export function SearchPalette({ pages }: { pages: SearchPage[] }) {
+	const { t } = useLocale();
+	const navigate = useNavigate();
+	const [open, setOpen] = useState(false);
+	const [query, setQuery] = useState("");
+	const [loading, setLoading] = useState(false);
+	const [active, setActive] = useState(0);
+	const [data, setData] = useState<{
+		proxy: ProxyHost[];
+		redirect: RedirectionHost[];
+		dead: DeadHost[];
+		streams: Stream[];
+		certs: Certificate[];
+	}>({ proxy: [], redirect: [], dead: [], streams: [], certs: [] });
+	const inputRef = useRef<HTMLInputElement>(null);
+	const listRef = useRef<HTMLDivElement>(null);
+
+	/* Ctrl/Cmd+K opens the palette from anywhere in the shell (this
+	   component is only mounted inside the shell, never on auth). */
+	useEffect(() => {
+		const onKey = (e: KeyboardEvent) => {
+			if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+				e.preventDefault();
+				setOpen(true);
+			}
+		};
+		window.addEventListener("keydown", onKey);
+		return () => window.removeEventListener("keydown", onKey);
+	}, []);
+
+	/* Entity lists are fetched fresh every time the palette opens —
+	   they are small, and this keeps results current without any
+	   background polling. A failed source degrades to an empty
+	   group instead of breaking the palette. */
+	useEffect(() => {
+		if (!open) return;
+		setQuery("");
+		setActive(0);
+		setLoading(true);
+		requestAnimationFrame(() => inputRef.current?.focus());
+		let cancelled = false;
+		Promise.allSettled([proxyRes.list(), redirectRes.list(), deadRes.list(), streamRes.list(), certRes.list()]).then(
+			([proxy, redirect, dead, streams, certs]) => {
+				if (cancelled) return;
+				setData({
+					proxy: proxy.status === "fulfilled" ? proxy.value : [],
+					redirect: redirect.status === "fulfilled" ? redirect.value : [],
+					dead: dead.status === "fulfilled" ? dead.value : [],
+					streams: streams.status === "fulfilled" ? streams.value : [],
+					certs: certs.status === "fulfilled" ? certs.value : [],
+				});
+				setLoading(false);
+			},
+		);
+		return () => {
+			cancelled = true;
+		};
+	}, [open ]);
+
+	const groups = useMemo<SearchGroup[]>(() => {
+		const q = query.trim().toLowerCase();
+		const hit = (s: string) => q === "" || s.toLowerCase().includes(q);
+		const out: SearchGroup[] = [];
+		const pageItems: SearchResult[] = pages
+			.filter((p) => hit(p.label))
+			.map((p) => ({ key: `page:${p.to}`, label: p.label, to: p.to, icon: p.icon }));
+		if (pageItems.length) out.push({ title: t("pages"), items: pageItems });
+		if (q === "") return out;
+		const hostGroup = (
+			title: string,
+			hosts: { id: number; domain_names: string[] }[],
+			kind: string,
+			to: string,
+			icon: ReactNode,
+			hintOf?: (id: number) => string | undefined,
+		) => {
+			const items: SearchResult[] = [];
+			for (const h of hosts) {
+				for (const d of h.domain_names ?? []) {
+					if (hit(d)) items.push({ key: `${kind}:${h.id}:${d}`, label: d, hint: hintOf?.(h.id), ltr: true, to, icon });
+				}
+			}
+			if (items.length) out.push({ title, items: items.slice(0, GROUP_CAP) });
+		};
+		const proxyById = new Map(data.proxy.map((h) => [h.id, h]));
+		const redirectById = new Map(data.redirect.map((h) => [h.id, h]));
+		hostGroup(t("proxyHosts"), data.proxy, "proxy", "/hosts/proxy", <IconRoute size={16} />, (id) => {
+			const h = proxyById.get(id);
+			return h ? `${h.forward_scheme}://${h.forward_host}:${h.forward_port}` : undefined;
+		});
+		hostGroup(t("redirectionHosts"), data.redirect, "redirect", "/hosts/redirection", <IconRoute size={16} />, (id) => {
+			const h = redirectById.get(id);
+			return h ? h.forward_domain_name : undefined;
+		});
+		hostGroup(t("deadHosts"), data.dead, "dead", "/hosts/404", <IconFileText size={16} />);
+		const streamItems: SearchResult[] = data.streams
+			.filter((s) => hit(String(s.incoming_port)) || hit(s.forwarding_host))
+			.map((s) => ({
+				key: `stream:${s.id}`,
+				label: `:${s.incoming_port}`,
+				hint: `${s.forwarding_host}:${s.forwarding_port}`,
+				ltr: true,
+				to: "/hosts/streams",
+				icon: <IconAccessPoint size={16} />,
+			}));
+		if (streamItems.length) out.push({ title: t("streams"), items: streamItems.slice(0, GROUP_CAP) });
+		const certItems: SearchResult[] = [];
+		for (const c of data.certs) {
+			for (const d of c.domain_names ?? []) {
+				if (hit(d))
+					certItems.push({
+						key: `cert:${c.id}:${d}`,
+						label: d,
+						hint: c.nice_name !== d ? c.nice_name : undefined,
+						ltr: true,
+						to: "/certificates",
+						icon: <IconCertificate size={16} />,
+					});
+			}
+		}
+		if (certItems.length) out.push({ title: t("certificates"), items: certItems.slice(0, GROUP_CAP) });
+		return out;
+	}, [query, pages, data, t]);
+
+	const flat = useMemo(() => groups.flatMap((g) => g.items), [groups]);
+
+	useEffect(() => {
+		setActive(0);
+	}, [query]);
+
+	useEffect(() => {
+		listRef.current
+			?.querySelector(`[data-search-idx="${active}"]`)
+			?.scrollIntoView({ block: "nearest" });
+	}, [active]);
+
+	const activate = useCallback(
+		(r: SearchResult | undefined) => {
+			if (!r) return;
+			setOpen(false);
+			navigate(r.to);
+		},
+		[navigate],
+	);
+
+	const onKeyDown = (e: ReactKeyboardEvent) => {
+		if (e.key === "ArrowDown") {
+			e.preventDefault();
+			setActive((a) => (flat.length ? (a + 1) % flat.length : 0));
+		} else if (e.key === "ArrowUp") {
+			e.preventDefault();
+			setActive((a) => (flat.length ? (a - 1 + flat.length) % flat.length : 0));
+		} else if (e.key === "Enter") {
+			e.preventDefault();
+			activate(flat[active]);
+		}
+	};
+
+	let idx = -1;
+	return (
+		<>
+			<button
+				type="button"
+				aria-label={t("search")}
+				title={t("search")}
+				onClick={() => setOpen(true)}
+				className={cn(buttonVariants({ variant: "outline" }), controlBoxClass, "text-icon")}
+			>
+				<IconSearch size={20} stroke={1.5} className="size-5 opacity-100" />
+			</button>
+			<Dialog open={open} onOpenChange={(next) => setOpen(next)}>
+				<DialogPopup showCloseButton={false} className="overflow-hidden p-0 sm:max-w-[560px]">
+					<div className="flex items-center gap-2 border-b px-4">
+						<IconSearch size={18} stroke={1.5} className="shrink-0 text-muted-foreground" />
+						<input
+							ref={inputRef}
+							value={query}
+							onChange={(e) => setQuery(e.target.value)}
+							onKeyDown={onKeyDown}
+							placeholder={t("searchPlaceholder")}
+							aria-label={t("search")}
+							className="h-12 w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+						/>
+					</div>
+					<div ref={listRef} className="max-h-[50vh] overflow-y-auto p-2" data-lenis-prevent>
+						{loading ? (
+							<div className="py-8 text-center text-sm text-muted-foreground">{t("loading")}</div>
+						) : flat.length === 0 ? (
+							<div className="py-8 text-center text-sm text-muted-foreground">{t("noResults")}</div>
+						) : (
+							groups.map((g) => (
+								<div key={g.title}>
+									<div className="px-2 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+										{g.title}
+									</div>
+									{g.items.map((r) => {
+										idx += 1;
+										const myIdx = idx;
+										return (
+											<button
+												key={r.key}
+												type="button"
+												data-search-idx={myIdx}
+												onMouseEnter={() => setActive(myIdx)}
+												onClick={() => activate(r)}
+												className={cn(
+													"flex w-full items-center gap-[9px] rounded-[9px] px-2 py-2 text-start text-sm",
+													myIdx === active && "bg-accent",
+												)}
+											>
+												<span className="shrink-0 text-muted-foreground">{r.icon}</span>
+												<span className="min-w-0 flex-1 truncate" dir={r.ltr ? "ltr" : undefined}>
+													{r.label}
+												</span>
+												{r.hint && (
+													<span className="max-w-[45%] shrink-0 truncate text-xs text-muted-foreground" dir="ltr">
+														{r.hint}
+													</span>
+												)}
+											</button>
+										);
+									})}
+								</div>
+							))
+						)}
+					</div>
+				</DialogPopup>
+			</Dialog>
+		</>
+	);
+}
+
+/* ================= Notifications bell ================= */
+
+interface Notif {
+	id: string;
+	severity: "danger" | "warning";
+	title: string;
+	subtitle?: string;
+	to: string;
+	icon: ReactNode;
+}
+
+export function NotificationsBell() {
+	const { t } = useLocale();
+	const navigate = useNavigate();
+	const [items, setItems] = useState<Notif[]>([]);
+
+	/* Client-side aggregation over the existing endpoints, polled
+	   every 60s. Each source is independent: an error skips that
+	   source silently so one broken endpoint never breaks the panel. */
+	const refresh = useCallback(async () => {
+		const out: Notif[] = [];
+		try {
+			const certs = await certRes.list();
+			for (const c of certs) {
+				if (!c.expires_on) continue;
+				const days = daysUntil(c.expires_on);
+				const domain = c.domain_names?.[0] ?? c.nice_name;
+				if (days < 0) {
+					out.push({
+						id: `cert-expired:${c.id}`,
+						severity: "danger",
+						title: t("certExpired"),
+						subtitle: domain,
+						to: "/certificates",
+						icon: <IconCertificate size={18} stroke={1.5} />,
+					});
+				} else if (days <= 30) {
+					out.push({
+						id: `cert-expiring:${c.id}`,
+						severity: "warning",
+						title: t("certExpiringSoon"),
+						subtitle: `${domain} · ${days} ${t("daysLeft")}`,
+						to: "/certificates",
+						icon: <IconCertificate size={18} stroke={1.5} />,
+					});
+				}
+			}
+		} catch {
+			// source skipped
+		}
+		try {
+			const pd = await api.getPanelDomain();
+			if (pd.status === "failed") {
+				out.push({
+					id: "panel-domain",
+					severity: "danger",
+					title: t("panelDomainIssue"),
+					subtitle: pd.domain ?? pd.error ?? undefined,
+					to: "/settings",
+					icon: <IconAlertTriangle size={18} stroke={1.5} />,
+				});
+			}
+		} catch {
+			// source skipped
+		}
+		try {
+			const entries = await auditRes.list();
+			const since = Math.floor(Date.now() / 1000) - 86_400;
+			const count = entries.filter((e) => e.action === "login_2fa_failed" && e.created_at >= since).length;
+			if (count > 0) {
+				out.push({
+					id: "failed-logins",
+					severity: "warning",
+					title: t("failedLogins"),
+					subtitle: String(count),
+					to: "/audit-log",
+					icon: <IconAlertTriangle size={18} stroke={1.5} />,
+				});
+			}
+		} catch {
+			// source skipped
+		}
+		setItems(out);
+	}, [t]);
+
+	useEffect(() => {
+		void refresh();
+		const id = setInterval(() => void refresh(), 60_000);
+		return () => clearInterval(id);
+	}, [refresh]);
+
+	return (
+		<Menu
+			onOpenChange={(next) => {
+				if (next) void refresh();
+			}}
+		>
+			<MenuTrigger
+				render={
+					<button
+						type="button"
+						className={cn(buttonVariants({ variant: "outline" }), controlBoxClass, "relative text-icon")}
+						aria-label={t("notifications")}
+						title={t("notifications")}
+					/>
+				}
+			>
+				<IconBell size={20} stroke={1.5} className="size-5 opacity-100" />
+				{items.length > 0 && (
+					<span className="absolute -end-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-foreground">
+						{items.length}
+					</span>
+				)}
+			</MenuTrigger>
+			<MenuPopup align="end" className="min-w-[320px] max-w-[min(360px,92vw)]" data-lenis-prevent>
+				<div className="px-2 pb-1 pt-1.5 text-[13px] font-semibold">{t("notifications")}</div>
+				{items.length === 0 ? (
+					<div className="px-3 py-6 text-center text-[13px] text-muted-foreground">{t("noNotifications")}</div>
+				) : (
+					items.map((n) => (
+						<MenuItem
+							key={n.id}
+							className="items-start gap-[9px] py-2"
+							onClick={() => navigate(n.to)}
+						>
+							<span className={n.severity === "danger" ? "mt-px shrink-0 text-destructive" : "mt-px shrink-0 text-warning-foreground"}>
+								{n.icon}
+							</span>
+							<span className="flex min-w-0 flex-col gap-0.5">
+								<span className="text-[13px] font-medium leading-tight">{n.title}</span>
+								{n.subtitle && (
+									<span className="truncate text-xs text-muted-foreground" dir="ltr">
+										{n.subtitle}
+									</span>
+								)}
+							</span>
+						</MenuItem>
+					))
+				)}
+			</MenuPopup>
+		</Menu>
+	);
+}

@@ -106,8 +106,8 @@ type Theme = "light" | "dark";
 
 /**
  * The one 36px square box shared by the whole header/auth control
- * family (LangSwitch trigger, both ThemeSwitch buttons, the GitHub
- * button): fixed size-9, radius 9px, no padding, never stretches to
+ * family (LangSwitch trigger, the ThemeSwitch toggle, the GitHub,
+ * search and bell buttons): fixed size-9, radius 9px, no padding, never stretches to
  * its container (owner order — every control the exact same box).
  * Always composed over the coss outline button variant, which
  * supplies the border + surface treatment.
@@ -115,18 +115,19 @@ type Theme = "light" | "dark";
 const controlBoxClass = "size-9 shrink-0 self-center rounded-[9px] p-0 sm:size-9";
 
 /**
- * Theme switch as two square buttons in the shared control box —
- * the same 36x36 LangSwitch box, not a segmented pill (owner
- * order). The active theme takes the icon-tile tint surface with a
- * foreground icon; the inactive one is a plain muted icon. Both
- * icons render at full opacity in the exact theme tokens
- * (--muted-foreground / --foreground).
+ * Theme switch as ONE square toggle button in the shared control
+ * box (owner order): the icon names the theme a click switches TO —
+ * moon in light theme (click → dark), sun in dark theme (click →
+ * light) — and the aria-label follows the same target. The icon
+ * uses the family icon token (--icon orange, the text-icon class),
+ * like the other header icons.
  */
 export function ThemeSwitch() {
 	const [theme, setTheme] = useState<Theme>(() =>
 		typeof document !== "undefined" && document.documentElement.dataset.theme === "dark" ? "dark" : "light",
 	);
-	const apply = (next: Theme) => {
+	const toggle = () => {
+		const next: Theme = theme === "dark" ? "light" : "dark";
 		setTheme(next);
 		document.documentElement.dataset.theme = next;
 		try {
@@ -135,34 +136,21 @@ export function ThemeSwitch() {
 			// storage unavailable: theme still applies for this session
 		}
 	};
-	const options: { value: Theme; ariaLabel: string; icon: ReactNode }[] = [
-		{ value: "light", ariaLabel: "Light", icon: <IconSun size={20} stroke={1.5} className="size-5 opacity-100" /> },
-		{ value: "dark", ariaLabel: "Dark", icon: <IconMoon size={20} stroke={1.5} className="size-5 opacity-100" /> },
-	];
+	const dark = theme === "dark";
 	return (
-		<div className="flex items-center gap-[9px]" role="group" aria-label="Theme">
-			{options.map((o) => {
-				const active = theme === o.value;
-				return (
-					<button
-						key={o.value}
-						type="button"
-						aria-label={o.ariaLabel}
-						aria-pressed={active}
-						onClick={() => apply(o.value)}
-						className={cn(
-							buttonVariants({ variant: "outline" }),
-							controlBoxClass,
-							active
-								? "bg-icon-tile text-foreground hover:bg-icon-tile"
-								: "text-muted-foreground hover:text-foreground",
-						)}
-					>
-						{o.icon}
-					</button>
-				);
-			})}
-		</div>
+		<button
+			type="button"
+			aria-label={dark ? "Light" : "Dark"}
+			title={dark ? "Light" : "Dark"}
+			onClick={toggle}
+			className={cn(buttonVariants({ variant: "outline" }), controlBoxClass, "text-icon")}
+		>
+			{dark ? (
+				<IconSun size={20} stroke={1.5} className="size-5 opacity-100" />
+			) : (
+				<IconMoon size={20} stroke={1.5} className="size-5 opacity-100" />
+			)}
+		</button>
 	);
 }
 

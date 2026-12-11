@@ -7,6 +7,7 @@ import { AsciiCloud } from "../components/AsciiCloud";
 import { Alert, Button, Input } from "../components/primitives";
 import { GitHubButton, LangSwitch, ThemeSwitch } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
+import { sfx } from "../lib/sfx";
 import { useTheme } from "../hooks/use-theme";
 
 /** Required asterisk inside a coss FieldLabel (primary color, as before). */
@@ -108,9 +109,11 @@ export function LoginPage() {
 				finish(res.token);
 				return;
 			}
+			sfx.play("error");
 			setError(t("loginError"));
 			setSubmitting(false);
 		} catch (err) {
+			sfx.play("error");
 			setError(err instanceof ApiError && err.status === 0 ? t("serverError") : t("loginError"));
 			setSubmitting(false);
 		}
@@ -128,6 +131,7 @@ export function LoginPage() {
 			const res = await api.login2fa(challenge, code.trim());
 			finish(res.token);
 		} catch (err) {
+			sfx.play("error");
 			const msg = err instanceof ApiError ? err.message : "";
 			if (msg === "challenge_expired") {
 				// Challenge is dead: restart from the credentials step.
@@ -243,6 +247,7 @@ export function SetupPage() {
 				}
 			}
 		} catch (err) {
+			sfx.play("error");
 			setError(err instanceof ApiError ? err.message : t("serverError"));
 			setSubmitting(false);
 		}
