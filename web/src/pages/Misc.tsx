@@ -1,3 +1,4 @@
+import { IconFileText, IconHistory, IconSettings } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Badge as CossBadge } from "@/components/ui/badge";
 import { Frame, FrameFooter, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
@@ -6,7 +7,7 @@ import { api, resource } from "../api/client";
 import type { AuditLogEntry, ProxyHost, SettingsData } from "../api/types";
 import { Alert, Button, Input, SelectField, Switch, Textarea } from "../components/primitives";
 import { EmptyState, ErrorState, PageHeader, Spinner } from "../components/ui";
-import { useLocale } from "../context/LocaleContext";
+import { LOCALES, useLocale, type Lang } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
 
 const auditRes = resource<AuditLogEntry>("audit-log");
@@ -51,6 +52,7 @@ export function AuditLogPage() {
 			<PageHeader
 				title={t("auditLog")}
 				description={t("descAuditLog")}
+				icon={<IconHistory size={20} />}
 				actions={
 					<Input
 						className="max-w-[270px]"
@@ -201,7 +203,7 @@ export function LogsPage() {
 
 	return (
 		<div className="ppm-page">
-			<PageHeader title={t("logs")} description={t("descLogs")} />
+			<PageHeader title={t("logs")} description={t("descLogs")} icon={<IconFileText size={20} />} />
 			<div className="ppm-page-body">
 				{/* coss Frame composition: toolbar zone on the frame's muted
 				    header band, the code view inside the framed panel. */}
@@ -298,7 +300,7 @@ export function SettingsPage() {
 	if (state === "loading")
 		return (
 			<div className="ppm-page">
-				<PageHeader title={t("settings")} description={t("descSettings")} />
+				<PageHeader title={t("settings")} description={t("descSettings")} icon={<IconSettings size={20} />} />
 				<div className="ppm-page-body">
 					<Spinner />
 				</div>
@@ -307,7 +309,7 @@ export function SettingsPage() {
 	if (state === "error")
 		return (
 			<div className="ppm-page">
-				<PageHeader title={t("settings")} description={t("descSettings")} />
+				<PageHeader title={t("settings")} description={t("descSettings")} icon={<IconSettings size={20} />} />
 				<div className="ppm-page-body">
 					<ErrorState onRetry={load} />
 				</div>
@@ -315,7 +317,7 @@ export function SettingsPage() {
 		);
 	return (
 		<div className="ppm-page">
-			<PageHeader title={t("settings")} description={t("descSettings")} />
+			<PageHeader title={t("settings")} description={t("descSettings")} icon={<IconSettings size={20} />} />
 			<div className="ppm-page-body">
 				{/* coss framed settings: constrained 768px column, one Frame
 				    per group (header + settings rows), save in the frame footer. */}
@@ -367,11 +369,8 @@ export function SettingsPage() {
 										<SelectField
 											className="w-[180px]"
 											value={lang}
-											onChange={(v) => setLang(v as "fa" | "en")}
-											options={[
-												{ value: "fa", label: "فارسی" },
-												{ value: "en", label: "English" },
-											]}
+											onChange={(v) => setLang(v as Lang)}
+											options={LOCALES.map((l) => ({ value: l.code, label: l.nativeName }))}
 										/>
 									</SettingRow>
 								</div>

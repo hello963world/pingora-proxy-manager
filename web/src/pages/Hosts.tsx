@@ -1,3 +1,4 @@
+import { IconAccessPoint, IconFileText, IconRoute } from "@tabler/icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { resource, type Resource } from "../api/client";
 import type { AccessList, Certificate, DeadHost, ProxyHost, RedirectionHost, Stream } from "../api/types";
@@ -94,6 +95,7 @@ export function ProxyHostsPage() {
 	return (
 		<CrudPage<ProxyHost>
 			title="proxyHosts"
+			icon={<IconRoute size={20} />}
 			description="descProxyHosts"
 			resource={res}
 			columns={columns}
@@ -156,6 +158,7 @@ export function RedirectionHostsPage() {
 	return (
 		<CrudPage<RedirectionHost>
 			title="redirectionHosts"
+			icon={<IconRoute size={20} />}
 			description="descRedirectionHosts"
 			resource={res}
 			columns={columns}
@@ -206,6 +209,7 @@ export function DeadHostsPage() {
 	return (
 		<CrudPage<DeadHost>
 			title="deadHosts"
+			icon={<IconFileText size={20} />}
 			description="descDeadHosts"
 			resource={res}
 			columns={columns}
@@ -250,6 +254,7 @@ export function StreamsPage() {
 	return (
 		<CrudPage<Stream>
 			title="streams"
+			icon={<IconAccessPoint size={20} />}
 			description="descStreams"
 			resource={res}
 			columns={columns}

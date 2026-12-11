@@ -26,6 +26,7 @@ export interface Column<T> {
 interface Props<T extends { id: number }> {
 	title: keyof Dict;
 	description?: keyof Dict;
+	icon?: ReactNode;
 	resource: Resource<T>;
 	columns: Column<T>[];
 	fields: FieldDef[];
@@ -55,6 +56,7 @@ function pageItems(current: number, total: number): (number | "ellipsis")[] {
 export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?: boolean }>({
 	title,
 	description,
+	icon,
 	resource: res,
 	columns,
 	fields,
@@ -167,6 +169,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 			<PageHeader
 				title={t(title)}
 				description={description ? t(description) : undefined}
+				icon={icon}
 				actions={
 					<Button variant="primary" onClick={() => setCreating(true)}>
 						<IconPlus size={18} /> {t("create")}

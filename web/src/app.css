@@ -163,7 +163,7 @@
 	/* Owner radius scale (3-6-9-12): coss components consume --radius-*. */
 	--radius-sm: 3px;
 	--radius-md: 6px;
-	--radius-lg: 6px;
+	--radius-lg: 9px;
 	--radius-xl: 9px;
 	--radius-2xl: 12px;
 	--radius-3xl: 18px;
@@ -327,6 +327,18 @@ html[lang="fa"] {
 	--font-sans: "IRANSans", "IRANSansX", "Inter", "Vazirmatn", system-ui, -apple-system, "Segoe UI", Tahoma, Arial, sans-serif;
 }
 
+html[lang="ar"] {
+	--font-sans: "IRANSans", "Segoe UI", Tahoma, "Inter", system-ui, -apple-system, Arial, sans-serif;
+}
+
+html[lang="zh"] {
+	--font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+
+html[lang="hi"] {
+	--font-sans: "Inter", "Noto Sans Devanagari", "Mangal", sans-serif;
+}
+
 * {
 	box-sizing: border-box;
 	font-family: var(--font-sans);
@@ -358,55 +370,14 @@ body {
    carries no custom CSS — sidebar tokens live above. */
 
 
-/* ---------- Page composition (sticky header + body) ---------- */
+/* ---------- Page composition (PageHeader utilities + body) ----------
+   The PageHeader itself is utility-composed in components/ui.tsx
+   (TeamPlus anatomy); only the page column and body rhythm live here. */
 
 .ppm-page {
 	display: flex;
 	flex-direction: column;
 	min-height: 100%;
-}
-
-.ppm-page-header {
-	position: sticky;
-	top: 0;
-	z-index: 30;
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: 18px;
-	flex-wrap: wrap;
-	padding: 18px 24px;
-	background: var(--background);
-	border-bottom: 1px solid var(--border);
-}
-
-.ppm-page-heading {
-	display: flex;
-	flex-direction: column;
-	gap: 3px;
-	min-width: 0;
-}
-
-.ppm-page-title {
-	margin: 0;
-	font-size: 20px;
-	font-weight: 600;
-	line-height: 1.35;
-}
-
-.ppm-page-desc {
-	margin: 0;
-	font-size: 13px;
-	color: var(--muted-foreground);
-	line-height: 1.5;
-}
-
-.ppm-page-actions {
-	display: flex;
-	align-items: center;
-	gap: 9px;
-	flex-wrap: wrap;
-	margin-inline-start: auto;
 }
 
 .ppm-page-body {
@@ -597,19 +568,14 @@ body {
 	.ppm-dash-grid {
 		grid-template-columns: minmax(0, 1fr);
 	}
-	.ppm-page-header {
-		padding: 18px;
-	}
 	.ppm-page-body {
 		padding: 18px;
 	}
 }
 
-/* Page container on wide screens: 36px padding (header aligns). */
+/* Page container on wide screens: 36px padding (PageHeader aligns
+   via its min-[1280px]:px-9 utilities). */
 @media (min-width: 1280px) {
-	.ppm-page-header {
-		padding-inline: 36px;
-	}
 	.ppm-page-body {
 		padding: 36px;
 	}

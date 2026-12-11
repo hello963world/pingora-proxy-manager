@@ -1,32 +1,48 @@
-import { IconAlertTriangle, IconInbox, IconMoon, IconSun } from "@tabler/icons-react";
-import { useState, type ReactNode } from "react";
+import { IconAlertTriangle, IconCheck, IconChevronDown, IconInbox, IconMoon, IconSun } from "@tabler/icons-react";
+import { useState, type CSSProperties, type ReactNode } from "react";
+import { Avatar, AvatarImage } from "@/components/ui/avatar";
+import { buttonVariants } from "@/components/ui/button";
 import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { Spinner as CossSpinner } from "@/components/ui/spinner";
-import { useLocale } from "../context/LocaleContext";
+import { LOCALES, localeMeta, useLocale } from "../context/LocaleContext";
 import { BadgePill, Button, ConfirmDialog, ModalDialog, Segmented } from "./primitives";
 
 /**
- * Shared coss page header: sticky zone at the top of main with the
- * page title (20/600), a one-line muted description and the primary
- * actions aligned to the end.
+ * Page header with the TeamPlus anatomy: an optional 40px icon tile
+ * (muted, rounded-xl, 20px icon), the page's single h1 (text-2xl,
+ * semibold, tracking-tight) with a muted one-line description under
+ * it, and the actions row at the end. Not sticky — the shell's top
+ * bar (breadcrumb + switches) is the sticky element.
  */
 export function PageHeader({
 	title,
 	description,
 	actions,
+	icon,
 }: {
 	title: string;
 	description?: string;
 	actions?: ReactNode;
+	icon?: ReactNode;
 }) {
 	return (
-		<header className="ppm-page-header">
-			<div className="ppm-page-heading">
-				<h1 className="ppm-page-title">{title}</h1>
-				{description && <p className="ppm-page-desc">{description}</p>}
+		<header className="flex flex-wrap items-center justify-between gap-4 px-6 pt-6 max-[900px]:px-[18px] min-[1280px]:px-9">
+			<div className="flex min-w-0 items-center gap-3">
+				{icon && (
+					<span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-muted text-foreground">
+						{icon}
+					</span>
+				)}
+				<div className="flex min-w-0 flex-col gap-0.5">
+					<h1 className="truncate text-2xl font-semibold tracking-tight" title={title}>
+						{title}
+					</h1>
+					{description && <p className="truncate text-sm text-muted-foreground">{description}</p>}
+				</div>
 			</div>
-			{actions && <div className="ppm-page-actions">{actions}</div>}
+			{actions && <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div>}
 		</header>
 	);
 }
@@ -88,18 +104,59 @@ export function ThemeSwitch() {
 	);
 }
 
+/**
+ * Circular country flag on the coss Avatar primitive (rounded-full,
+ * overflow-hidden, sized by --avatar-size) — TeamPlus's CountryFlag
+ * approach. Decorative: the surrounding label carries the meaning.
+ * Ladder sizes only: trigger 16, menu rows 18.
+ */
+export function CountryFlag({ iso2, size = 16 }: { iso2: string; size?: 16 | 18 }) {
+	return (
+		<Avatar
+			aria-hidden="true"
+			className="shrink-0 ring-1 ring-border"
+			style={{ "--avatar-size": `${size}px` } as CSSProperties}
+		>
+			<AvatarImage src={`/flags/1x1/${iso2.toLowerCase()}.svg`} alt="" />
+		</Avatar>
+	);
+}
+
+/**
+ * Language switcher on the real coss Menu (TeamPlus pattern): the
+ * trigger is an outline button showing the current locale's flag +
+ * native name + chevron; each row shows its flag + native name, with
+ * a check at the end on the current locale.
+ */
 export function LangSwitch() {
 	const { t, lang, setLang } = useLocale();
+	const current = localeMeta(lang);
 	return (
-		<Segmented
-			ariaLabel={t("language")}
-			value={lang}
-			onChange={setLang}
-			options={[
-				{ value: "fa", label: "فارسی" },
-				{ value: "en", label: "English" },
-			]}
-		/>
+		<Menu>
+			<MenuTrigger
+				render={
+					<button type="button" className={buttonVariants({ variant: "outline" })} aria-label={t("language")} />
+				}
+			>
+				{current && <CountryFlag iso2={current.flag} size={16} />}
+				<span className="hidden sm:inline">{current?.nativeName}</span>
+				<IconChevronDown className="size-4 opacity-64" aria-hidden="true" />
+			</MenuTrigger>
+			<MenuPopup align="end" className="w-(--anchor-width) min-w-[168px]">
+				{LOCALES.map((item) => (
+					<MenuItem
+						key={item.code}
+						onClick={() => {
+							if (item.code !== lang) setLang(item.code);
+						}}
+					>
+						<CountryFlag iso2={item.flag} size={18} />
+						<span>{item.nativeName}</span>
+						{item.code === lang && <IconCheck className="ms-auto size-4" aria-hidden="true" />}
+					</MenuItem>
+				))}
+			</MenuPopup>
+		</Menu>
 	);
 }
 

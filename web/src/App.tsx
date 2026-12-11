@@ -13,6 +13,13 @@ import {
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import {
+	Breadcrumb,
+	BreadcrumbItem,
+	BreadcrumbList,
+	BreadcrumbPage,
+	BreadcrumbSeparator,
+} from "@/components/ui/breadcrumb";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import {
 	Sidebar,
@@ -35,7 +42,7 @@ import { api, ApiError, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
 import { Button } from "./components/primitives";
 import { LangSwitch, Spinner, ThemeSwitch } from "./components/ui";
-import { useLocale } from "./context/LocaleContext";
+import { localeMeta, useLocale } from "./context/LocaleContext";
 import { LoginPage, SetupPage } from "./pages/Auth";
 import { DashboardPage } from "./pages/Dashboard";
 import { AccessListsPage, CertificatesPage, UsersPage } from "./pages/Manage";
@@ -99,7 +106,7 @@ function Layout({ children }: { children: ReactNode }) {
 	}, []);
 	return (
 		<SidebarProvider style={{ "--sidebar-width": "15rem" } as CSSProperties}>
-			<Shell me={me} version={version} side={lang === "fa" ? "right" : "left"}>
+			<Shell me={me} version={version} side={localeMeta(lang)?.dir === "rtl" ? "right" : "left"}>
 				{children}
 			</Shell>
 		</SidebarProvider>
@@ -108,11 +115,12 @@ function Layout({ children }: { children: ReactNode }) {
 
 /**
  * App shell on the real coss Sidebar: brand in SidebarHeader, grouped
- * navigation in SidebarContent, language/theme switches and the user
- * card in SidebarFooter, pages inside SidebarInset. On mobile the
- * shipped Sidebar renders itself as a Sheet; the bar below (visible
- * only under the coss mobile breakpoint, 800px) carries its trigger.
- * In RTL the sidebar sits at the inline start (right) via side="right".
+ * navigation in SidebarContent, the user card in SidebarFooter, pages
+ * inside SidebarInset under a TeamPlus-style sticky top bar
+ * (SidebarTrigger + Breadcrumb + language/theme switches at the end).
+ * On mobile the shipped Sidebar renders itself as a Sheet and the top
+ * bar carries its trigger. In RTL the sidebar sits at the inline
+ * start (right) via side="right".
  */
 function Shell({
 	me,
@@ -167,6 +175,16 @@ function Shell({
 			],
 		},
 	];
+	/* Breadcrumb for the top bar, derived from the same NAV structure
+	   (single source — no duplicated strings): the dashboard carries no
+	   group, every other page shows group › page. */
+	const crumb = (() => {
+		for (const g of groups) {
+			const item = g.items.find((i) => i.to === location.pathname);
+			if (item) return { group: item.to === "/" ? null : g.label, label: item.label };
+		}
+		return null;
+	})();
 	return (
 		<>
 			<Sidebar side={side}>
@@ -199,8 +217,6 @@ function Shell({
 				</SidebarContent>
 				<SidebarSeparator />
 				<SidebarFooter>
-					<LangSwitch />
-					<ThemeSwitch />
 					<div className="flex items-center gap-[9px] px-[9px] py-[6px]">
 						<Avatar className="size-[30px]">
 							<AvatarFallback className="bg-[image:var(--brand-gradient)] font-bold text-primary-foreground">
@@ -220,11 +236,28 @@ function Shell({
 				</SidebarFooter>
 			</Sidebar>
 			<SidebarInset>
-				<div className="flex items-center gap-[9px] border-b px-[18px] py-[9px] min-[800px]:hidden">
-					<SidebarTrigger />
-					<img src="/logo.svg" alt="" width="24" height="24" className="size-6 shrink-0 rounded-[6px]" />
-					<span className="truncate text-sm font-semibold">{t("appName")}</span>
-				</div>
+				<header className="sticky top-0 z-40 flex h-14 shrink-0 items-center gap-2 border-b bg-background px-3 sm:px-4">
+					<SidebarTrigger className="min-[800px]:hidden" />
+					{crumb && (
+						<Breadcrumb className="min-w-0 max-sm:hidden">
+							<BreadcrumbList className="flex-nowrap">
+								{crumb.group && (
+									<>
+										<BreadcrumbItem className="shrink-0">{crumb.group}</BreadcrumbItem>
+										<BreadcrumbSeparator />
+									</>
+								)}
+								<BreadcrumbItem className="min-w-0">
+									<BreadcrumbPage className="truncate">{crumb.label}</BreadcrumbPage>
+								</BreadcrumbItem>
+							</BreadcrumbList>
+						</Breadcrumb>
+					)}
+					<div className="ms-auto flex items-center gap-2">
+						<LangSwitch />
+						<ThemeSwitch />
+					</div>
+				</header>
 				{children}
 			</SidebarInset>
 		</>

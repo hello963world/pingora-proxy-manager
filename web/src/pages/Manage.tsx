@@ -1,4 +1,4 @@
-import { IconCertificate, IconDownload, IconKey, IconRefresh, IconShieldCheck, IconWorldWww } from "@tabler/icons-react";
+import { IconCertificate, IconDownload, IconKey, IconListCheck, IconRefresh, IconShieldCheck, IconUsers, IconWorldWww } from "@tabler/icons-react";
 import { useMemo, type ReactNode } from "react";
 import { Badge as CossBadge, type BadgeProps } from "@/components/ui/badge";
 import { ApiError, resource, type Resource } from "../api/client";
@@ -133,6 +133,7 @@ export function CertificatesPage() {
 	return (
 		<CrudPage<Certificate>
 			title="certificates"
+			icon={<IconCertificate size={20} />}
 			description="descCertificates"
 			resource={certRes}
 			columns={columns}
@@ -193,6 +194,7 @@ export function AccessListsPage() {
 	return (
 		<CrudPage<AccessList>
 			title="accessLists"
+			icon={<IconListCheck size={20} />}
 			description="descAccessLists"
 			resource={accessRes}
 			columns={columns}
@@ -270,6 +272,7 @@ export function UsersPage() {
 	return (
 		<CrudPage<User>
 			title="users"
+			icon={<IconUsers size={20} />}
 			description="descUsers"
 			resource={wrapped}
 			columns={columns}

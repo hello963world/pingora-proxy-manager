@@ -4,6 +4,7 @@ import {
 	IconAlertTriangle,
 	IconArrowsShuffle,
 	IconCertificate,
+	IconDashboard,
 	IconServer,
 	IconUsers,
 	IconWorld,
@@ -159,7 +160,7 @@ export function DashboardPage() {
 	if (state === "loading")
 		return (
 			<div className="ppm-page">
-				<PageHeader title={t("dashboard")} description={t("descDashboard")} />
+				<PageHeader title={t("dashboard")} description={t("descDashboard")} icon={<IconDashboard size={20} />} />
 				<div className="ppm-page-body">
 					<DashboardSkeleton />
 				</div>
@@ -168,7 +169,7 @@ export function DashboardPage() {
 	if (state === "error" || !data)
 		return (
 			<div className="ppm-page">
-				<PageHeader title={t("dashboard")} description={t("descDashboard")} />
+				<PageHeader title={t("dashboard")} description={t("descDashboard")} icon={<IconDashboard size={20} />} />
 				<div className="ppm-page-body">
 					<ErrorState onRetry={load} />
 				</div>
@@ -232,7 +233,7 @@ export function DashboardPage() {
 	const overviewEmpty = hostRows.every((r) => !r.value);
 	return (
 		<div className="ppm-page">
-			<PageHeader title={t("dashboard")} description={t("descDashboard")} />
+			<PageHeader title={t("dashboard")} description={t("descDashboard")} icon={<IconDashboard size={20} />} />
 			<div className="ppm-page-body">
 				<div className="ppm-stat-grid">
 					{stats.map((c) => (
