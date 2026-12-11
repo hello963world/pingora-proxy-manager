@@ -1,0 +1,47 @@
+---
+import Panel from "../panel/Panel";
+---
+
+<!doctype html>
+<html lang="fa" dir="rtl" data-theme="light">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+		<style>
+			/* Boot paint: match the app background before the island's
+			   stylesheet arrives, so there is no flash of unstyled
+			   content. Colors mirror the cf design tokens
+			   (--cf-bg light #fbfbfb / dark #1d1d1d). */
+			html {
+				background: #fbfbfb;
+				color-scheme: light;
+			}
+			html[data-theme="dark"] {
+				background: #1d1d1d;
+				color-scheme: dark;
+			}
+			body {
+				margin: 0;
+			}
+		</style>
+		<script is:inline>
+			(function () {
+				try {
+					var stored = localStorage.getItem("ppm_theme");
+					var theme = stored || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+					document.documentElement.dataset.theme = theme;
+					var lang = localStorage.getItem("ppm_lang");
+					if (lang) {
+						document.documentElement.lang = lang;
+						document.documentElement.dir = lang === "fa" || lang === "ar" ? "rtl" : "ltr";
+					}
+				} catch (e) {}
+			})();
+		</script>
+		<title>Pingora Proxy Manager</title>
+	</head>
+	<body>
+		<Panel client:only="react" />
+	</body>
+</html>
