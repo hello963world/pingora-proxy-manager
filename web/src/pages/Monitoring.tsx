@@ -137,7 +137,19 @@ const PAD_T = 12;
 const PAD_B = 24;
 const Y_TICKS = [0, 25, 50, 75, 100];
 
-function AreaChart({ points, intl }: { points: SeriesPoint[]; intl: string }) {
+function AreaChart({
+	points,
+	intl,
+	windowEnd,
+	windowSec,
+}: {
+	points: SeriesPoint[];
+	intl: string;
+	/** Live mode: anchor the x-domain to [windowEnd - windowSec, windowEnd]
+	    so the series visibly scrolls as time passes. */
+	windowEnd?: number;
+	windowSec?: number;
+}) {
 	const wrapRef = useRef<HTMLDivElement>(null);
 	const [width, setWidth] = useState(0);
 	const [hover, setHover] = useState<number | null>(null);
@@ -159,21 +171,31 @@ function AreaChart({ points, intl }: { points: SeriesPoint[]; intl: string }) {
 		const plotH = CHART_H - PAD_T - PAD_B;
 		let tMin = points[0].t;
 		let tMax = points[points.length - 1].t;
+		let pts = points;
+		if (windowEnd != null && windowSec != null) {
+			const wMin = windowEnd - windowSec;
+			const inWindow = points.filter((p) => p.t >= wMin && p.t <= windowEnd);
+			if (inWindow.length >= 2) {
+				tMin = wMin;
+				tMax = windowEnd;
+				pts = inWindow;
+			}
+		}
 		if (tMax <= tMin) {
 			tMin -= 30;
 			tMax += 30;
 		}
 		const x = (t: number) => PAD_L + ((t - tMin) / (tMax - tMin)) * plotW;
 		const y = (v: number) => PAD_T + (1 - clampPercent(v) / 100) * plotH;
-		const xs = points.map((p) => x(p.t));
-		const line = points
+		const xs = pts.map((p) => x(p.t));
+		const line = pts
 			.map((p, i) => `${i === 0 ? "M" : "L"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`)
 			.join(" ");
 		const bottom = PAD_T + plotH;
 		const area = `${line} L${xs[xs.length - 1].toFixed(1)},${bottom} L${xs[0].toFixed(1)},${bottom} Z`;
 		const xTicks = Array.from({ length: 5 }, (_, i) => tMin + ((tMax - tMin) * i) / 4);
-		return { plotW, plotH, x, y, xs, line, area, xTicks, span: tMax - tMin, bottom };
-	}, [width, points]);
+		return { plotW, plotH, x, y, xs, pts, line, area, xTicks, span: tMax - tMin, bottom };
+	}, [width, points, windowEnd, windowSec]);
 
 	const pctFmt = (v: number, digits = 0) => formatPercent(v, intl, digits);
 	const timeFmt = useMemo(
@@ -211,7 +233,7 @@ function AreaChart({ points, intl }: { points: SeriesPoint[]; intl: string }) {
 		setHover(best);
 	};
 
-	const hoverPoint = hover != null && geom ? points[hover] : null;
+	const hoverPoint = hover != null && geom ? geom.pts[hover] : null;
 	const hoverX = hover != null && geom ? geom.xs[hover] : 0;
 
 	return (
@@ -350,12 +372,16 @@ function ChartCard({
 	latestText,
 	loading,
 	intl,
+	windowEnd,
+	windowSec,
 }: {
 	title: string;
 	series: SeriesPoint[];
 	latestText?: string;
 	loading: boolean;
 	intl: string;
+	windowEnd?: number;
+	windowSec?: number;
 }) {
 	return (
 		<Card>
@@ -371,7 +397,7 @@ function ChartCard({
 				) : series.length < 2 ? (
 					<ChartEmpty />
 				) : (
-					<AreaChart points={series} intl={intl} />
+					<AreaChart points={series} intl={intl} windowEnd={windowEnd} windowSec={windowSec} />
 				)}
 			</CardPanel>
 		</Card>
@@ -389,6 +415,21 @@ export function MonitoringPage() {
 	const [range, setRange] = useState<RangeKey>("30");
 	const [live, setLive] = useState(false);
 	const [history, setHistory] = useState<SystemHistoryPoint[] | null>(null);
+	/* Ticking clock while Live is on: anchors the charts' x-domain to
+	   [now - range, now] so the series visibly scrolls, and drives the
+	   seconds clock next to the Live button. */
+	const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+	useEffect(() => {
+		if (!live) return;
+		setNow(Math.floor(Date.now() / 1000));
+		const id = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
+		return () => window.clearInterval(id);
+	}, [live]);
+	const rangeSec = ({ "5": 300, "10": 600, "30": 1800, "180": 10800, "1440": 86400 })[range];
+	const clockFmt = useMemo(
+		() => new Intl.DateTimeFormat(intl, { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+		[intl],
+	);
 
 	/* Live tiles: poll /api/system every 10s, pause while hidden, keep
 	   the last good payload on error (same discipline as the dashboard). */
@@ -477,6 +518,11 @@ export function MonitoringPage() {
 				icon={<IconGauge size={20} />}
 				actions={
 					<div className="flex items-center gap-2">
+						{live && (
+							<span className="text-xs text-muted-foreground tabular-nums" dir="ltr">
+								{clockFmt.format(new Date(now * 1000))}
+							</span>
+						)}
 						<Button
 							variant={live ? "primary" : "default"}
 							size="sm"
@@ -593,6 +639,8 @@ export function MonitoringPage() {
 						latestText={lastText(hostCpuSeries)}
 						loading={history === null}
 						intl={intl}
+						windowEnd={live ? now : undefined}
+						windowSec={rangeSec}
 					/>
 					<ChartCard
 						title={t("hostMemory")}
@@ -600,6 +648,8 @@ export function MonitoringPage() {
 						latestText={lastText(hostMemSeries)}
 						loading={history === null}
 						intl={intl}
+						windowEnd={live ? now : undefined}
+						windowSec={rangeSec}
 					/>
 					<ChartCard
 						title={t("containerCpu")}
@@ -607,6 +657,8 @@ export function MonitoringPage() {
 						latestText={lastText(contCpuSeries)}
 						loading={history === null}
 						intl={intl}
+						windowEnd={live ? now : undefined}
+						windowSec={rangeSec}
 					/>
 					<ChartCard
 						title={t("containerMemory")}
@@ -614,6 +666,8 @@ export function MonitoringPage() {
 						latestText={lastText(contMemSeries)}
 						loading={history === null}
 						intl={intl}
+						windowEnd={live ? now : undefined}
+						windowSec={rangeSec}
 					/>
 				</div>
 			</div>
