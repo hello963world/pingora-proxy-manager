@@ -1,12 +1,41 @@
-import { IconAlertTriangle, IconLoader2, IconMoon, IconSun } from "@tabler/icons-react";
+import { IconAlertTriangle, IconInbox, IconLoader2, IconMoon, IconSun } from "@tabler/icons-react";
 import { useState, type ReactNode } from "react";
 import { useLocale } from "../context/LocaleContext";
 import { BadgePill, Button, ConfirmDialog, ModalDialog, Segmented } from "./primitives";
 
+/**
+ * Shared coss page header: sticky zone at the top of main with the
+ * page title (20/600), a one-line muted description and the primary
+ * actions aligned to the end.
+ */
+export function PageHeader({
+	title,
+	description,
+	actions,
+}: {
+	title: string;
+	description?: string;
+	actions?: ReactNode;
+}) {
+	return (
+		<header className="ppm-page-header">
+			<div className="ppm-page-heading">
+				<h1 className="ppm-page-title">{title}</h1>
+				{description && <p className="ppm-page-desc">{description}</p>}
+			</div>
+			{actions && <div className="ppm-page-actions">{actions}</div>}
+		</header>
+	);
+}
+
 export function Spinner() {
+	const { t } = useLocale();
 	return (
 		<div className="ppm-state">
-			<IconLoader2 className="ppm-spin" size={36} stroke={1.5} />
+			<div className="ppm-state-icon">
+				<IconLoader2 className="ppm-spin" size={18} stroke={1.5} />
+			</div>
+			<div className="ppm-state-desc">{t("loading")}</div>
 		</div>
 	);
 }
@@ -31,12 +60,15 @@ export function EmptyArt() {
 	);
 }
 
-export function EmptyState({ text }: { text?: string }) {
+export function EmptyState({ text, description }: { text?: string; description?: string }) {
 	const { t } = useLocale();
 	return (
 		<div className="ppm-state">
-			<EmptyArt />
-			<div>{text ?? t("empty")}</div>
+			<div className="ppm-state-icon">
+				<IconInbox size={18} stroke={1.5} />
+			</div>
+			<div className="ppm-state-title">{text ?? t("empty")}</div>
+			{description && <div className="ppm-state-desc">{description}</div>}
 		</div>
 	);
 }
@@ -88,11 +120,15 @@ export function ErrorState({ onRetry }: { onRetry: () => void }) {
 	const { t } = useLocale();
 	return (
 		<div className="ppm-state">
-			<IconAlertTriangle size={36} stroke={1.5} />
-			<div>{t("errorLoad")}</div>
-			<Button variant="outline-danger" size="sm" onClick={onRetry}>
-				{t("retry")}
-			</Button>
+			<div className="ppm-state-icon ppm-state-icon-danger">
+				<IconAlertTriangle size={18} stroke={1.5} />
+			</div>
+			<div className="ppm-state-title">{t("errorLoad")}</div>
+			<div className="ppm-actions">
+				<Button variant="outline-danger" size="sm" onClick={onRetry}>
+					{t("retry")}
+				</Button>
+			</div>
 		</div>
 	);
 }

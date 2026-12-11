@@ -13,6 +13,7 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { api, ApiError, getToken, setToken } from "./api/client";
+import type { User } from "./api/types";
 import { Button } from "./components/primitives";
 import { LangSwitch, Spinner, ThemeSwitch } from "./components/ui";
 import { useLocale } from "./context/LocaleContext";
@@ -67,37 +68,91 @@ function NavItem({ to, icon, label }: { to: string; icon: ReactNode; label: stri
 function Layout({ children }: { children: ReactNode }) {
 	const { t } = useLocale();
 	const navigate = useNavigate();
+	const [me, setMe] = useState<User | null>(null);
+	const [version, setVersion] = useState("");
+	useEffect(() => {
+		api.me().then(setMe).catch(() => {});
+		api
+			.dashboard()
+			.then((d) => setVersion(d.version ?? ""))
+			.catch(() => {});
+	}, []);
 	const logout = () => {
 		setToken(null);
 		navigate("/login", { replace: true });
 	};
+	const groups: { label: string; items: { to: string; icon: ReactNode; label: string }[] }[] = [
+		{
+			label: t("navOverview"),
+			items: [{ to: "/", icon: <IconDashboard size={16} />, label: t("dashboard") }],
+		},
+		{
+			label: t("navHosts"),
+			items: [
+				{ to: "/hosts/proxy", icon: <IconRoute size={16} />, label: t("proxyHosts") },
+				{ to: "/hosts/redirection", icon: <IconRoute size={16} />, label: t("redirectionHosts") },
+				{ to: "/hosts/404", icon: <IconFileText size={16} />, label: t("deadHosts") },
+				{ to: "/hosts/streams", icon: <IconAccessPoint size={16} />, label: t("streams") },
+			],
+		},
+		{
+			label: t("navSecurity"),
+			items: [
+				{ to: "/certificates", icon: <IconCertificate size={16} />, label: t("certificates") },
+				{ to: "/access", icon: <IconListCheck size={16} />, label: t("accessLists") },
+			],
+		},
+		{
+			label: t("navSystem"),
+			items: [
+				{ to: "/users", icon: <IconUsers size={16} />, label: t("users") },
+				{ to: "/audit-log", icon: <IconHistory size={16} />, label: t("auditLog") },
+				{ to: "/logs", icon: <IconFileText size={16} />, label: t("logs") },
+				{ to: "/settings", icon: <IconSettings size={16} />, label: t("settings") },
+			],
+		},
+	];
 	return (
 		<div className="ppm-shell">
 			<aside className="ppm-sidebar">
 				<div className="ppm-brand">
-					<img className="ppm-logo" src="/logo.svg" alt="" width="36" height="36" />
-					<span>{t("appName")}</span>
+					<img className="ppm-logo" src="/logo.svg" alt="" width="30" height="30" />
+					<div className="ppm-brand-text">
+						<span className="ppm-brand-name">{t("appName")}</span>
+						{version && (
+							<span className="ppm-brand-version">
+								{t("version")} <span dir="ltr">{version}</span>
+							</span>
+						)}
+					</div>
 				</div>
 				<nav className="ppm-nav">
-					<NavItem to="/" icon={<IconDashboard size={21} />} label={t("dashboard")} />
-					<NavItem to="/hosts/proxy" icon={<IconRoute size={21} />} label={t("proxyHosts")} />
-					<NavItem to="/hosts/redirection" icon={<IconRoute size={21} />} label={t("redirectionHosts")} />
-					<NavItem to="/hosts/404" icon={<IconFileText size={21} />} label={t("deadHosts")} />
-					<NavItem to="/hosts/streams" icon={<IconAccessPoint size={21} />} label={t("streams")} />
-					<NavItem to="/certificates" icon={<IconCertificate size={21} />} label={t("certificates")} />
-					<NavItem to="/access" icon={<IconListCheck size={21} />} label={t("accessLists")} />
-					<NavItem to="/users" icon={<IconUsers size={21} />} label={t("users")} />
-					<NavItem to="/audit-log" icon={<IconHistory size={21} />} label={t("auditLog")} />
-					<NavItem to="/logs" icon={<IconFileText size={21} />} label={t("logs")} />
-					<NavItem to="/settings" icon={<IconSettings size={21} />} label={t("settings")} />
+					{groups.map((g) => (
+						<div key={g.label} className="ppm-nav-group">
+							<div className="ppm-nav-label">{g.label}</div>
+							{g.items.map((item) => (
+								<NavItem key={item.to} to={item.to} icon={item.icon} label={item.label} />
+							))}
+						</div>
+					))}
 				</nav>
 				<div className="ppm-sidebar-foot">
 					<LangSwitch />
 					<ThemeSwitch />
-					<Button variant="ghost-danger" className="w-full" onClick={logout}>
-						<IconLogout size={18} /> {t("logout")}
-					</Button>
-					<div className="ppm-owner">© 2026 Pingora Proxy Manager</div>
+					<div className="ppm-user-card">
+						<div className="ppm-avatar" aria-hidden="true">
+							{(me?.name ?? "—").trim().charAt(0).toUpperCase()}
+						</div>
+						<div className="ppm-user-meta">
+							<span className="ppm-user-name">{me?.name ?? "—"}</span>
+							<span className="ppm-user-email" dir="ltr">
+								{me?.email ?? ""}
+							</span>
+						</div>
+						<Button variant="ghost-danger" iconOnly title={t("logout")} aria-label={t("logout")} onClick={logout}>
+							<IconLogout size={16} />
+						</Button>
+					</div>
 				</div>
 			</aside>
 			<main className="ppm-main">{children}</main>
@@ -108,16 +163,18 @@ function Layout({ children }: { children: ReactNode }) {
 function NotFoundPage() {
 	const { t } = useLocale();
 	return (
-		<div className="ppm-state ppm-notfound">
-			<img className="ppm-logo-lg" src="/logo.svg" alt="" width="54" height="54" />
+		<div className="ppm-state">
+			<img className="ppm-auth-logo" src="/logo.svg" alt="" width="36" height="36" />
 			<div className="ppm-notfound-code" dir="ltr">
 				404
 			</div>
-			<h2 className="m-0 text-lg font-semibold text-foreground">{t("notFoundTitle")}</h2>
-			<p className="text-muted-foreground">{t("notFoundBody")}</p>
-			<Button variant="primary" render={<Link to="/" />}>
-				{t("backHome")}
-			</Button>
+			<div className="ppm-state-title">{t("notFoundTitle")}</div>
+			<div className="ppm-state-desc">{t("notFoundBody")}</div>
+			<div className="ppm-actions">
+				<Button variant="primary" render={<Link to="/" />}>
+					{t("backHome")}
+				</Button>
+			</div>
 		</div>
 	);
 }

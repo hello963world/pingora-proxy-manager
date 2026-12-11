@@ -56,6 +56,7 @@ export function CertificatesPage() {
 	return (
 		<CrudPage<Certificate>
 			title="certificates"
+			description="descCertificates"
 			resource={certRes}
 			columns={columns}
 			fields={fields}
@@ -100,6 +101,7 @@ export function AccessListsPage() {
 	return (
 		<CrudPage<AccessList>
 			title="accessLists"
+			description="descAccessLists"
 			resource={accessRes}
 			columns={columns}
 			fields={fields}
@@ -152,6 +154,7 @@ export function UsersPage() {
 	return (
 		<CrudPage<User>
 			title="users"
+			description="descUsers"
 			resource={wrapped}
 			columns={columns}
 			fields={fields}

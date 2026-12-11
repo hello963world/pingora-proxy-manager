@@ -12,9 +12,9 @@ function AuthShell({ title, children }: { title: string; children: React.ReactNo
 			<div className="card ppm-auth-card">
 				<div className="card-body">
 					<div className="ppm-auth-head">
-						<img className="ppm-logo-lg" src="/logo.svg" alt="" width="54" height="54" />
+						<img className="ppm-auth-logo" src="/logo.svg" alt="" width="36" height="36" />
 						<h2 className="ppm-auth-title">{title}</h2>
-						<div className="text-muted-foreground">{t("appName")}</div>
+						<div className="ppm-auth-subtitle">{t("appName")}</div>
 					</div>
 					{children}
 					<div className="ppm-auth-switches">

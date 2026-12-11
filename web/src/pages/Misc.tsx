@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, resource } from "../api/client";
 import type { AuditLogEntry, ProxyHost, SettingsData } from "../api/types";
 import { Alert, Button, FieldLabel, Input, SelectField, Switch, Textarea } from "../components/primitives";
-import { EmptyState, ErrorState, Spinner } from "../components/ui";
+import { EmptyState, ErrorState, PageHeader, Spinner } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
 
@@ -34,47 +34,54 @@ export function AuditLogPage() {
 		);
 	}, [rows, filter]);
 	return (
-		<div className="card">
-			<div className="card-header ppm-list-head">
-				<h3 className="card-title">{t("auditLog")}</h3>
-				<Input
-					className="max-w-[270px]"
-					type="search"
-					placeholder={t("filter")}
-					value={filter}
-					onChange={(e) => setFilter(e.target.value)}
-				/>
-			</div>
-			{state === "loading" ? (
-				<Spinner />
-			) : state === "error" ? (
-				<ErrorState onRetry={load} />
-			) : filtered.length === 0 ? (
-				<EmptyState />
-			) : (
-				<div className="table-responsive">
-					<table className="table table-vcenter card-table">
-						<thead>
-							<tr>
-								<th>{t("user")}</th>
-								<th>{t("action")}</th>
-								<th>{t("object")}</th>
-								<th>{t("time")}</th>
-							</tr>
-						</thead>
-						<tbody>
-							{filtered.map((r) => (
-								<tr key={r.id}>
-									<td>{r.user_name ?? r.user_id}</td>
-									<td dir="ltr">{r.action}</td>
-									<td dir="ltr">{`${r.object_type}${r.object_id ? ` #${r.object_id}` : ""}`}</td>
-									<td dir="ltr">{new Date(r.created_on).toLocaleString()}</td>
-								</tr>
-							))}
-						</tbody>
-					</table>
+		<div className="ppm-page">
+			<PageHeader
+				title={t("auditLog")}
+				description={t("descAuditLog")}
+				actions={
+					<Input
+						className="max-w-[270px]"
+						type="search"
+						placeholder={t("filter")}
+						value={filter}
+						onChange={(e) => setFilter(e.target.value)}
+					/>
+				}
+			/>
+			<div className="ppm-page-body">
+				<div className="card">
+					{state === "loading" ? (
+						<Spinner />
+					) : state === "error" ? (
+						<ErrorState onRetry={load} />
+					) : filtered.length === 0 ? (
+						<EmptyState description={t("emptyHint")} />
+					) : (
+						<div className="table-responsive">
+							<table className="table table-vcenter">
+								<thead>
+									<tr>
+										<th>{t("user")}</th>
+										<th>{t("action")}</th>
+										<th>{t("object")}</th>
+										<th>{t("time")}</th>
+									</tr>
+								</thead>
+								<tbody>
+									{filtered.map((r) => (
+										<tr key={r.id}>
+											<td>{r.user_name ?? r.user_id}</td>
+											<td dir="ltr">{r.action}</td>
+											<td dir="ltr">{`${r.object_type}${r.object_id ? ` #${r.object_id}` : ""}`}</td>
+											<td dir="ltr">{new Date(r.created_on).toLocaleString()}</td>
+										</tr>
+									))}
+								</tbody>
+							</table>
+						</div>
+					)}
 				</div>
-			)}
+			</div>
 		</div>
 	);
 }
@@ -122,40 +129,47 @@ export function LogsPage() {
 	}, [lines, query]);
 
 	return (
-		<div className="card">
-			<div className="card-header ppm-list-head">
-				<h3 className="card-title">{t("logs")}</h3>
-				<div className="ppm-list-tools">
-					<SelectField
-						className="min-w-[180px]"
-						value={source}
-						onChange={setSource}
-						options={[
-							{ value: "global", label: t("globalLog") },
-							...hosts.map((h) => ({ value: String(h.id), label: h.domain_names[0] ?? `#${h.id}` })),
-						]}
-					/>
-					<Input
-						className="min-w-[180px]"
-						type="search"
-						placeholder={t("search")}
-						value={query}
-						onChange={(e) => setQuery(e.target.value)}
-					/>
-					<span className="ppm-nowrap">
-						<Switch checked={auto} onChange={setAuto} label={t("autoRefresh")} />
-					</span>
+		<div className="ppm-page">
+			<PageHeader
+				title={t("logs")}
+				description={t("descLogs")}
+				actions={
+					<div className="ppm-list-tools">
+						<SelectField
+							className="min-w-[180px]"
+							value={source}
+							onChange={setSource}
+							options={[
+								{ value: "global", label: t("globalLog") },
+								...hosts.map((h) => ({ value: String(h.id), label: h.domain_names[0] ?? `#${h.id}` })),
+							]}
+						/>
+						<Input
+							className="min-w-[180px]"
+							type="search"
+							placeholder={t("search")}
+							value={query}
+							onChange={(e) => setQuery(e.target.value)}
+						/>
+						<span className="ppm-nowrap">
+							<Switch checked={auto} onChange={setAuto} label={t("autoRefresh")} />
+						</span>
+					</div>
+				}
+			/>
+			<div className="ppm-page-body">
+				<div className="card">
+					{state === "loading" ? (
+						<Spinner />
+					) : shown.length === 0 ? (
+						<EmptyState text={t("noLogs")} />
+					) : (
+						<pre className="ppm-log" dir="ltr">
+							{shown.join("\n")}
+						</pre>
+					)}
 				</div>
 			</div>
-			{state === "loading" ? (
-				<Spinner />
-			) : shown.length === 0 ? (
-				<EmptyState text={t("noLogs")} />
-			) : (
-				<pre className="ppm-log" dir="ltr">
-					{shown.join("\n")}
-				</pre>
-			)}
 		</div>
 	);
 }
@@ -191,16 +205,36 @@ export function SettingsPage() {
 		}
 		setSubmitting(false);
 	};
-	if (state === "loading") return <Spinner />;
-	if (state === "error") return <ErrorState onRetry={load} />;
-	return (
-		<div className="card">
-			<div className="card-header">
-				<h3 className="card-title">{t("settings")}</h3>
+	if (state === "loading")
+		return (
+			<div className="ppm-page">
+				<PageHeader title={t("settings")} description={t("descSettings")} />
+				<div className="ppm-page-body">
+					<Spinner />
+				</div>
 			</div>
-			<form onSubmit={submit}>
-				<div className="card-body ppm-form-grid">
-					{serverError && <Alert>{serverError}</Alert>}
+		);
+	if (state === "error")
+		return (
+			<div className="ppm-page">
+				<PageHeader title={t("settings")} description={t("descSettings")} />
+				<div className="ppm-page-body">
+					<ErrorState onRetry={load} />
+				</div>
+			</div>
+		);
+	return (
+		<div className="ppm-page">
+			<PageHeader title={t("settings")} description={t("descSettings")} />
+			<div className="ppm-page-body">
+				<div className="card">
+					<form onSubmit={submit}>
+						<div className="card-body ppm-form-grid">
+							{serverError && (
+								<div className="ppm-field-wide">
+									<Alert>{serverError}</Alert>
+								</div>
+							)}
 					<div className="ppm-field">
 						<FieldLabel>{t("defaultHost")}</FieldLabel>
 						<SelectField
@@ -224,7 +258,7 @@ export function SettingsPage() {
 						</div>
 					)}
 					{data.default_host === "custom" && (
-						<div className="ppm-field">
+						<div className="ppm-field ppm-field-wide">
 							<FieldLabel>{t("advancedConfig")}</FieldLabel>
 							<Textarea
 								rows={4}
@@ -262,13 +296,15 @@ export function SettingsPage() {
 							]}
 						/>
 					</div>
+						</div>
+						<div className="card-footer ppm-actions">
+							<Button type="submit" variant="primary" disabled={submitting}>
+								{submitting ? t("loading") : t("save")}
+							</Button>
+						</div>
+					</form>
 				</div>
-				<div className="card-footer ppm-actions">
-					<Button type="submit" variant="primary" disabled={submitting}>
-						{submitting ? t("loading") : t("save")}
-					</Button>
-				</div>
-			</form>
+			</div>
 		</div>
 	);
 }

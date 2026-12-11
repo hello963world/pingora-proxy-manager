@@ -5,7 +5,7 @@ import { useLocale, type Dict } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
 import { EntityForm, type FieldDef } from "./Form";
 import { Button, Input } from "./primitives";
-import { ConfirmDelete, EmptyState, ErrorState, Spinner } from "./ui";
+import { ConfirmDelete, EmptyState, ErrorState, PageHeader, Spinner } from "./ui";
 
 export interface Column<T> {
 	label: keyof Dict;
@@ -14,6 +14,7 @@ export interface Column<T> {
 
 interface Props<T extends { id: number }> {
 	title: keyof Dict;
+	description?: keyof Dict;
 	resource: Resource<T>;
 	columns: Column<T>[];
 	fields: FieldDef[];
@@ -25,6 +26,7 @@ interface Props<T extends { id: number }> {
 
 export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?: boolean }>({
 	title,
+	description,
 	resource: res,
 	columns,
 	fields,
@@ -98,33 +100,38 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 	};
 
 	return (
-		<div className="card">
-			<div className="card-header ppm-list-head">
-				<h3 className="card-title">{t(title)}</h3>
-				<div className="ppm-list-tools">
-					{searchText && (
-						<Input
-							className="min-w-[180px]"
-							type="search"
-							placeholder={t("search")}
-							value={query}
-							onChange={(e) => setQuery(e.target.value)}
-						/>
-					)}
-					<Button variant="primary" onClick={() => setCreating(true)}>
-						<IconPlus size={18} /> {t("create")}
-					</Button>
-				</div>
-			</div>
-			{state === "loading" ? (
-				<Spinner />
-			) : state === "error" ? (
-				<ErrorState onRetry={load} />
-			) : filtered.length === 0 ? (
-				<EmptyState />
-			) : (
+		<div className="ppm-page">
+			<PageHeader
+				title={t(title)}
+				description={description ? t(description) : undefined}
+				actions={
+					<>
+						{searchText && (
+							<Input
+								className="min-w-[180px]"
+								type="search"
+								placeholder={t("search")}
+								value={query}
+								onChange={(e) => setQuery(e.target.value)}
+							/>
+						)}
+						<Button variant="primary" onClick={() => setCreating(true)}>
+							<IconPlus size={18} /> {t("create")}
+						</Button>
+					</>
+				}
+			/>
+			<div className="ppm-page-body">
+				<div className="card">
+					{state === "loading" ? (
+						<Spinner />
+					) : state === "error" ? (
+						<ErrorState onRetry={load} />
+					) : filtered.length === 0 ? (
+						<EmptyState description={t("emptyHint")} />
+					) : (
 				<div className="table-responsive">
-					<table className="table table-vcenter card-table">
+					<table className="table table-vcenter">
 						<thead>
 							<tr>
 								{columns.map((c) => (
@@ -159,8 +166,10 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 							))}
 						</tbody>
 					</table>
+					</div>
+					)}
 				</div>
-			)}
+			</div>
 			{(creating || editing) && (
 				<EntityForm
 					title={editing ? t("edit") : t("create")}

@@ -177,7 +177,7 @@
 	--font-mono: "Geist Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 	--radius: 6px;
 	--radius-lg: 9px;
-	--sidebar-w: 252px;
+	--sidebar-w: 240px;
 	--control-h: 36px;
 	--control-h-sm: 30px;
 }
@@ -214,8 +214,7 @@ a {
 .card {
 	background: var(--surface);
 	border: 1px solid var(--border);
-	border-radius: var(--radius-lg);
-	box-shadow: var(--shadow-sm);
+	border-radius: 12px;
 	overflow: hidden;
 }
 
@@ -231,9 +230,17 @@ a {
 
 .card-title {
 	margin: 0;
-	font-size: 14.5px;
+	font-size: 14px;
 	font-weight: 600;
 	line-height: 1.4;
+}
+
+.card-desc {
+	margin: 3px 0 0;
+	font-size: 12.5px;
+	font-weight: 400;
+	color: var(--muted-foreground);
+	line-height: 1.5;
 }
 
 .card-body {
@@ -261,12 +268,19 @@ a {
 .table th {
 	padding: 9px 12px;
 	text-align: start;
-	font-size: 12px;
+	font-size: 11.5px;
 	font-weight: 500;
 	color: var(--muted-foreground);
 	border-bottom: 1px solid var(--border);
 	white-space: nowrap;
 	background: var(--surface);
+}
+
+/* Uppercase + tracking only for Latin headers: letter-spacing
+   would disconnect joined Persian letters. */
+html[lang="en"] .table th {
+	text-transform: uppercase;
+	letter-spacing: 0.06em;
 }
 
 .table td {
@@ -305,7 +319,7 @@ a {
 	display: flex;
 	flex-direction: column;
 	gap: 18px;
-	padding: 18px 12px;
+	padding: 12px;
 	border-inline-end: 1px solid var(--border);
 	background: var(--surface);
 	position: sticky;
@@ -318,44 +332,71 @@ a {
 	display: flex;
 	align-items: center;
 	gap: 9px;
-	padding: 3px 9px;
-	font-weight: 600;
-	font-size: 15px;
-	line-height: 1.35;
+	padding: 6px 9px;
 }
 
 .ppm-logo {
-	width: 36px;
-	height: 36px;
+	width: 30px;
+	height: 30px;
 	flex: 0 0 auto;
-	border-radius: var(--radius-lg);
+	border-radius: 9px;
 }
 
-.ppm-logo-lg {
-	width: 54px;
-	height: 54px;
-	border-radius: 12px;
+.ppm-brand-text {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	line-height: 1.35;
+}
+
+.ppm-brand-name {
+	font-size: 14px;
+	font-weight: 600;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.ppm-brand-version {
+	font-size: 12px;
+	color: var(--muted-foreground);
 }
 
 .ppm-nav {
 	display: flex;
 	flex-direction: column;
-	gap: 3px;
+	gap: 18px;
 	flex: 1;
 }
 
+.ppm-nav-group {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.ppm-nav-label {
+	padding: 0 9px 3px;
+	font-size: 11px;
+	font-weight: 500;
+	color: var(--muted-foreground);
+}
+
 .ppm-nav-item {
-	position: relative;
 	display: flex;
 	align-items: center;
 	gap: 9px;
-	padding: 9px 12px;
+	padding: 6px 9px;
 	border-radius: var(--radius);
 	color: var(--muted-foreground);
-	font-size: 13.5px;
+	font-size: 13px;
 	font-weight: 500;
 	text-decoration: none;
 	transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.ppm-nav-item svg {
+	flex: 0 0 auto;
 }
 
 .ppm-nav-item:hover {
@@ -370,17 +411,6 @@ a {
 	font-weight: 600;
 }
 
-.ppm-nav-item.active::before {
-	content: "";
-	position: absolute;
-	inset-inline-start: -12px;
-	top: 6px;
-	bottom: 6px;
-	width: 3px;
-	border-radius: 3px;
-	background: var(--brand-gradient);
-}
-
 .ppm-sidebar-foot {
 	display: flex;
 	flex-direction: column;
@@ -389,20 +419,119 @@ a {
 	border-top: 1px solid var(--border);
 }
 
-.ppm-owner {
-	text-align: center;
+.ppm-user-card {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	padding: 6px 9px;
+}
+
+.ppm-avatar {
+	width: 30px;
+	height: 30px;
+	flex: 0 0 auto;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	border-radius: 9px;
+	background: var(--brand-gradient);
+	color: var(--primary-foreground);
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.ppm-user-meta {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	flex: 1;
+	line-height: 1.35;
+}
+
+.ppm-user-name {
+	font-size: 13px;
+	font-weight: 500;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.ppm-user-email {
 	font-size: 12px;
 	color: var(--muted-foreground);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 
 .ppm-main {
 	flex: 1;
 	min-width: 0;
-	padding: 18px;
+	display: flex;
+	flex-direction: column;
+	background: var(--background);
+}
+
+.ppm-main > .ppm-state {
+	flex: 1;
+}
+
+/* ---------- Page composition (sticky header + body) ---------- */
+
+.ppm-page {
+	display: flex;
+	flex-direction: column;
+	min-height: 100%;
+}
+
+.ppm-page-header {
+	position: sticky;
+	top: 0;
+	z-index: 30;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 18px;
+	flex-wrap: wrap;
+	padding: 18px 24px;
+	background: var(--background);
+	border-bottom: 1px solid var(--border);
+}
+
+.ppm-page-heading {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	min-width: 0;
+}
+
+.ppm-page-title {
+	margin: 0;
+	font-size: 20px;
+	font-weight: 600;
+	line-height: 1.35;
+}
+
+.ppm-page-desc {
+	margin: 0;
+	font-size: 13px;
+	color: var(--muted-foreground);
+	line-height: 1.5;
+}
+
+.ppm-page-actions {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	flex-wrap: wrap;
+	margin-inline-start: auto;
+}
+
+.ppm-page-body {
 	display: flex;
 	flex-direction: column;
 	gap: 18px;
-	background: var(--background);
+	padding: 24px;
 }
 
 /* ---------- States (loading / empty / error) ---------- */
@@ -412,11 +541,44 @@ a {
 	flex-direction: column;
 	align-items: center;
 	justify-content: center;
-	gap: 12px;
+	gap: 9px;
 	padding: 36px 18px;
 	text-align: center;
+}
+
+.ppm-state-icon {
+	width: 36px;
+	height: 36px;
+	flex: 0 0 auto;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	border-radius: 9px;
+	background: var(--surface-muted);
 	color: var(--muted-foreground);
-	font-size: 13.5px;
+}
+
+.ppm-state-icon-danger {
+	background: var(--destructive-bg);
+	color: var(--destructive-text);
+}
+
+.ppm-state-title {
+	font-size: 14px;
+	font-weight: 600;
+	color: var(--foreground);
+	line-height: 1.4;
+}
+
+.ppm-state-desc {
+	font-size: 13px;
+	color: var(--muted-foreground);
+	line-height: 1.5;
+	max-width: 396px;
+}
+
+.ppm-state .ppm-actions {
+	margin-top: 6px;
 }
 
 .ppm-empty-art {
@@ -443,13 +605,33 @@ a {
 }
 
 .ppm-form-grid {
-	display: flex;
-	flex-direction: column;
-	gap: 12px;
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 18px;
+	align-items: start;
 }
 
 .ppm-field {
 	margin: 0;
+	min-width: 0;
+}
+
+.ppm-field-wide {
+	grid-column: 1 / -1;
+}
+
+/* Composition override for primitive labels inside panel forms:
+   12.5px / 500 per the coss form spec (primitives stay untouched). */
+.ppm-field > label {
+	font-size: 12.5px;
+	font-weight: 500;
+}
+
+.ppm-help {
+	margin-top: 6px;
+	font-size: 12px;
+	color: var(--muted-foreground);
+	line-height: 1.5;
 }
 
 .ppm-subrow {
@@ -466,10 +648,6 @@ a {
 
 .ppm-subrow > button {
 	flex: 0 0 auto;
-}
-
-.ppm-list-head {
-	flex-wrap: wrap;
 }
 
 .ppm-list-tools {
@@ -497,19 +675,25 @@ a {
 	align-items: center;
 	justify-content: center;
 	padding: 18px;
-	background: var(--background);
+	background: var(--surface-muted);
 }
 
 .ppm-auth-card {
 	width: 100%;
-	max-width: 396px;
+	max-width: 360px;
+}
+
+.ppm-auth-logo {
+	width: 36px;
+	height: 36px;
+	border-radius: 9px;
 }
 
 .ppm-auth-head {
 	display: flex;
 	flex-direction: column;
 	align-items: center;
-	gap: 12px;
+	gap: 9px;
 	margin-block-end: 18px;
 	text-align: center;
 }
@@ -519,6 +703,13 @@ a {
 	font-size: 18px;
 	font-weight: 600;
 	line-height: 1.4;
+	text-align: center;
+}
+
+.ppm-auth-subtitle {
+	font-size: 13px;
+	color: var(--muted-foreground);
+	line-height: 1.5;
 	text-align: center;
 }
 
@@ -537,21 +728,24 @@ a {
 
 /* ---------- Dashboard ---------- */
 
-.ppm-dashboard {
-	display: flex;
-	flex-direction: column;
-	gap: 18px;
-}
-
 .ppm-stat-grid {
 	display: grid;
-	grid-template-columns: repeat(3, 1fr);
+	grid-template-columns: repeat(4, minmax(0, 1fr));
 	gap: 18px;
 }
 
 .ppm-stat {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
 	padding: 18px;
-	text-align: center;
+}
+
+.ppm-stat-label {
+	font-size: 12.5px;
+	font-weight: 500;
+	color: var(--muted-foreground);
+	line-height: 1.5;
 }
 
 .ppm-stat-value {
@@ -561,7 +755,47 @@ a {
 	font-variant-numeric: tabular-nums;
 }
 
+.ppm-stat-sub {
+	font-size: 12px;
+	color: var(--muted-foreground);
+	line-height: 1.5;
+}
 
+.ppm-dash-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 18px;
+	align-items: stretch;
+}
+
+.ppm-dash-grid > * {
+	height: 100%;
+}
+
+.ppm-dash-grid > :only-child {
+	grid-column: 1 / -1;
+}
+
+.ppm-mini-table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 13px;
+}
+
+.ppm-mini-table td {
+	padding: 9px 0;
+	border-bottom: 1px solid var(--border);
+}
+
+.ppm-mini-table tr:last-child td {
+	border-bottom: none;
+}
+
+.ppm-mini-table td:last-child {
+	text-align: end;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+}
 
 /* ---------- Logs ---------- */
 
@@ -576,7 +810,7 @@ a {
 	line-height: 1.65;
 	background: var(--code-bg);
 	color: var(--code-text);
-	border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+	border-radius: 0 0 12px 12px;
 	white-space: pre-wrap;
 	word-break: break-all;
 }
@@ -593,10 +827,13 @@ a {
 
 /* ---------- Responsive ---------- */
 
-@media (max-width: 900px) {
+@media (max-width: 1100px) {
 	.ppm-stat-grid {
-		grid-template-columns: repeat(2, 1fr);
+		grid-template-columns: repeat(2, minmax(0, 1fr));
 	}
+}
+
+@media (max-width: 900px) {
 	.ppm-shell {
 		flex-direction: column;
 	}
@@ -608,7 +845,45 @@ a {
 		border-inline-end: none;
 		border-bottom: 1px solid var(--border);
 	}
-	.ppm-nav-item.active::before {
-		inset-inline-start: 0;
+	.ppm-nav {
+		flex-direction: row;
+		flex-wrap: nowrap;
+		overflow-x: auto;
+		gap: 12px;
+		padding-bottom: 3px;
+	}
+	.ppm-nav-group {
+		flex-direction: row;
+		align-items: center;
+		gap: 3px;
+	}
+	.ppm-nav-label {
+		display: none;
+	}
+	.ppm-nav-item {
+		white-space: nowrap;
+	}
+	.ppm-sidebar-foot {
+		flex-direction: row;
+		align-items: center;
+		flex-wrap: wrap;
+	}
+	.ppm-sidebar-foot > * {
+		flex: 1 1 auto;
+	}
+	.ppm-dash-grid {
+		grid-template-columns: minmax(0, 1fr);
+	}
+	.ppm-page-header {
+		padding: 18px;
+	}
+	.ppm-page-body {
+		padding: 18px;
+	}
+}
+
+@media (max-width: 720px) {
+	.ppm-form-grid {
+		grid-template-columns: minmax(0, 1fr);
 	}
 }

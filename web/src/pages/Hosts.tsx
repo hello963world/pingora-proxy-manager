@@ -78,6 +78,7 @@ export function ProxyHostsPage() {
 	return (
 		<CrudPage<ProxyHost>
 			title="proxyHosts"
+			description="descProxyHosts"
 			resource={res}
 			columns={columns}
 			fields={fields}
@@ -139,6 +140,7 @@ export function RedirectionHostsPage() {
 	return (
 		<CrudPage<RedirectionHost>
 			title="redirectionHosts"
+			description="descRedirectionHosts"
 			resource={res}
 			columns={columns}
 			fields={fields}
@@ -185,6 +187,7 @@ export function DeadHostsPage() {
 	return (
 		<CrudPage<DeadHost>
 			title="deadHosts"
+			description="descDeadHosts"
 			resource={res}
 			columns={columns}
 			fields={fields}
@@ -222,6 +225,7 @@ export function StreamsPage() {
 	return (
 		<CrudPage<Stream>
 			title="streams"
+			description="descStreams"
 			resource={res}
 			columns={columns}
 			fields={fields}

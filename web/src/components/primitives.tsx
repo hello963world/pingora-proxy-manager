@@ -63,7 +63,7 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
 			ref={ref}
 			type={type ?? "button"}
 			className={cx(
-				"inline-flex items-center justify-center gap-1.5 border border-border rounded-ppm text-[13.5px] font-medium leading-none whitespace-nowrap cursor-pointer no-underline transition-colors duration-100 select-none",
+				"inline-flex items-center justify-center gap-1.5 border border-border rounded-ppm text-[13.5px] font-medium leading-none whitespace-nowrap cursor-pointer no-underline transition-colors duration-100 select-none [&_svg]:shrink-0 [&_svg]:pointer-events-none",
 				"focus-visible:outline-none focus-visible:border-info focus-visible:shadow-[0_0_0_3px_var(--ring)]",
 				"disabled:opacity-55 disabled:pointer-events-none",
 				size === "sm" ? "h-[30px] px-3 text-[12.5px]" : "h-9 px-[15px]",

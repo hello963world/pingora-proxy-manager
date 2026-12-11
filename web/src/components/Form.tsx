@@ -65,23 +65,23 @@ function FieldInput({
 	if (field.type === "domains") {
 		const text = Array.isArray(value) ? (value as string[]).join("\n") : "";
 		return (
-			<div className="ppm-field">
+			<div className="ppm-field ppm-field-wide">
 				<FieldLabel>{t(field.label)}</FieldLabel>
 				<Textarea
 					rows={3}
 					dir="ltr"
 					value={text}
-					placeholder={t("domainsHint")}
 					invalid={Boolean(invalid)}
 					onChange={(e) => onChange(e.target.value.split("\n").map((s) => s.trim()).filter(Boolean))}
 				/>
+				<div className="ppm-help">{t("domainsHint")}</div>
 				{invalid && <FieldError>{invalid}</FieldError>}
 			</div>
 		);
 	}
 	if (field.type === "textarea") {
 		return (
-			<div className="ppm-field">
+			<div className="ppm-field ppm-field-wide">
 				<FieldLabel>{t(field.label)}</FieldLabel>
 				<Textarea rows={4} dir="ltr" value={String(value ?? "")} invalid={Boolean(invalid)} onChange={(e) => onChange(e.target.value)} />
 				{invalid && <FieldError>{invalid}</FieldError>}
@@ -114,7 +114,7 @@ function FieldInput({
 					? { username: "", password: "" }
 					: { address: "", directive: "allow" };
 		return (
-			<div className="ppm-field">
+			<div className="ppm-field ppm-field-wide">
 				<FieldLabel>{t(field.label)}</FieldLabel>
 				{rows.map((row, i) => (
 					<div key={i} className="ppm-subrow">
@@ -219,9 +219,11 @@ export function EntityForm({
 			<form onSubmit={submit} noValidate>
 				<div className="card-body ppm-form-grid">
 					{serverError && (
-						<Alert>
-							{t("serverError")}: {serverError}
-						</Alert>
+						<div className="ppm-field-wide">
+							<Alert>
+								{t("serverError")}: {serverError}
+							</Alert>
+						</div>
 					)}
 					{fields.map((f) => (
 						<FieldInput
