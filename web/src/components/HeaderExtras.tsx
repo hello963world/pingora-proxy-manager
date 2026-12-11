@@ -300,6 +300,8 @@ interface Notif {
 	severity: "danger" | "warning";
 	title: string;
 	subtitle?: string;
+	/** Count shown as a pill on the SAME line as the title. */
+	badge?: string;
 	to: string;
 	icon: ReactNode;
 }
@@ -367,7 +369,7 @@ export function NotificationsBell() {
 					id: "failed-logins",
 					severity: "warning",
 					title: t("failedLogins"),
-					subtitle: String(count),
+					badge: String(count),
 					to: "/audit-log",
 					icon: <IconAlertTriangle size={18} stroke={1.5} />,
 				});
@@ -407,7 +409,7 @@ export function NotificationsBell() {
 					</span>
 				)}
 			</MenuTrigger>
-			<MenuPopup align="end" className="w-[432px] max-w-[92vw]" data-lenis-prevent>
+			<MenuPopup align="end" className="w-[384px] max-w-[92vw]" data-lenis-prevent>
 				<div className="px-2 pb-1 pt-1.5 text-[13px] font-semibold">{t("notifications")}</div>
 				{items.length === 0 ? (
 					<div className="px-3 py-6 text-center text-[13px] text-muted-foreground">{t("noNotifications")}</div>
@@ -421,8 +423,15 @@ export function NotificationsBell() {
 							<span className={n.severity === "danger" ? "mt-px shrink-0 text-destructive" : "mt-px shrink-0 text-warning-foreground"}>
 								{n.icon}
 							</span>
-							<span className="flex min-w-0 flex-col gap-0.5">
-								<span className="text-[13px] font-medium leading-tight">{n.title}</span>
+							<span className="flex min-w-0 flex-1 flex-col gap-0.5">
+								<span className="flex items-center gap-2">
+									<span className="min-w-0 flex-1 truncate text-[13px] font-medium leading-tight">{n.title}</span>
+									{n.badge && (
+										<span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1.5 text-[11px] font-semibold leading-none text-primary-foreground tabular-nums">
+											{n.badge}
+										</span>
+									)}
+								</span>
 								{n.subtitle && (
 									<span className="truncate text-xs text-muted-foreground" dir="ltr">
 										{n.subtitle}
