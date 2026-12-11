@@ -7,6 +7,9 @@
 #
 #   1. cargo build --release          (Rust binary, local toolchain)
 #   2. npm run build                  (only when web/dist is stale)
+#   2b. precompress                   (.gz/.br siblings for the staged
+#                                      dist text assets; the server
+#                                      negotiates them via Accept-Encoding)
 #   3. crane append                   (layer with binary + dist on top of
 #                                      ubuntu:24.04 -> tarball; base must match host glibc 2.39)
 #   4. python3 config rewrite         (User/Entrypoint/Env/ExposedPorts
@@ -140,6 +143,46 @@ cp /etc/ssl/certs/ca-certificates.crt "$STAGE/etc/ssl/certs/ca-certificates.crt"
 cp "$BINARY" "$STAGE/app/pingora-proxy-manager"
 chmod 755 "$STAGE/app/pingora-proxy-manager"
 cp -r "$WEB_DIR/dist/." "$STAGE/app/frontend/"
+
+# --- 3b. Precompressed variants for the staged frontend ----------------------
+# The server (api.rs static_fallback) serves <file>.br / <file>.gz when
+# the client accepts them, with the original Content-Type. Generate the
+# siblings here, in the staged copy only (web/dist itself stays clean).
+# Robustness rule: a missing compressor warns and skips — never fails
+# the build.
+echo "== precompressing staged frontend assets (.gz/.br) =="
+HAVE_GZIP=0
+command -v gzip >/dev/null 2>&1 && HAVE_GZIP=1
+[ "$HAVE_GZIP" -eq 1 ] || echo "== WARN: gzip not found; .gz variants skipped =="
+BR_TOOL=""
+if command -v brotli >/dev/null 2>&1; then
+  BR_TOOL="brotli"
+elif python3 -c 'import brotli' >/dev/null 2>&1; then
+  BR_TOOL="python"
+else
+  echo "== WARN: no brotli (binary or python3 module); .br variants skipped =="
+fi
+br_python() {
+  python3 -c '
+import brotli, sys
+src = sys.argv[1]
+with open(src, "rb") as fh:
+    data = fh.read()
+with open(src + ".br", "wb") as fh:
+    fh.write(brotli.compress(data, quality=11))
+' "$1"
+}
+find "$STAGE/app/frontend" -type f \
+     \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' \) -print0 \
+  | while IFS= read -r -d '' f; do
+      if [ "$HAVE_GZIP" -eq 1 ]; then
+        gzip -9 -kf "$f" || echo "== WARN: gzip failed for $f =="
+      fi
+      case "$BR_TOOL" in
+        brotli) brotli -k -q 11 -f "$f" || echo "== WARN: brotli failed for $f ==" ;;
+        python) br_python "$f" || echo "== WARN: python brotli failed for $f ==" ;;
+      esac
+    done
 
 # File capability for binding 80/443 as uid 10001 (see header note).
 if command -v setcap >/dev/null 2>&1 \

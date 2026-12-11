@@ -11,7 +11,7 @@ import {
 	IconSettings,
 	IconUsers,
 } from "@tabler/icons-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { api, ApiError, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
 import { useLocale } from "./context/LocaleContext";
@@ -19,12 +19,51 @@ import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "./route
 import { Button, LangSwitch, Spinner, ThemeSwitch } from "./ui";
 import { LoginPage, SetupPage } from "./pages/Auth";
 import { DashboardPage } from "./pages/Dashboard";
-import { AccessListsPage, CertificatesPage, UsersPage } from "./pages/Manage";
-import { AuditLogPage, LogsPage, SettingsPage } from "./pages/Misc";
-import { DeadHostsPage, ProxyHostsPage, RedirectionHostsPage, StreamsPage } from "./pages/Hosts";
-import { ProfilePage } from "./pages/Profile";
+
+// Non-landing pages are code-split out of the island's first paint:
+// each page module loads on first navigation to it, behind the cf
+// Spinner fallback (see the Suspense boundary in App below). Auth and
+// Dashboard stay static — they are the gate and the landing route.
+const ProxyHostsPage = lazy(() => import("./pages/Hosts").then((m) => ({ default: m.ProxyHostsPage })));
+const RedirectionHostsPage = lazy(() => import("./pages/Hosts").then((m) => ({ default: m.RedirectionHostsPage })));
+const DeadHostsPage = lazy(() => import("./pages/Hosts").then((m) => ({ default: m.DeadHostsPage })));
+const StreamsPage = lazy(() => import("./pages/Hosts").then((m) => ({ default: m.StreamsPage })));
+const CertificatesPage = lazy(() => import("./pages/Manage").then((m) => ({ default: m.CertificatesPage })));
+const AccessListsPage = lazy(() => import("./pages/Manage").then((m) => ({ default: m.AccessListsPage })));
+const UsersPage = lazy(() => import("./pages/Manage").then((m) => ({ default: m.UsersPage })));
+const AuditLogPage = lazy(() => import("./pages/Misc").then((m) => ({ default: m.AuditLogPage })));
+const LogsPage = lazy(() => import("./pages/Misc").then((m) => ({ default: m.LogsPage })));
+const SettingsPage = lazy(() => import("./pages/Misc").then((m) => ({ default: m.SettingsPage })));
+const ProfilePage = lazy(() => import("./pages/Profile").then((m) => ({ default: m.ProfilePage })));
 
 type Gate = "checking" | "setup" | "login" | "ready";
+
+// Boot-once setup check: GET /api/setup runs exactly once per island
+// boot and the definitive answer is cached at module level. Later
+// route changes only re-derive the gate from the cached result plus
+// the current token — navigation never re-hits the endpoint. A null
+// result means the endpoint was unreachable; it is not cached, so the
+// next route change retries, mirroring the old fall-through behavior.
+let setupDoneCache: boolean | null = null;
+let setupInflight: Promise<boolean | null> | null = null;
+
+function fetchSetupDone(): Promise<boolean | null> {
+	if (setupDoneCache !== null) return Promise.resolve(setupDoneCache);
+	if (!setupInflight) {
+		setupInflight = (async () => {
+			try {
+				const s = await api.setupStatus();
+				setupDoneCache = !(s && typeof s === "object" && "setup" in s && s.setup === false);
+			} catch (e) {
+				if (e instanceof ApiError && e.status === 409) setupDoneCache = false;
+				// If the setup endpoint is unreachable, fall through to auth gate.
+			}
+			setupInflight = null;
+			return setupDoneCache;
+		})();
+	}
+	return setupInflight;
+}
 
 function useGate(): Gate {
 	const [gate, setGate] = useState<Gate>("checking");
@@ -32,21 +71,16 @@ function useGate(): Gate {
 	useEffect(() => {
 		let alive = true;
 		(async () => {
-			try {
-				const s = await api.setupStatus();
-				if (!alive) return;
-				if (s && typeof s === "object" && "setup" in s && s.setup === false) {
-					setGate("setup");
-					return;
-				}
-			} catch (e) {
-				if (e instanceof ApiError && e.status === 409) {
-					if (alive) setGate("setup");
-					return;
-				}
-				// If the setup endpoint is unreachable, fall through to auth gate.
+			const setupDone = await fetchSetupDone();
+			if (!alive) return;
+			// A token can only exist once setup has completed (login and
+			// the setup flow both issue one), so a token also releases
+			// the first-run gate without a refetch.
+			if (setupDone === false && !getToken()) {
+				setGate("setup");
+				return;
 			}
-			if (alive) setGate(getToken() ? "ready" : "login");
+			setGate(getToken() ? "ready" : "login");
 		})();
 		return () => {
 			alive = false;
@@ -223,21 +257,23 @@ export default function App() {
 	}
 	return (
 		<Layout>
-			<Routes>
-				<Route path="/" element={<DashboardPage />} />
-				<Route path="/hosts/proxy" element={<ProxyHostsPage />} />
-				<Route path="/hosts/redirection" element={<RedirectionHostsPage />} />
-				<Route path="/hosts/404" element={<DeadHostsPage />} />
-				<Route path="/hosts/streams" element={<StreamsPage />} />
-				<Route path="/certificates" element={<CertificatesPage />} />
-				<Route path="/access" element={<AccessListsPage />} />
-				<Route path="/users" element={<UsersPage />} />
-				<Route path="/audit-log" element={<AuditLogPage />} />
-				<Route path="/logs" element={<LogsPage />} />
-				<Route path="/settings" element={<SettingsPage />} />
-				<Route path="/profile" element={<ProfilePage />} />
-				<Route path="*" element={<NotFoundPage />} />
-			</Routes>
+			<Suspense fallback={<Spinner />}>
+				<Routes>
+					<Route path="/" element={<DashboardPage />} />
+					<Route path="/hosts/proxy" element={<ProxyHostsPage />} />
+					<Route path="/hosts/redirection" element={<RedirectionHostsPage />} />
+					<Route path="/hosts/404" element={<DeadHostsPage />} />
+					<Route path="/hosts/streams" element={<StreamsPage />} />
+					<Route path="/certificates" element={<CertificatesPage />} />
+					<Route path="/access" element={<AccessListsPage />} />
+					<Route path="/users" element={<UsersPage />} />
+					<Route path="/audit-log" element={<AuditLogPage />} />
+					<Route path="/logs" element={<LogsPage />} />
+					<Route path="/settings" element={<SettingsPage />} />
+					<Route path="/profile" element={<ProfilePage />} />
+					<Route path="*" element={<NotFoundPage />} />
+				</Routes>
+			</Suspense>
 		</Layout>
 	);
 }

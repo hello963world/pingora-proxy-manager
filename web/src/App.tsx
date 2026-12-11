@@ -10,7 +10,7 @@ import {
 	IconSettings,
 	IconUsers,
 } from "@tabler/icons-react";
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import {
@@ -45,39 +45,65 @@ import { LangSwitch, Spinner, ThemeSwitch } from "./components/ui";
 import { localeMeta, useLocale } from "./context/LocaleContext";
 import { LoginPage, SetupPage } from "./pages/Auth";
 import { DashboardPage } from "./pages/Dashboard";
-import { AccessListsPage, CertificatesPage, UsersPage } from "./pages/Manage";
-import { AuditLogPage, LogsPage, SettingsPage } from "./pages/Misc";
-import { DeadHostsPage, ProxyHostsPage, RedirectionHostsPage, StreamsPage } from "./pages/Hosts";
-import { ProfilePage } from "./pages/Profile";
+
+/* Route-level code splitting: the shell, auth pages and the dashboard
+   ship in the initial chunk; every other page loads on first visit. */
+const ProxyHostsPage = lazy(() => import("./pages/Hosts").then((m) => ({ default: m.ProxyHostsPage })));
+const RedirectionHostsPage = lazy(() => import("./pages/Hosts").then((m) => ({ default: m.RedirectionHostsPage })));
+const DeadHostsPage = lazy(() => import("./pages/Hosts").then((m) => ({ default: m.DeadHostsPage })));
+const StreamsPage = lazy(() => import("./pages/Hosts").then((m) => ({ default: m.StreamsPage })));
+const CertificatesPage = lazy(() => import("./pages/Manage").then((m) => ({ default: m.CertificatesPage })));
+const AccessListsPage = lazy(() => import("./pages/Manage").then((m) => ({ default: m.AccessListsPage })));
+const UsersPage = lazy(() => import("./pages/Manage").then((m) => ({ default: m.UsersPage })));
+const AuditLogPage = lazy(() => import("./pages/Misc").then((m) => ({ default: m.AuditLogPage })));
+const LogsPage = lazy(() => import("./pages/Misc").then((m) => ({ default: m.LogsPage })));
+const SettingsPage = lazy(() => import("./pages/Misc").then((m) => ({ default: m.SettingsPage })));
+const ProfilePage = lazy(() => import("./pages/Profile").then((m) => ({ default: m.ProfilePage })));
 
 type Gate = "checking" | "setup" | "login" | "ready";
 
 function useGate(): Gate {
 	const [gate, setGate] = useState<Gate>("checking");
-	const location = useLocation();
-	useEffect(() => {
-		let alive = true;
-		(async () => {
-			try {
-				const s = await api.setupStatus();
-				if (!alive) return;
-				if (s && typeof s === "object" && "setup" in s && s.setup === false) {
-					setGate("setup");
-					return;
-				}
-			} catch (e) {
-				if (e instanceof ApiError && e.status === 409) {
-					if (alive) setGate("setup");
-					return;
-				}
-				// If the setup endpoint is unreachable, fall through to auth gate.
+	// Last known setup state (null = not yet known). GET /api/setup runs
+	// once at boot and again only when the auth state changes — setToken
+	// dispatches "ppm:auth-changed" on login / setup / logout / 401 —
+	// never on plain navigation.
+	const setupKnown = useRef<boolean | null>(null);
+	const check = useCallback(async () => {
+		try {
+			const s = await api.setupStatus();
+			if (s && typeof s === "object" && "setup" in s && s.setup === false) {
+				setupKnown.current = false;
+				setGate("setup");
+				return;
 			}
-			if (alive) setGate(getToken() ? "ready" : "login");
-		})();
-		return () => {
-			alive = false;
+			setupKnown.current = true;
+		} catch (e) {
+			if (e instanceof ApiError && e.status === 409) {
+				setupKnown.current = false;
+				setGate("setup");
+				return;
+			}
+			// If the setup endpoint is unreachable, fall through to auth gate.
+		}
+		setGate(getToken() ? "ready" : "login");
+	}, []);
+	useEffect(() => {
+		void check();
+	}, [check]);
+	useEffect(() => {
+		const onAuthChanged = () => {
+			// Resolve the auth side immediately so a login/setup/logout
+			// never bounces through a stale redirect, then refresh the
+			// setup flag in the background (check() corrects if needed).
+			if (getToken()) setGate("ready");
+			else if (setupKnown.current === false) setGate("setup");
+			else setGate("login");
+			void check();
 		};
-	}, [location.pathname]);
+		window.addEventListener("ppm:auth-changed", onAuthChanged);
+		return () => window.removeEventListener("ppm:auth-changed", onAuthChanged);
+	}, [check]);
 	return gate;
 }
 
@@ -315,21 +341,23 @@ export default function App() {
 	}
 	return (
 		<Layout>
-			<Routes>
-				<Route path="/" element={<DashboardPage />} />
-				<Route path="/hosts/proxy" element={<ProxyHostsPage />} />
-				<Route path="/hosts/redirection" element={<RedirectionHostsPage />} />
-				<Route path="/hosts/404" element={<DeadHostsPage />} />
-				<Route path="/hosts/streams" element={<StreamsPage />} />
-				<Route path="/certificates" element={<CertificatesPage />} />
-				<Route path="/access" element={<AccessListsPage />} />
-				<Route path="/users" element={<UsersPage />} />
-				<Route path="/audit-log" element={<AuditLogPage />} />
-				<Route path="/logs" element={<LogsPage />} />
-				<Route path="/settings" element={<SettingsPage />} />
-				<Route path="/profile" element={<ProfilePage />} />
-				<Route path="*" element={<NotFoundPage />} />
-			</Routes>
+			<Suspense fallback={<Spinner />}>
+				<Routes>
+					<Route path="/" element={<DashboardPage />} />
+					<Route path="/hosts/proxy" element={<ProxyHostsPage />} />
+					<Route path="/hosts/redirection" element={<RedirectionHostsPage />} />
+					<Route path="/hosts/404" element={<DeadHostsPage />} />
+					<Route path="/hosts/streams" element={<StreamsPage />} />
+					<Route path="/certificates" element={<CertificatesPage />} />
+					<Route path="/access" element={<AccessListsPage />} />
+					<Route path="/users" element={<UsersPage />} />
+					<Route path="/audit-log" element={<AuditLogPage />} />
+					<Route path="/logs" element={<LogsPage />} />
+					<Route path="/settings" element={<SettingsPage />} />
+					<Route path="/profile" element={<ProfilePage />} />
+					<Route path="*" element={<NotFoundPage />} />
+				</Routes>
+			</Suspense>
 		</Layout>
 	);
 }

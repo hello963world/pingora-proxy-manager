@@ -13,7 +13,7 @@ use crate::totp;
 use crate::validate;
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
-    http::{header, request::Parts, StatusCode, Uri},
+    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
@@ -1755,12 +1755,90 @@ pub fn router(state: Arc<AppState>) -> Router {
     r.fallback(static_fallback).with_state(state)
 }
 
+/// Extensions whose payloads compress well and may have precompressed
+/// `.br`/`.gz` siblings on disk (generated at image-build time, see
+/// deploy/build-image.sh). Fonts (woff2/woff) are already compressed
+/// and are deliberately excluded.
+fn static_compressible(ext: Option<&str>) -> bool {
+    matches!(ext, Some("js" | "css" | "html" | "svg" | "json" | "txt"))
+}
+
+/// Choose a precompressed variant for a static file from the request's
+/// `Accept-Encoding`. Brotli wins over gzip; a coding listed with
+/// `q=0` is refused, and a `*` entry covers codings not listed
+/// explicitly. Returns the `Content-Encoding` value to send, or `None`
+/// to serve the plain file.
+fn pick_content_encoding(
+    accept_encoding: Option<&str>,
+    has_br: bool,
+    has_gz: bool,
+) -> Option<&'static str> {
+    let value = accept_encoding?;
+    // Parse "coding[;q=x]" entries once.
+    let mut parsed: Vec<(String, f32)> = Vec::new();
+    for part in value.split(',') {
+        let mut it = part.split(';');
+        let coding = it.next().unwrap_or("").trim().to_ascii_lowercase();
+        if coding.is_empty() {
+            continue;
+        }
+        let mut q = 1.0f32;
+        for param in it {
+            if let Some(v) = param.trim().strip_prefix("q=") {
+                q = v.parse().unwrap_or(1.0);
+            }
+        }
+        parsed.push((coding, q));
+    }
+    let acceptable = |name: &str| -> bool {
+        let mut star = false;
+        for (coding, q) in &parsed {
+            if coding == name {
+                return *q > 0.0;
+            }
+            if coding == "*" {
+                star = *q > 0.0;
+            }
+        }
+        star
+    };
+    if has_br && acceptable("br") {
+        return Some("br");
+    }
+    if has_gz && acceptable("gzip") {
+        return Some("gzip");
+    }
+    None
+}
+
+/// Cache policy for static responses. `index.html` — requested
+/// directly, at `/`, or served as the SPA fallback — must always be
+/// revalidated so a new deploy takes effect immediately; fingerprinted
+/// bundles under `/assets/` (Vite) and `/_astro/` (Astro) are immutable
+/// for a year; everything else (fonts, flags, logos) gets a week.
+fn static_cache_control(request_path: &str, served_index: bool) -> &'static str {
+    if served_index {
+        "no-cache"
+    } else if request_path.starts_with("/assets/") || request_path.starts_with("/_astro/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=604800"
+    }
+}
+
+/// `<file>` + suffix (`.br`/`.gz`) as a sibling path.
+fn static_variant_path(file: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = file.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
 /// Static panel UI (the built frontend in `PPM_WEB_DIR`, default
 /// `/app/frontend`). Everything not under `/api/` is served from disk;
 /// unknown paths fall back to `index.html` so SPA routes work. This was
 /// missing entirely until the live deploy exposed it (panel root
 /// returned 404 while /api/health was 200, 2026-12-11).
-async fn static_fallback(uri: Uri) -> Response {
+async fn static_fallback(uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path();
     if path.starts_with("/api/") {
         return err(StatusCode::NOT_FOUND, "not found").into_response();
@@ -1779,27 +1857,62 @@ async fn static_fallback(uri: Uri) -> Response {
     } else {
         root.join("index.html")
     };
-    match std::fs::read(&target) {
+    let ext = target.extension().and_then(|e| e.to_str());
+    let content_type = match ext {
+        Some("html") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("json") | Some("map") => "application/json",
+        _ => "application/octet-stream",
+    };
+    let compressible = static_compressible(ext);
+    let served_index = target.file_name().and_then(|n| n.to_str()) == Some("index.html");
+    // Negotiate a precompressed sibling when one exists and the client
+    // accepts it. The Content-Type stays the ORIGINAL file's; only the
+    // transfer encoding changes.
+    let mut served = target.clone();
+    let mut content_encoding: Option<&'static str> = None;
+    if compressible {
+        let accept = headers
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok());
+        let br = static_variant_path(&target, ".br");
+        let gz = static_variant_path(&target, ".gz");
+        if let Some(enc) = pick_content_encoding(accept, br.is_file(), gz.is_file()) {
+            content_encoding = Some(enc);
+            served = if enc == "br" { br } else { gz };
+        }
+    }
+    // A variant that vanishes between the existence check and the read
+    // falls back to the plain file rather than failing the request.
+    let (read, served_encoding) = match content_encoding {
+        Some(enc) => match std::fs::read(&served) {
+            Ok(bytes) => (Ok(bytes), Some(enc)),
+            Err(_) => (std::fs::read(&target), None),
+        },
+        None => (std::fs::read(&target), None),
+    };
+    match read {
         Ok(bytes) => {
-            let content_type = match target.extension().and_then(|e| e.to_str()) {
-                Some("html") => "text/html; charset=utf-8",
-                Some("css") => "text/css; charset=utf-8",
-                Some("js") => "text/javascript; charset=utf-8",
-                Some("svg") => "image/svg+xml",
-                Some("png") => "image/png",
-                Some("jpg") | Some("jpeg") => "image/jpeg",
-                Some("ico") => "image/x-icon",
-                Some("woff2") => "font/woff2",
-                Some("woff") => "font/woff",
-                Some("json") | Some("map") => "application/json",
-                _ => "application/octet-stream",
-            };
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, content_type)],
-                bytes,
-            )
-                .into_response()
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            resp_headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(static_cache_control(path, served_index)),
+            );
+            if compressible {
+                resp_headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            }
+            if let Some(enc) = served_encoding {
+                resp_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+            }
+            (StatusCode::OK, resp_headers, bytes).into_response()
         }
         Err(_) => err(StatusCode::NOT_FOUND, "not found").into_response(),
     }
@@ -1822,6 +1935,78 @@ pub async fn serve(state: Arc<AppState>, addr: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---------- static asset serving (perf: precompression + caching) ----------
+
+    #[test]
+    fn static_cache_policy() {
+        // Fingerprinted bundles: immutable for a year.
+        assert_eq!(
+            static_cache_control("/assets/index-CI56HU1o.js", false),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            static_cache_control("/_astro/Panel.abc123.js", false),
+            "public, max-age=31536000, immutable"
+        );
+        // index.html direct, at root, and as SPA fallback: revalidate.
+        assert_eq!(static_cache_control("/index.html", true), "no-cache");
+        assert_eq!(static_cache_control("/", true), "no-cache");
+        assert_eq!(static_cache_control("/hosts/proxy", true), "no-cache");
+        // Everything else static: one week.
+        assert_eq!(
+            static_cache_control("/fonts/iransans/IRANSans.woff2", false),
+            "public, max-age=604800"
+        );
+        assert_eq!(static_cache_control("/logo.svg", false), "public, max-age=604800");
+        assert_eq!(
+            static_cache_control("/flags/1x1/ir.svg", false),
+            "public, max-age=604800"
+        );
+        assert_eq!(static_cache_control("/favicon.svg", false), "public, max-age=604800");
+    }
+
+    #[test]
+    fn static_encoding_negotiation() {
+        // Brotli preferred when offered and present on disk.
+        assert_eq!(
+            pick_content_encoding(Some("gzip, deflate, br"), true, true),
+            Some("br")
+        );
+        assert_eq!(
+            pick_content_encoding(Some("gzip, deflate, br"), false, true),
+            Some("gzip")
+        );
+        assert_eq!(
+            pick_content_encoding(Some("gzip"), true, true),
+            Some("gzip")
+        );
+        assert_eq!(pick_content_encoding(Some("br"), true, false), Some("br"));
+        // q=0 refuses a coding; the next acceptable one wins.
+        assert_eq!(
+            pick_content_encoding(Some("br;q=0, gzip;q=0.5"), true, true),
+            Some("gzip")
+        );
+        assert_eq!(pick_content_encoding(Some("gzip;q=0"), false, true), None);
+        // Wildcard covers unlisted codings.
+        assert_eq!(pick_content_encoding(Some("*"), true, true), Some("br"));
+        assert_eq!(pick_content_encoding(Some("*;q=0"), true, true), None);
+        // No header, identity only, or no variants on disk: plain file.
+        assert_eq!(pick_content_encoding(None, true, true), None);
+        assert_eq!(pick_content_encoding(Some("identity"), true, true), None);
+        assert_eq!(pick_content_encoding(Some("br, gzip"), false, false), None);
+    }
+
+    #[test]
+    fn static_compressible_types() {
+        for ext in ["js", "css", "html", "svg", "json", "txt"] {
+            assert!(static_compressible(Some(ext)), "{ext} should compress");
+        }
+        for ext in ["woff2", "woff", "png", "jpg", "jpeg", "ico", "map"] {
+            assert!(!static_compressible(Some(ext)), "{ext} must not compress");
+        }
+        assert!(!static_compressible(None));
+    }
 
     #[test]
     fn civil_days() {

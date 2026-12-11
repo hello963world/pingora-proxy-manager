@@ -2,8 +2,12 @@ const TOKEN_KEY = "ppm_token";
 
 export const getToken = () => localStorage.getItem(TOKEN_KEY);
 export const setToken = (t: string | null) => {
+	const prev = getToken();
 	if (t) localStorage.setItem(TOKEN_KEY, t);
 	else localStorage.removeItem(TOKEN_KEY);
+	// The gate in App re-checks the setup/auth state only on this explicit
+	// auth change (login / setup / logout / 401) — never on navigation.
+	if (prev !== t) window.dispatchEvent(new Event("ppm:auth-changed"));
 };
 
 export class ApiError extends Error {
