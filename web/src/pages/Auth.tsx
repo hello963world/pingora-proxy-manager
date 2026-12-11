@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Card, CardPanel } from "@/components/ui/card";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { api, ApiError, setToken } from "../api/client";
-import { CloudHero } from "../components/CloudHero";
+import { AsciiCloud } from "../components/AsciiCloud";
 import { Alert, Button, Input } from "../components/primitives";
 import { LangSwitch, ThemeSwitch } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
@@ -19,19 +19,25 @@ function RequiredMark() {
 
 /**
  * coss auth composition: on lg screens a split — a dark hero panel
- * (wireframe cloud + app name) beside the form column; below lg a
- * single column with a compact hero band above the card. The form
- * column itself is unchanged: logo, title and muted subtitle above a
- * framed card that holds the form; the language/theme segmented
- * controls sit below the card.
+ * (AsciiCloud glyph-field canvas + app name) beside the form column;
+ * below lg a single column with a compact hero band above the card.
+ * The canvas covers the hero panel; the cloud outline anchors to an
+ * invisible 196x92-aspect div in the content column. The form column
+ * itself is unchanged: logo, title and muted subtitle above a framed
+ * card that holds the form; the language/theme segmented controls
+ * sit below the card.
  */
 function AuthShell({ title, children }: { title: string; children: React.ReactNode }) {
 	const { t } = useLocale();
+	const heroRef = useRef<HTMLElement | null>(null);
+	const anchorRef = useRef<HTMLDivElement | null>(null);
 	return (
 		<div className="ppm-auth">
-			<aside className="ppm-auth-hero" aria-hidden="true">
+			<aside ref={heroRef} className="ppm-auth-hero" aria-hidden="true">
+				<AsciiCloud containerRef={heroRef} anchorRef={anchorRef} />
+				<div className="ppm-auth-glow" />
 				<div className="ppm-auth-hero-inner">
-					<CloudHero />
+					<div ref={anchorRef} className="ppm-cloud-anchor" />
 					<div className="ppm-auth-hero-text">
 						<div className="ppm-auth-hero-name">{t("appName")}</div>
 						<div className="ppm-auth-hero-sub">{title}</div>

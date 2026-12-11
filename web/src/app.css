@@ -454,14 +454,17 @@ body {
 	padding: 18px;
 }
 
-/* ---------- Auth hero (wireframe cloud panel) ----------
-   Dark panel carrying CloudHero: always dark (#141414) in both
-   themes, with a soft radial orange glow behind the cloud. On lg
-   it becomes the start-side half of a split auth screen; below lg
-   it collapses to a compact band (cloud only, no text block). */
+/* ---------- Auth hero (AsciiCloud glyph-field panel) ----------
+   Dark panel carrying the AsciiCloud canvas: always dark (#141414)
+   in both themes. The canvas fills the panel under a soft orange
+   glow overlay; the content column (cloud anchor + app name) sits
+   above them. On lg the panel becomes the start-side half of a
+   split auth screen; below lg it collapses to a compact band
+   (cloud only, no text block). */
 
 .ppm-auth-hero {
-	background: radial-gradient(60% 55% at 50% 42%, rgba(246, 130, 31, 0.12), rgba(246, 130, 31, 0) 70%), #141414;
+	position: relative;
+	background: #141414;
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -469,30 +472,42 @@ body {
 	overflow: hidden;
 }
 
+.ppm-ascii-canvas {
+	position: absolute;
+	inset: 0;
+	display: block;
+	width: 100%;
+	height: 100%;
+	pointer-events: none;
+	-webkit-mask-image: radial-gradient(ellipse 60% 65% at 50% 35%, black 30%, transparent 85%);
+	mask-image: radial-gradient(ellipse 60% 65% at 50% 35%, black 30%, transparent 85%);
+}
+
+.ppm-auth-glow {
+	position: absolute;
+	inset: 0;
+	background: radial-gradient(ellipse 70% 50% at 50% 35%, rgba(255, 80, 10, 0.06), transparent 60%);
+	pointer-events: none;
+}
+
 .ppm-auth-hero-inner {
+	position: relative;
+	z-index: 10;
+	width: 100%;
 	display: flex;
 	flex-direction: column;
 	align-items: center;
 }
 
-.ppm-hero-svg {
-	display: block;
-	height: 180px;
-	width: auto;
-	max-width: 100%;
+/* Invisible box the cloud outline anchors to (196x92 space). */
+.ppm-cloud-anchor {
+	width: min(92%, 26rem);
+	max-width: 560px;
+	aspect-ratio: 196 / 92;
 }
 
 .ppm-auth-hero-text {
 	display: none;
-}
-
-.ppm-hero-outline {
-	stroke: var(--primary);
-}
-
-.ppm-hero-glyphs {
-	font-family: var(--font-mono);
-	font-size: 15px;
 }
 
 @media (min-width: 1024px) {
@@ -503,11 +518,6 @@ body {
 	.ppm-auth-hero {
 		flex: 0 0 55%;
 		padding: 36px;
-	}
-
-	.ppm-hero-svg {
-		height: auto;
-		width: min(720px, 100%);
 	}
 
 	.ppm-auth-hero-text {
@@ -528,34 +538,6 @@ body {
 		font-size: 14px;
 		line-height: 1.5;
 		color: #a3a3a3;
-	}
-}
-
-@media (prefers-reduced-motion: no-preference) {
-	.ppm-hero-dash {
-		animation: ppm-hero-dash-drift 40s linear infinite;
-	}
-
-	.ppm-hero-glow-el {
-		animation: ppm-hero-breathe 6s ease-in-out infinite alternate;
-	}
-}
-
-@keyframes ppm-hero-dash-drift {
-	from {
-		stroke-dashoffset: 0;
-	}
-	to {
-		stroke-dashoffset: -240;
-	}
-}
-
-@keyframes ppm-hero-breathe {
-	from {
-		opacity: 0.5;
-	}
-	to {
-		opacity: 1;
 	}
 }
 

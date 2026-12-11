@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError, setToken } from "../api/client";
-import { CloudHero } from "../CloudHero";
+import { AsciiCloud } from "../AsciiCloud";
 import { useLocale } from "../context/LocaleContext";
 import { useNavigate } from "../router";
 import {
@@ -19,7 +19,7 @@ import {
 
 /**
  * Dash-login composition: at >=1024px the screen splits — a dark
- * wireframe-cloud hero panel (~55%, CloudHero + app name + page
+ * ASCII-cloud hero panel (~55%, AsciiCloud canvas + app name + page
  * title) beside the form column; below that, a single centered
  * 400px column (logo, title, muted subtitle, compact cloud above a
  * bordered card holding the form; language + theme controls below
@@ -30,7 +30,8 @@ function AuthShell({ title, children }: { title: string; children: ReactNode }) 
 	return (
 		<div className="cf-auth">
 			<aside className="cf-auth-hero" aria-hidden="true">
-				<CloudHero />
+				<AsciiCloud />
+				<div className="cf-ascii-anchor" />
 				<div className="cf-auth-hero-name">{t("appName")}</div>
 				<div className="cf-auth-hero-sub">{title}</div>
 			</aside>
@@ -40,7 +41,8 @@ function AuthShell({ title, children }: { title: string; children: ReactNode }) 
 					<h1 className="cf-auth-title">{title}</h1>
 					<div className="cf-auth-subtitle">{t("appName")}</div>
 					<div className="cf-auth-compact">
-						<CloudHero compact />
+						<AsciiCloud />
+						<div className="cf-ascii-anchor cf-ascii-anchor--fill" />
 					</div>
 					<Card className="cf-auth-card">
 						<CardPanel>{children}</CardPanel>
