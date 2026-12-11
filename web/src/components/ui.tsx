@@ -1,6 +1,7 @@
-import { IconAlertTriangle, IconLoader2, IconMoon, IconSun, IconX } from "@tabler/icons-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { IconAlertTriangle, IconLoader2, IconMoon, IconSun } from "@tabler/icons-react";
+import { useState, type ReactNode } from "react";
 import { useLocale } from "../context/LocaleContext";
+import { BadgePill, Button, ConfirmDialog, ModalDialog, Segmented } from "./primitives";
 
 export function Spinner() {
 	return (
@@ -56,40 +57,30 @@ export function ThemeSwitch() {
 		}
 	};
 	return (
-		<div className="ppm-segmented" role="group" aria-label="Theme">
-			<button
-				type="button"
-				className={theme === "light" ? "active" : ""}
-				aria-label="Light"
-				aria-pressed={theme === "light"}
-				onClick={() => apply("light")}
-			>
-				<IconSun size={15} />
-			</button>
-			<button
-				type="button"
-				className={theme === "dark" ? "active" : ""}
-				aria-label="Dark"
-				aria-pressed={theme === "dark"}
-				onClick={() => apply("dark")}
-			>
-				<IconMoon size={15} />
-			</button>
-		</div>
+		<Segmented<Theme>
+			ariaLabel="Theme"
+			value={theme}
+			onChange={apply}
+			options={[
+				{ value: "light", ariaLabel: "Light", label: <IconSun size={15} /> },
+				{ value: "dark", ariaLabel: "Dark", label: <IconMoon size={15} /> },
+			]}
+		/>
 	);
 }
 
 export function LangSwitch() {
 	const { t, lang, setLang } = useLocale();
 	return (
-		<div className="ppm-segmented" role="group" aria-label={t("language")}>
-			<button type="button" className={lang === "fa" ? "active" : ""} aria-pressed={lang === "fa"} onClick={() => setLang("fa")}>
-				فارسی
-			</button>
-			<button type="button" className={lang === "en" ? "active" : ""} aria-pressed={lang === "en"} onClick={() => setLang("en")}>
-				English
-			</button>
-		</div>
+		<Segmented
+			ariaLabel={t("language")}
+			value={lang}
+			onChange={setLang}
+			options={[
+				{ value: "fa", label: "فارسی" },
+				{ value: "en", label: "English" },
+			]}
+		/>
 	);
 }
 
@@ -99,13 +90,18 @@ export function ErrorState({ onRetry }: { onRetry: () => void }) {
 		<div className="ppm-state">
 			<IconAlertTriangle size={36} stroke={1.5} />
 			<div>{t("errorLoad")}</div>
-			<button type="button" className="btn btn-outline-danger btn-sm" onClick={onRetry}>
+			<Button variant="outline-danger" size="sm" onClick={onRetry}>
 				{t("retry")}
-			</button>
+			</Button>
 		</div>
 	);
 }
 
+/**
+ * Dialog shell on Base UI (replaces the hand-rolled modal). With
+ * `dirty`, a close attempt (X, backdrop, Escape) first asks for
+ * confirmation inside the same dialog, exactly as before.
+ */
 export function Modal({
 	title,
 	onClose,
@@ -123,61 +119,40 @@ export function Modal({
 		if (dirty) setConfirming(true);
 		else onClose();
 	};
-	useEffect(() => {
-		const h = (e: KeyboardEvent) => {
-			if (e.key === "Escape") tryClose();
-		};
-		document.addEventListener("keydown", h);
-		return () => document.removeEventListener("keydown", h);
-	});
 	return (
-		<div className="ppm-modal-backdrop" role="dialog" aria-modal="true">
-			<div className="ppm-modal card">
-				<div className="card-header">
-					<h3 className="card-title">{title}</h3>
-					<button type="button" className="btn-close" aria-label={t("cancel")} onClick={tryClose}>
-						<IconX size={18} />
-					</button>
-				</div>
-				{confirming ? (
-					<div className="card-body">
-						<p>{t("confirmCloseDirty")}</p>
-						<div className="ppm-actions">
-							<button type="button" className="btn btn-danger" onClick={onClose}>
-								{t("confirm")}
-							</button>
-							<button type="button" className="btn" onClick={() => setConfirming(false)}>
-								{t("cancel")}
-							</button>
-						</div>
+		<ModalDialog open onClose={tryClose} title={title} closeLabel={t("cancel")}>
+			{confirming ? (
+				<div className="card-body">
+					<p>{t("confirmCloseDirty")}</p>
+					<div className="ppm-actions">
+						<Button variant="danger" onClick={onClose}>
+							{t("confirm")}
+						</Button>
+						<Button onClick={() => setConfirming(false)}>{t("cancel")}</Button>
 					</div>
-				) : (
-					children
-				)}
-			</div>
-		</div>
+				</div>
+			) : (
+				children
+			)}
+		</ModalDialog>
 	);
 }
 
 export function ConfirmDelete({ onCancel, onConfirm }: { onCancel: () => void; onConfirm: () => void }) {
 	const { t } = useLocale();
 	return (
-		<Modal title={t("delete")} onClose={onCancel}>
-			<div className="card-body">
-				<p>{t("confirmDelete")}</p>
-				<div className="ppm-actions">
-					<button type="button" className="btn btn-danger" onClick={onConfirm}>
-						{t("delete")}
-					</button>
-					<button type="button" className="btn" onClick={onCancel}>
-						{t("cancel")}
-					</button>
-				</div>
-			</div>
-		</Modal>
+		<ConfirmDialog
+			open
+			onCancel={onCancel}
+			onConfirm={onConfirm}
+			title={t("delete")}
+			body={t("confirmDelete")}
+			confirmLabel={t("delete")}
+			cancelLabel={t("cancel")}
+		/>
 	);
 }
 
 export function Badge({ on, labelOn, labelOff }: { on: boolean; labelOn: string; labelOff: string }) {
-	return <span className={`badge ${on ? "bg-green text-white" : "bg-secondary text-white"}`}>{on ? labelOn : labelOff}</span>;
+	return <BadgePill on={on} labelOn={labelOn} labelOff={labelOff} />;
 }

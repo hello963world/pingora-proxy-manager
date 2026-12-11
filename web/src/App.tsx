@@ -13,6 +13,7 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { api, ApiError, getToken, setToken } from "./api/client";
+import { Button } from "./components/primitives";
 import { LangSwitch, Spinner, ThemeSwitch } from "./components/ui";
 import { useLocale } from "./context/LocaleContext";
 import { LoginPage, SetupPage } from "./pages/Auth";
@@ -93,9 +94,9 @@ function Layout({ children }: { children: ReactNode }) {
 				<div className="ppm-sidebar-foot">
 					<LangSwitch />
 					<ThemeSwitch />
-					<button type="button" className="btn btn-ghost-danger w-100" onClick={logout}>
+					<Button variant="ghost-danger" className="w-full" onClick={logout}>
 						<IconLogout size={18} /> {t("logout")}
-					</button>
+					</Button>
 					<div className="ppm-owner">© 2026 Pingora Proxy Manager</div>
 				</div>
 			</aside>
@@ -112,11 +113,11 @@ function NotFoundPage() {
 			<div className="ppm-notfound-code" dir="ltr">
 				404
 			</div>
-			<h2>{t("notFoundTitle")}</h2>
-			<p className="text-secondary">{t("notFoundBody")}</p>
-			<Link to="/" className="btn btn-primary">
+			<h2 className="m-0 text-lg font-semibold text-foreground">{t("notFoundTitle")}</h2>
+			<p className="text-muted-foreground">{t("notFoundBody")}</p>
+			<Button variant="primary" render={<Link to="/" />}>
 				{t("backHome")}
-			</Link>
+			</Button>
 		</div>
 	);
 }

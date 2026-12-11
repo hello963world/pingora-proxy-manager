@@ -37,12 +37,12 @@ export function DashboardPage() {
 				{cards.map((c) => (
 					<div key={c.label} className="card ppm-stat">
 						<div className="ppm-stat-value">{c.value ?? 0}</div>
-						<div className="text-secondary">{c.label}</div>
+						<div className="text-muted-foreground text-[13px]">{c.label}</div>
 					</div>
 				))}
 			</div>
 			{data.version && (
-				<div className="text-secondary">
+				<div className="text-muted-foreground">
 					{t("version")}: <span dir="ltr">{data.version}</span>
 				</div>
 			)}

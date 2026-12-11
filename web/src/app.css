@@ -1,10 +1,96 @@
+@import "tailwindcss";
+
+/* IRANSans — bundled from the owner's TeamPlus project
+   (apps/admin/public/fonts/iransans), same @font-face metrics
+   (ascent/descent overrides prevent CLS on swap). */
+@font-face {
+	font-family: "IRANSans";
+	src: url("/fonts/iransans/IRANSans-Light.woff2") format("woff2");
+	font-weight: 300;
+	font-style: normal;
+	font-display: swap;
+	ascent-override: 96.88%;
+	descent-override: 24.12%;
+	line-gap-override: 0%;
+}
+@font-face {
+	font-family: "IRANSans";
+	src: url("/fonts/iransans/IRANSans-Regular.woff2") format("woff2");
+	font-weight: 400;
+	font-style: normal;
+	font-display: swap;
+	ascent-override: 96.88%;
+	descent-override: 24.12%;
+	line-gap-override: 0%;
+}
+@font-face {
+	font-family: "IRANSans";
+	src: url("/fonts/iransans/IRANSans-Medium.woff2") format("woff2");
+	font-weight: 500;
+	font-style: normal;
+	font-display: swap;
+	ascent-override: 96.88%;
+	descent-override: 24.12%;
+	line-gap-override: 0%;
+}
+@font-face {
+	font-family: "IRANSans";
+	src: url("/fonts/iransans/IRANSans-Bold.woff2") format("woff2");
+	font-weight: 700;
+	font-style: normal;
+	font-display: swap;
+	ascent-override: 96.88%;
+	descent-override: 24.12%;
+	line-gap-override: 0%;
+}
+
 /* ============================================================
    Pingora Proxy Manager — design system
-   Language: coss ui (Cal.com) — semantic tokens, 1px borders,
-   small radius, dense SaaS UI, tabular numbers.
+   Stack: coss ui (Cal.com) — Base UI primitives + Tailwind v4.
+   This file owns: theme tokens (CSS variables, light/dark via
+   [data-theme]), their mapping into Tailwind @theme, base
+   styles, and page-layout classes. Component primitives live
+   in src/components/primitives.tsx (Base UI + utilities).
    Palette: Cloudflare (orange primary, blue info/link).
    Scale: 3-6-9 spacing. Icons: SVG only.
    ============================================================ */
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme inline {
+	--color-background: var(--background);
+	--color-surface: var(--surface);
+	--color-surface-muted: var(--surface-muted);
+	--color-surface-hover: var(--surface-hover);
+	--color-foreground: var(--foreground);
+	--color-muted-foreground: var(--muted-foreground);
+	--color-border: var(--border);
+	--color-border-strong: var(--border-strong);
+	--color-primary: var(--primary);
+	--color-primary-hover: var(--primary-hover);
+	--color-primary-active: var(--primary-active);
+	--color-primary-foreground: var(--primary-foreground);
+	--color-secondary: var(--secondary);
+	--color-secondary-hover: var(--secondary-hover);
+	--color-link: var(--link);
+	--color-info: var(--info);
+	--color-info-accent: var(--info-accent);
+	--color-info-bg: var(--info-bg);
+	--color-success: var(--success);
+	--color-success-text: var(--success-text);
+	--color-success-bg: var(--success-bg);
+	--color-warning: var(--warning);
+	--color-warning-text: var(--warning-text);
+	--color-warning-bg: var(--warning-bg);
+	--color-destructive: var(--destructive);
+	--color-destructive-hover: var(--destructive-hover);
+	--color-destructive-text: var(--destructive-text);
+	--color-destructive-bg: var(--destructive-bg);
+	--color-code-bg: var(--code-bg);
+	--color-code-text: var(--code-text);
+	--radius-ppm: var(--radius);
+	--radius-ppm-lg: var(--radius-lg);
+}
 
 :root,
 [data-theme="light"] {
@@ -123,168 +209,7 @@ a {
 	background: rgba(246, 130, 31, 0.3);
 }
 
-/* ---------- Buttons (coss variants) ---------- */
-
-.btn {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	gap: 6px;
-	height: var(--control-h);
-	padding: 0 15px;
-	border: 1px solid var(--border);
-	border-radius: var(--radius);
-	background: var(--secondary);
-	color: var(--foreground);
-	font-size: 13.5px;
-	font-weight: 500;
-	line-height: 1;
-	white-space: nowrap;
-	cursor: pointer;
-	text-decoration: none;
-	box-shadow: var(--shadow-sm);
-	transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-}
-
-.btn:hover {
-	background: var(--secondary-hover);
-	text-decoration: none;
-}
-
-.btn:focus-visible,
-.form-control:focus,
-.form-select:focus,
-.ppm-segmented button:focus-visible {
-	outline: none;
-	border-color: var(--info);
-	box-shadow: 0 0 0 3px var(--ring);
-}
-
-.btn:disabled {
-	opacity: 0.55;
-	cursor: not-allowed;
-	pointer-events: none;
-}
-
-.btn-primary {
-	background: var(--primary);
-	border-color: transparent;
-	color: var(--primary-foreground);
-	font-weight: 600;
-}
-
-.btn-primary:hover {
-	background: var(--primary-hover);
-	color: var(--primary-foreground);
-}
-
-.btn-primary:active {
-	background: var(--primary-active);
-}
-
-.btn-danger {
-	background: var(--destructive);
-	border-color: transparent;
-	color: #ffffff;
-	font-weight: 600;
-}
-
-.btn-danger:hover {
-	background: var(--destructive-hover);
-	color: #ffffff;
-}
-
-.btn-outline-primary {
-	background: transparent;
-	border-color: var(--primary);
-	color: var(--primary-active);
-	box-shadow: none;
-}
-
-.btn-outline-primary:hover {
-	background: rgba(246, 130, 31, 0.09);
-}
-
-.btn-outline-danger {
-	background: transparent;
-	border-color: var(--destructive);
-	color: var(--destructive);
-	box-shadow: none;
-}
-
-.btn-outline-danger:hover {
-	background: var(--destructive-bg);
-	color: var(--destructive);
-}
-
-.btn-ghost-secondary {
-	background: transparent;
-	border-color: transparent;
-	color: var(--muted-foreground);
-	box-shadow: none;
-}
-
-.btn-ghost-secondary:hover {
-	background: var(--surface-hover);
-	color: var(--foreground);
-}
-
-.btn-ghost-danger {
-	background: transparent;
-	border-color: transparent;
-	color: var(--destructive);
-	box-shadow: none;
-}
-
-.btn-ghost-danger:hover {
-	background: var(--destructive-bg);
-	color: var(--destructive);
-}
-
-.btn-sm {
-	height: var(--control-h-sm);
-	padding: 0 12px;
-	font-size: 12.5px;
-}
-
-.btn-icon {
-	width: var(--control-h);
-	padding: 0;
-	flex: 0 0 auto;
-}
-
-.btn-sm.btn-icon {
-	width: var(--control-h-sm);
-}
-
-.btn-close {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	width: 30px;
-	height: 30px;
-	padding: 0;
-	border: none;
-	border-radius: var(--radius);
-	background: transparent;
-	color: var(--muted-foreground);
-	cursor: pointer;
-}
-
-.btn-close:hover {
-	background: var(--surface-hover);
-	color: var(--foreground);
-}
-
-.w-100 {
-	width: 100%;
-}
-
-.d-block {
-	display: block;
-}
-
-/* ---------- Cards ---------- */
+/* ---------- Cards (layout) ---------- */
 
 .card {
 	background: var(--surface);
@@ -319,156 +244,6 @@ a {
 	padding: 12px 18px;
 	border-top: 1px solid var(--border);
 	background: var(--surface);
-}
-
-/* ---------- Forms ---------- */
-
-.form-label {
-	display: block;
-	margin-bottom: 6px;
-	font-size: 13px;
-	font-weight: 500;
-	color: var(--foreground);
-}
-
-.form-control,
-.form-select {
-	display: block;
-	width: 100%;
-	height: var(--control-h);
-	padding: 0 12px;
-	border: 1px solid var(--border);
-	border-radius: var(--radius);
-	background: var(--surface);
-	color: var(--foreground);
-	font-size: 13.5px;
-	line-height: 1.5;
-	box-shadow: var(--shadow-sm);
-	transition: border-color 0.12s ease, box-shadow 0.12s ease;
-}
-
-textarea.form-control {
-	height: auto;
-	padding: 9px 12px;
-	resize: vertical;
-	font-family: var(--font-mono);
-	font-size: 12.5px;
-}
-
-.form-control::placeholder {
-	color: var(--muted-foreground);
-}
-
-.form-select {
-	appearance: none;
-	-webkit-appearance: none;
-	padding-inline-end: 30px;
-	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23666666' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-	background-repeat: no-repeat;
-	background-position: right 9px center;
-	cursor: pointer;
-}
-
-[dir="rtl"] .form-select {
-	background-position: left 9px center;
-}
-
-.form-control.is-invalid {
-	border-color: var(--destructive);
-}
-
-.form-control.is-invalid:focus {
-	border-color: var(--destructive);
-	box-shadow: 0 0 0 3px rgba(217, 48, 37, 0.24);
-}
-
-.invalid-feedback {
-	margin-top: 6px;
-	font-size: 12.5px;
-	color: var(--destructive-text);
-}
-
-.form-check {
-	display: inline-flex;
-	align-items: center;
-	gap: 9px;
-	cursor: pointer;
-}
-
-.form-check-input {
-	appearance: none;
-	-webkit-appearance: none;
-	width: 18px;
-	height: 18px;
-	margin: 0;
-	flex: 0 0 auto;
-	border: 1px solid var(--border-strong);
-	border-radius: 3px;
-	background: var(--surface);
-	cursor: pointer;
-	position: relative;
-	transition: background-color 0.12s ease, border-color 0.12s ease;
-}
-
-.form-check-input:checked {
-	background: var(--primary);
-	border-color: var(--primary);
-}
-
-.form-check-input:checked::after {
-	content: "";
-	position: absolute;
-	inset: 0;
-	background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231d1d1d' stroke-width='3.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center / 12px no-repeat;
-}
-
-.form-check-input:focus-visible {
-	outline: none;
-	border-color: var(--info);
-	box-shadow: 0 0 0 3px var(--ring);
-}
-
-.form-switch .form-check-input {
-	width: 36px;
-	height: 21px;
-	border-radius: 999px;
-	background: var(--border-strong);
-	border-color: transparent;
-}
-
-.form-switch .form-check-input::before {
-	content: "";
-	position: absolute;
-	top: 2px;
-	inset-inline-start: 2px;
-	width: 15px;
-	height: 15px;
-	border-radius: 50%;
-	background: #ffffff;
-	box-shadow: 0 1px 3px rgba(29, 29, 29, 0.3);
-	transition: transform 0.15s ease;
-}
-
-.form-switch .form-check-input:checked {
-	background: var(--primary);
-	border-color: transparent;
-}
-
-.form-switch .form-check-input:checked::after {
-	content: none;
-}
-
-.form-switch .form-check-input:checked::before {
-	transform: translateX(15px);
-}
-
-[dir="rtl"] .form-switch .form-check-input:checked::before {
-	transform: translateX(-15px);
-}
-
-.form-check-label {
-	font-size: 13.5px;
-	font-weight: 400;
 }
 
 /* ---------- Tables (dense, coss data-table) ---------- */
@@ -514,65 +289,6 @@ textarea.form-control {
 
 .table-vcenter td {
 	vertical-align: middle;
-}
-
-/* ---------- Badges & alerts ---------- */
-
-.badge {
-	display: inline-flex;
-	align-items: center;
-	gap: 6px;
-	padding: 3px 9px;
-	border-radius: 999px;
-	font-size: 12px;
-	font-weight: 500;
-	line-height: 1.45;
-	white-space: nowrap;
-}
-
-.badge::before {
-	content: "";
-	width: 6px;
-	height: 6px;
-	border-radius: 50%;
-	background: currentColor;
-	flex: 0 0 auto;
-}
-
-.badge.bg-green {
-	background: var(--success-bg);
-	color: var(--success-text);
-}
-
-.badge.bg-secondary {
-	background: var(--surface-muted);
-	color: var(--muted-foreground);
-}
-
-.text-white {
-	color: #ffffff;
-}
-
-.text-green {
-	color: var(--success);
-}
-
-.text-secondary {
-	color: var(--muted-foreground);
-}
-
-.alert {
-	padding: 12px 15px;
-	border: 1px solid var(--border);
-	border-radius: var(--radius);
-	font-size: 13.5px;
-	margin-bottom: 12px;
-}
-
-.alert-danger {
-	background: var(--destructive-bg);
-	border-color: rgba(217, 48, 37, 0.36);
-	color: var(--destructive-text);
 }
 
 /* ---------- App shell & sidebar ---------- */
@@ -689,48 +405,6 @@ textarea.form-control {
 	background: var(--background);
 }
 
-/* ---------- Segmented control (language / theme) ---------- */
-
-.ppm-segmented {
-	display: flex;
-	gap: 3px;
-	padding: 3px;
-	border: 1px solid var(--border);
-	border-radius: var(--radius);
-	background: var(--surface-muted);
-}
-
-.ppm-segmented button {
-	flex: 1;
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	gap: 6px;
-	height: 27px;
-	padding: 0 9px;
-	border: 1px solid transparent;
-	border-radius: 3px;
-	background: transparent;
-	color: var(--muted-foreground);
-	font-size: 12.5px;
-	font-weight: 500;
-	line-height: 1;
-	cursor: pointer;
-	transition: background-color 0.12s ease, color 0.12s ease;
-}
-
-.ppm-segmented button:hover {
-	color: var(--foreground);
-}
-
-.ppm-segmented button.active {
-	background: var(--surface);
-	border-color: var(--border);
-	color: var(--foreground);
-	font-weight: 600;
-	box-shadow: var(--shadow-sm);
-}
-
 /* ---------- States (loading / empty / error) ---------- */
 
 .ppm-state {
@@ -760,81 +434,13 @@ textarea.form-control {
 	}
 }
 
-/* ---------- Toasts ---------- */
-
-.ppm-toasts {
-	position: fixed;
-	inset-block-end: 18px;
-	inset-inline-end: 18px;
-	display: flex;
-	flex-direction: column;
-	gap: 9px;
-	z-index: 1200;
-	max-width: min(396px, calc(100vw - 36px));
-}
-
-.ppm-toast {
-	display: flex;
-	align-items: center;
-	gap: 9px;
-	padding: 12px 15px;
-	border-radius: var(--radius-lg);
-	background: #1d1d1d;
-	color: #f3f3f3;
-	font-size: 13.5px;
-	font-weight: 500;
-	box-shadow: var(--shadow-lg);
-	border-inline-start: 3px solid var(--info-accent);
-}
-
-.ppm-toast-success {
-	border-inline-start-color: var(--success);
-}
-
-.ppm-toast-error {
-	border-inline-start-color: var(--destructive);
-}
-
-/* ---------- Modal / dialog ---------- */
-
-.ppm-modal-backdrop {
-	position: fixed;
-	inset: 0;
-	background: var(--overlay);
-	display: flex;
-	align-items: flex-start;
-	justify-content: center;
-	padding: 36px 18px;
-	z-index: 1100;
-	overflow-y: auto;
-}
-
-.ppm-modal {
-	width: 100%;
-	max-width: 666px;
-	border-radius: 12px;
-	box-shadow: var(--shadow-lg);
-	animation: ppm-dialog-in 0.15s ease;
-}
-
-@keyframes ppm-dialog-in {
-	from {
-		opacity: 0;
-		transform: translateY(6px) scale(0.99);
-	}
-	to {
-		opacity: 1;
-		transform: none;
-	}
-}
+/* ---------- Dialog / form / list layout ---------- */
 
 .ppm-actions {
 	display: flex;
 	gap: 9px;
 	justify-content: flex-end;
 }
-
-/* ---------- Forms layout ---------- */
 
 .ppm-form-grid {
 	display: flex;
@@ -862,8 +468,6 @@ textarea.form-control {
 	flex: 0 0 auto;
 }
 
-/* ---------- List pages ---------- */
-
 .ppm-list-head {
 	flex-wrap: wrap;
 }
@@ -875,20 +479,10 @@ textarea.form-control {
 	flex-wrap: wrap;
 }
 
-.ppm-list-tools .form-control,
-.ppm-list-tools .form-select {
-	width: auto;
-	min-width: 180px;
-}
-
 .ppm-row-actions {
 	display: flex;
 	gap: 3px;
 	align-items: center;
-}
-
-.ppm-filter {
-	max-width: 270px;
 }
 
 .ppm-nowrap {
@@ -967,9 +561,7 @@ textarea.form-control {
 	font-variant-numeric: tabular-nums;
 }
 
-.ppm-stat .text-secondary {
-	font-size: 13px;
-}
+
 
 /* ---------- Logs ---------- */
 

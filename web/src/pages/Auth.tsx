@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, ApiError, setToken } from "../api/client";
+import { Alert, Button, FieldLabel, Input } from "../components/primitives";
 import { LangSwitch, ThemeSwitch } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
 
@@ -13,7 +14,7 @@ function AuthShell({ title, children }: { title: string; children: React.ReactNo
 					<div className="ppm-auth-head">
 						<img className="ppm-logo-lg" src="/logo.svg" alt="" width="54" height="54" />
 						<h2 className="ppm-auth-title">{title}</h2>
-						<div className="text-secondary">{t("appName")}</div>
+						<div className="text-muted-foreground">{t("appName")}</div>
 					</div>
 					{children}
 					<div className="ppm-auth-switches">
@@ -53,22 +54,18 @@ export function LoginPage() {
 	return (
 		<AuthShell title={t("loginTitle")}>
 			<form onSubmit={submit} noValidate>
-				{error && (
-					<div className="alert alert-danger" role="alert">
-						{error}
-					</div>
-				)}
+				{error && <Alert>{error}</Alert>}
 				<div className="ppm-field">
-					<label className="form-label">{t("email")}</label>
-					<input className="form-control" dir="ltr" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+					<FieldLabel>{t("email")}</FieldLabel>
+					<Input dir="ltr" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
 				</div>
 				<div className="ppm-field">
-					<label className="form-label">{t("password")}</label>
-					<input className="form-control" dir="ltr" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+					<FieldLabel>{t("password")}</FieldLabel>
+					<Input dir="ltr" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
 				</div>
-				<button type="submit" className="btn btn-primary w-100" disabled={submitting}>
+				<Button type="submit" variant="primary" className="w-full" disabled={submitting}>
 					{submitting ? t("loading") : t("login")}
-				</button>
+				</Button>
 			</form>
 		</AuthShell>
 	);
@@ -111,28 +108,24 @@ export function SetupPage() {
 	};
 	return (
 		<AuthShell title={t("setup")}>
-			<p className="text-secondary">{t("setupPreamble")}</p>
+			<p className="text-muted-foreground">{t("setupPreamble")}</p>
 			<form onSubmit={submit} noValidate>
-				{error && (
-					<div className="alert alert-danger" role="alert">
-						{error}
-					</div>
-				)}
+				{error && <Alert>{error}</Alert>}
 				<div className="ppm-field">
-					<label className="form-label">{t("name")}</label>
-					<input className="form-control" value={name} onChange={(e) => setName(e.target.value)} required />
+					<FieldLabel>{t("name")}</FieldLabel>
+					<Input value={name} onChange={(e) => setName(e.target.value)} required />
 				</div>
 				<div className="ppm-field">
-					<label className="form-label">{t("email")}</label>
-					<input className="form-control" dir="ltr" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+					<FieldLabel>{t("email")}</FieldLabel>
+					<Input dir="ltr" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
 				</div>
 				<div className="ppm-field">
-					<label className="form-label">{t("password")}</label>
-					<input className="form-control" dir="ltr" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+					<FieldLabel>{t("password")}</FieldLabel>
+					<Input dir="ltr" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
 				</div>
-				<button type="submit" className="btn btn-primary w-100" disabled={submitting}>
+				<Button type="submit" variant="primary" className="w-full" disabled={submitting}>
 					{submitting ? t("loading") : t("createAdmin")}
-				</button>
+				</Button>
 			</form>
 		</AuthShell>
 	);

@@ -4,6 +4,7 @@ import { ApiError, type Resource } from "../api/client";
 import { useLocale, type Dict } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
 import { EntityForm, type FieldDef } from "./Form";
+import { Button, Input } from "./primitives";
 import { ConfirmDelete, EmptyState, ErrorState, Spinner } from "./ui";
 
 export interface Column<T> {
@@ -102,17 +103,17 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 				<h3 className="card-title">{t(title)}</h3>
 				<div className="ppm-list-tools">
 					{searchText && (
-						<input
-							className="form-control"
+						<Input
+							className="min-w-[180px]"
 							type="search"
 							placeholder={t("search")}
 							value={query}
 							onChange={(e) => setQuery(e.target.value)}
 						/>
 					)}
-					<button type="button" className="btn btn-primary" onClick={() => setCreating(true)}>
+					<Button variant="primary" onClick={() => setCreating(true)}>
 						<IconPlus size={18} /> {t("create")}
-					</button>
+					</Button>
 				</div>
 			</div>
 			{state === "loading" ? (
@@ -142,16 +143,16 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 										<div className="ppm-row-actions">
 											{extraActions?.(row, load)}
 											{canToggle && (
-												<button type="button" className="btn btn-ghost-secondary btn-icon" title={t("enabled")} onClick={() => doToggle(row)}>
-													<IconPower size={18} className={row.enabled ?? !row.is_disabled ? "text-green" : "text-secondary"} />
-												</button>
+												<Button variant="ghost" iconOnly title={t("enabled")} onClick={() => doToggle(row)}>
+													<IconPower size={18} className={row.enabled ?? !row.is_disabled ? "text-success" : "text-muted-foreground"} />
+												</Button>
 											)}
-											<button type="button" className="btn btn-ghost-secondary btn-icon" title={t("edit")} onClick={() => setEditing(row)}>
+											<Button variant="ghost" iconOnly title={t("edit")} onClick={() => setEditing(row)}>
 												<IconEdit size={18} />
-											</button>
-											<button type="button" className="btn btn-ghost-danger btn-icon" title={t("delete")} onClick={() => setDeleting(row)}>
+											</Button>
+											<Button variant="ghost-danger" iconOnly title={t("delete")} onClick={() => setDeleting(row)}>
 												<IconTrash size={18} />
-											</button>
+											</Button>
 										</div>
 									</td>
 								</tr>

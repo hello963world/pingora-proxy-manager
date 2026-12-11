@@ -2,6 +2,7 @@ import { IconPlus, IconTrash } from "@tabler/icons-react";
 import { useMemo, useState } from "react";
 import { ApiError } from "../api/client";
 import { useLocale, type Dict } from "../context/LocaleContext";
+import { Alert, Button, FieldError, FieldLabel, Input, SelectField, Switch, Textarea } from "./primitives";
 import { Modal } from "./ui";
 
 export type FieldType =
@@ -41,32 +42,23 @@ function FieldInput({
 	invalid?: string;
 }) {
 	const { t } = useLocale();
-	const cls = `form-control${invalid ? " is-invalid" : ""}`;
 	if (field.type === "checkbox") {
 		return (
-			<label className="form-check form-switch ppm-field">
-				<input
-					type="checkbox"
-					className="form-check-input"
-					checked={Boolean(value)}
-					onChange={(e) => onChange(e.target.checked)}
-				/>
-				<span className="form-check-label">{t(field.label)}</span>
-			</label>
+			<div className="ppm-field">
+				<Switch checked={Boolean(value)} onChange={onChange} label={t(field.label)} />
+			</div>
 		);
 	}
 	if (field.type === "select") {
 		return (
 			<div className="ppm-field">
-				<label className="form-label">{t(field.label)}</label>
-				<select className="form-select" value={String(value ?? "")} onChange={(e) => onChange(e.target.value)}>
-					{field.options?.map((o) => (
-						<option key={String(o.value)} value={String(o.value)}>
-							{o.label}
-						</option>
-					))}
-				</select>
-				{invalid && <div className="invalid-feedback d-block">{invalid}</div>}
+				<FieldLabel>{t(field.label)}</FieldLabel>
+				<SelectField
+					value={String(value ?? "")}
+					onChange={onChange}
+					options={(field.options ?? []).map((o) => ({ value: String(o.value), label: o.label }))}
+				/>
+				{invalid && <FieldError>{invalid}</FieldError>}
 			</div>
 		);
 	}
@@ -74,25 +66,25 @@ function FieldInput({
 		const text = Array.isArray(value) ? (value as string[]).join("\n") : "";
 		return (
 			<div className="ppm-field">
-				<label className="form-label">{t(field.label)}</label>
-				<textarea
-					className={cls}
+				<FieldLabel>{t(field.label)}</FieldLabel>
+				<Textarea
 					rows={3}
 					dir="ltr"
 					value={text}
 					placeholder={t("domainsHint")}
+					invalid={Boolean(invalid)}
 					onChange={(e) => onChange(e.target.value.split("\n").map((s) => s.trim()).filter(Boolean))}
 				/>
-				{invalid && <div className="invalid-feedback d-block">{invalid}</div>}
+				{invalid && <FieldError>{invalid}</FieldError>}
 			</div>
 		);
 	}
 	if (field.type === "textarea") {
 		return (
 			<div className="ppm-field">
-				<label className="form-label">{t(field.label)}</label>
-				<textarea className={cls} rows={4} dir="ltr" value={String(value ?? "")} onChange={(e) => onChange(e.target.value)} />
-				{invalid && <div className="invalid-feedback d-block">{invalid}</div>}
+				<FieldLabel>{t(field.label)}</FieldLabel>
+				<Textarea rows={4} dir="ltr" value={String(value ?? "")} invalid={Boolean(invalid)} onChange={(e) => onChange(e.target.value)} />
+				{invalid && <FieldError>{invalid}</FieldError>}
 			</div>
 		);
 	}
@@ -123,30 +115,23 @@ function FieldInput({
 					: { address: "", directive: "allow" };
 		return (
 			<div className="ppm-field">
-				<label className="form-label">{t(field.label)}</label>
+				<FieldLabel>{t(field.label)}</FieldLabel>
 				{rows.map((row, i) => (
 					<div key={i} className="ppm-subrow">
 						{cols.map((c) =>
 							c.type === "select" ? (
-								<select
+								<SelectField
 									key={c.key}
-									className="form-select"
 									value={String(row[c.key] ?? "")}
-									onChange={(e) => {
-										const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: e.target.value } : r));
+									onChange={(v) => {
+										const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
 										onChange(next);
 									}}
-								>
-									{c.options?.map((o) => (
-										<option key={o} value={o}>
-											{o}
-										</option>
-									))}
-								</select>
+									options={(c.options ?? []).map((o) => ({ value: o, label: o }))}
+								/>
 							) : (
-								<input
+								<Input
 									key={c.key}
-									className="form-control"
 									dir="ltr"
 									type={c.type}
 									placeholder={t(c.label)}
@@ -159,33 +144,28 @@ function FieldInput({
 								/>
 							),
 						)}
-						<button
-							type="button"
-							className="btn btn-ghost-danger btn-icon"
-							aria-label={t("delete")}
-							onClick={() => onChange(rows.filter((_, j) => j !== i))}
-						>
+						<Button variant="ghost-danger" iconOnly aria-label={t("delete")} onClick={() => onChange(rows.filter((_, j) => j !== i))}>
 							<IconTrash size={18} />
-						</button>
+						</Button>
 					</div>
 				))}
-				<button type="button" className="btn btn-outline-primary btn-sm" onClick={() => onChange([...rows, blank])}>
+				<Button variant="outline-primary" size="sm" onClick={() => onChange([...rows, blank])}>
 					<IconPlus size={18} /> {t("addRow")}
-				</button>
+				</Button>
 			</div>
 		);
 	}
 	return (
 		<div className="ppm-field">
-			<label className="form-label">{t(field.label)}</label>
-			<input
-				className={cls}
+			<FieldLabel>{t(field.label)}</FieldLabel>
+			<Input
 				dir={field.type === "email" || field.type === "number" ? "ltr" : undefined}
 				type={field.type === "number" ? "number" : field.type}
 				value={value === null || value === undefined ? "" : String(value)}
+				invalid={Boolean(invalid)}
 				onChange={(e) => onChange(field.type === "number" ? Number(e.target.value) : e.target.value)}
 			/>
-			{invalid && <div className="invalid-feedback d-block">{invalid}</div>}
+			{invalid && <FieldError>{invalid}</FieldError>}
 		</div>
 	);
 }
@@ -239,9 +219,9 @@ export function EntityForm({
 			<form onSubmit={submit} noValidate>
 				<div className="card-body ppm-form-grid">
 					{serverError && (
-						<div className="alert alert-danger" role="alert">
+						<Alert>
 							{t("serverError")}: {serverError}
-						</div>
+						</Alert>
 					)}
 					{fields.map((f) => (
 						<FieldInput
@@ -254,12 +234,12 @@ export function EntityForm({
 					))}
 				</div>
 				<div className="card-footer ppm-actions">
-					<button type="submit" className="btn btn-primary" disabled={submitting}>
+					<Button type="submit" variant="primary" disabled={submitting}>
 						{submitting ? t("loading") : t("save")}
-					</button>
-					<button type="button" className="btn" onClick={onClose} disabled={submitting}>
+					</Button>
+					<Button onClick={onClose} disabled={submitting}>
 						{t("cancel")}
-					</button>
+					</Button>
 				</div>
 			</form>
 		</Modal>

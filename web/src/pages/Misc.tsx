@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, resource } from "../api/client";
 import type { AuditLogEntry, ProxyHost, SettingsData } from "../api/types";
+import { Alert, Button, FieldLabel, Input, SelectField, Switch, Textarea } from "../components/primitives";
 import { EmptyState, ErrorState, Spinner } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
@@ -36,8 +37,8 @@ export function AuditLogPage() {
 		<div className="card">
 			<div className="card-header ppm-list-head">
 				<h3 className="card-title">{t("auditLog")}</h3>
-				<input
-					className="form-control ppm-filter"
+				<Input
+					className="max-w-[270px]"
 					type="search"
 					placeholder={t("filter")}
 					value={filter}
@@ -125,25 +126,25 @@ export function LogsPage() {
 			<div className="card-header ppm-list-head">
 				<h3 className="card-title">{t("logs")}</h3>
 				<div className="ppm-list-tools">
-					<select className="form-select" value={source} onChange={(e) => setSource(e.target.value)}>
-						<option value="global">{t("globalLog")}</option>
-						{hosts.map((h) => (
-							<option key={h.id} value={String(h.id)}>
-								{h.domain_names[0] ?? `#${h.id}`}
-							</option>
-						))}
-					</select>
-					<input
-						className="form-control"
+					<SelectField
+						className="min-w-[180px]"
+						value={source}
+						onChange={setSource}
+						options={[
+							{ value: "global", label: t("globalLog") },
+							...hosts.map((h) => ({ value: String(h.id), label: h.domain_names[0] ?? `#${h.id}` })),
+						]}
+					/>
+					<Input
+						className="min-w-[180px]"
 						type="search"
 						placeholder={t("search")}
 						value={query}
 						onChange={(e) => setQuery(e.target.value)}
 					/>
-					<label className="form-check form-switch ppm-nowrap">
-						<input type="checkbox" className="form-check-input" checked={auto} onChange={(e) => setAuto(e.target.checked)} />
-						<span className="form-check-label">{t("autoRefresh")}</span>
-					</label>
+					<span className="ppm-nowrap">
+						<Switch checked={auto} onChange={setAuto} label={t("autoRefresh")} />
+					</span>
 				</div>
 			</div>
 			{state === "loading" ? (
@@ -199,28 +200,23 @@ export function SettingsPage() {
 			</div>
 			<form onSubmit={submit}>
 				<div className="card-body ppm-form-grid">
-					{serverError && (
-						<div className="alert alert-danger" role="alert">
-							{serverError}
-						</div>
-					)}
+					{serverError && <Alert>{serverError}</Alert>}
 					<div className="ppm-field">
-						<label className="form-label">{t("defaultHost")}</label>
-						<select
-							className="form-select"
+						<FieldLabel>{t("defaultHost")}</FieldLabel>
+						<SelectField
 							value={data.default_host ?? "404"}
-							onChange={(e) => setData((p) => ({ ...p, default_host: e.target.value }))}
-						>
-							<option value="404">404</option>
-							<option value="redirect">redirect</option>
-							<option value="custom">custom</option>
-						</select>
+							onChange={(v) => setData((p) => ({ ...p, default_host: v }))}
+							options={[
+								{ value: "404", label: "404" },
+								{ value: "redirect", label: "redirect" },
+								{ value: "custom", label: "custom" },
+							]}
+						/>
 					</div>
 					{data.default_host === "redirect" && (
 						<div className="ppm-field">
-							<label className="form-label">{t("forwardDomain")}</label>
-							<input
-								className="form-control"
+							<FieldLabel>{t("forwardDomain")}</FieldLabel>
+							<Input
 								dir="ltr"
 								value={data.default_redirect_url ?? ""}
 								onChange={(e) => setData((p) => ({ ...p, default_redirect_url: e.target.value }))}
@@ -229,9 +225,8 @@ export function SettingsPage() {
 					)}
 					{data.default_host === "custom" && (
 						<div className="ppm-field">
-							<label className="form-label">{t("advancedConfig")}</label>
-							<textarea
-								className="form-control"
+							<FieldLabel>{t("advancedConfig")}</FieldLabel>
+							<Textarea
 								rows={4}
 								dir="ltr"
 								value={data.default_custom_html ?? ""}
@@ -239,19 +234,16 @@ export function SettingsPage() {
 							/>
 						</div>
 					)}
-					<label className="form-check form-switch ppm-field">
-						<input
-							type="checkbox"
-							className="form-check-input"
-							checked={Boolean(data.force_ssl_admin)}
-							onChange={(e) => setData((p) => ({ ...p, force_ssl_admin: e.target.checked }))}
-						/>
-						<span className="form-check-label">{t("forceSslAdmin")}</span>
-					</label>
 					<div className="ppm-field">
-						<label className="form-label">{t("sessionTimeout")}</label>
-						<input
-							className="form-control"
+						<Switch
+							checked={Boolean(data.force_ssl_admin)}
+							onChange={(c) => setData((p) => ({ ...p, force_ssl_admin: c }))}
+							label={t("forceSslAdmin")}
+						/>
+					</div>
+					<div className="ppm-field">
+						<FieldLabel>{t("sessionTimeout")}</FieldLabel>
+						<Input
 							dir="ltr"
 							type="number"
 							min={3}
@@ -260,17 +252,21 @@ export function SettingsPage() {
 						/>
 					</div>
 					<div className="ppm-field">
-						<label className="form-label">{t("language")}</label>
-						<select className="form-select" value={lang} onChange={(e) => setLang(e.target.value as "fa" | "en")}>
-							<option value="fa">فارسی</option>
-							<option value="en">English</option>
-						</select>
+						<FieldLabel>{t("language")}</FieldLabel>
+						<SelectField
+							value={lang}
+							onChange={(v) => setLang(v as "fa" | "en")}
+							options={[
+								{ value: "fa", label: "فارسی" },
+								{ value: "en", label: "English" },
+							]}
+						/>
 					</div>
 				</div>
 				<div className="card-footer ppm-actions">
-					<button type="submit" className="btn btn-primary" disabled={submitting}>
+					<Button type="submit" variant="primary" disabled={submitting}>
 						{submitting ? t("loading") : t("save")}
-					</button>
+					</Button>
 				</div>
 			</form>
 		</div>

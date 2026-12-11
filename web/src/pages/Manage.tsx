@@ -4,6 +4,7 @@ import { ApiError, resource, type Resource } from "../api/client";
 import type { AccessList, Certificate, User } from "../api/types";
 import { CrudPage, type Column } from "../components/CrudPage";
 import type { FieldDef } from "../components/Form";
+import { Button } from "../components/primitives";
 import { Badge } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
@@ -63,18 +64,18 @@ export function CertificatesPage() {
 			canToggle={false}
 			extraActions={(row) => (
 				<>
-					<button type="button" className="btn btn-ghost-secondary btn-icon" title={t("renew")} onClick={() => run("renew")(row)}>
+					<Button variant="ghost" iconOnly title={t("renew")} onClick={() => run("renew")(row)}>
 						<IconRefresh size={18} />
-					</button>
-					<button type="button" className="btn btn-ghost-secondary btn-icon" title={t("validate")} onClick={() => run("validate")(row)}>
+					</Button>
+					<Button variant="ghost" iconOnly title={t("validate")} onClick={() => run("validate")(row)}>
 						<IconShieldCheck size={18} />
-					</button>
-					<button type="button" className="btn btn-ghost-secondary btn-icon" title={t("testHttp")} onClick={() => run("test-http")(row)}>
+					</Button>
+					<Button variant="ghost" iconOnly title={t("testHttp")} onClick={() => run("test-http")(row)}>
 						<IconWorldWww size={18} />
-					</button>
-					<button type="button" className="btn btn-ghost-secondary btn-icon" title={t("download")} onClick={() => run("download")(row)}>
+					</Button>
+					<Button variant="ghost" iconOnly title={t("download")} onClick={() => run("download")(row)}>
 						<IconDownload size={18} />
-					</button>
+					</Button>
 				</>
 			)}
 		/>
