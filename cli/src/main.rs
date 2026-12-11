@@ -14,6 +14,9 @@ mod client;
 mod cloudflare_cmd;
 mod config;
 mod core;
+mod mcp;
+mod mcp_cloudflare;
+mod mcp_resources;
 mod output;
 mod resources;
 
@@ -48,7 +51,11 @@ fn build_app() -> Command {
         );
     let app = core::register(app);
     let app = resources::register(app);
-    cloudflare_cmd::register(app)
+    let app = cloudflare_cmd::register(app);
+    app.subcommand(
+        Command::new("mcp")
+            .about("Run the Model Context Protocol server over stdio"),
+    )
 }
 
 fn run() -> Result<()> {
@@ -70,6 +77,10 @@ fn run() -> Result<()> {
         println!();
         return Ok(());
     };
+
+    if name == "mcp" {
+        return mcp::serve(&ctx.client);
+    }
 
     let result = core::dispatch(&ctx, name, sub)
         .or_else(|| resources::dispatch(&ctx, name, sub))
