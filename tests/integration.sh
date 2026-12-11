@@ -244,9 +244,18 @@ for _ in $(seq 1 18); do
 done
 
 # --- 5. Proxy host serves traffic over HTTPS --------------------------------
-code=$(curl -sk -o "$BODY_FILE" -w '%{http_code}' \
-  --resolve "$TEST_HOST:$HTTPS_PORT:$BASE" -H "Host: $TEST_HOST" \
-  "https://$TEST_HOST:$HTTPS_PORT/")
+# The data plane applies new hosts on its 5s snapshot poll, so the first
+# HTTPS attempts inside that window can still fail (000/502). Retry like
+# scenario 12 does until the host is fully live, up to ~15s.
+code=000
+for _ in $(seq 1 15); do
+  code=$(curl -sk -o "$BODY_FILE" -w '%{http_code}' \
+    --resolve "$TEST_HOST:$HTTPS_PORT:$BASE" -H "Host: $TEST_HOST" \
+    "https://$TEST_HOST:$HTTPS_PORT/" 2>/dev/null || true)
+  [ -z "$code" ] && code=000
+  [ "$code" = "200" ] && break
+  sleep 1
+done
 check "proxy host answers on 443" "$code" 200
 
 # --- 6. Unknown host -> 404 --------------------------------------------------
