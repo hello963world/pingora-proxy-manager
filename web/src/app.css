@@ -342,167 +342,20 @@ body {
 	-webkit-font-smoothing: antialiased;
 }
 
-a {
-	color: var(--link);
-}
+/* No global anchor color: every link in the panel renders through a
+   coss component (Button / SidebarMenuButton) that carries its own text
+   color. A global `a { color: var(--link) }` painted all sidebar nav
+   links link-blue — a direct element rule beats the inherited sidebar
+   foreground (live find, 2026-12-11). Anchors inherit color. */
 
 ::selection {
 	background: rgba(246, 130, 31, 0.3);
 }
 
-/* ---------- App shell & sidebar ---------- */
-
-.ppm-shell {
-	display: flex;
-	min-height: 100vh;
-	align-items: stretch;
-}
-
-.ppm-sidebar {
-	width: var(--sidebar-w);
-	flex: 0 0 var(--sidebar-w);
-	display: flex;
-	flex-direction: column;
-	gap: 18px;
-	padding: 12px;
-	border-inline-end: 1px solid var(--border);
-	background: var(--surface);
-	position: sticky;
-	top: 0;
-	height: 100vh;
-	overflow-y: auto;
-}
-
-.ppm-brand {
-	display: flex;
-	align-items: center;
-	gap: 9px;
-	padding: 6px 9px;
-}
-
-.ppm-logo {
-	width: 30px;
-	height: 30px;
-	flex: 0 0 auto;
-	border-radius: 9px;
-}
-
-.ppm-brand-text {
-	display: flex;
-	flex-direction: column;
-	min-width: 0;
-	line-height: 1.35;
-}
-
-.ppm-brand-name {
-	font-size: 14px;
-	font-weight: 600;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
-}
-
-.ppm-brand-version {
-	font-size: 12px;
-	color: var(--muted-foreground);
-}
-
-.ppm-nav {
-	display: flex;
-	flex-direction: column;
-	gap: 18px;
-	flex: 1;
-}
-
-.ppm-nav-group {
-	display: flex;
-	flex-direction: column;
-	gap: 3px;
-}
-
-.ppm-nav-label {
-	padding: 0 9px 3px;
-	font-size: 11px;
-	font-weight: 500;
-	color: var(--muted-foreground);
-}
-
-.ppm-nav-item {
-	display: flex;
-	align-items: center;
-	gap: 9px;
-	padding: 6px 9px;
-	border-radius: var(--radius);
-	color: var(--muted-foreground);
-	font-size: 13px;
-	font-weight: 500;
-	text-decoration: none;
-	transition: background-color 0.12s ease, color 0.12s ease;
-}
-
-.ppm-nav-item svg {
-	flex: 0 0 auto;
-}
-
-.ppm-nav-item:hover {
-	background: var(--surface-hover);
-	color: var(--foreground);
-	text-decoration: none;
-}
-
-.ppm-nav-item.active {
-	background: var(--surface-muted);
-	color: var(--foreground);
-	font-weight: 600;
-}
-
-.ppm-sidebar-foot {
-	display: flex;
-	flex-direction: column;
-	gap: 9px;
-	padding-top: 12px;
-	border-top: 1px solid var(--border);
-}
-
-.ppm-user-card {
-	display: flex;
-	align-items: center;
-	gap: 9px;
-	padding: 6px 9px;
-}
-
-
-.ppm-user-meta {
-	display: flex;
-	flex-direction: column;
-	min-width: 0;
-	flex: 1;
-	line-height: 1.35;
-}
-
-.ppm-user-name {
-	font-size: 13px;
-	font-weight: 500;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
-}
-
-.ppm-user-email {
-	font-size: 12px;
-	color: var(--muted-foreground);
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
-}
-
-.ppm-main {
-	flex: 1;
-	min-width: 0;
-	display: flex;
-	flex-direction: column;
-	background: var(--background);
-}
+/* ---------- App shell ----------
+   Composed from the real coss Sidebar components
+   (src/components/ui/sidebar.tsx + sheet.tsx); the shell
+   carries no custom CSS — sidebar tokens live above. */
 
 
 /* ---------- Page composition (sticky header + body) ---------- */
@@ -741,43 +594,6 @@ a {
 }
 
 @media (max-width: 900px) {
-	.ppm-shell {
-		flex-direction: column;
-	}
-	.ppm-sidebar {
-		width: 100%;
-		flex: none;
-		height: auto;
-		position: static;
-		border-inline-end: none;
-		border-bottom: 1px solid var(--border);
-	}
-	.ppm-nav {
-		flex-direction: row;
-		flex-wrap: nowrap;
-		overflow-x: auto;
-		gap: 12px;
-		padding-bottom: 3px;
-	}
-	.ppm-nav-group {
-		flex-direction: row;
-		align-items: center;
-		gap: 3px;
-	}
-	.ppm-nav-label {
-		display: none;
-	}
-	.ppm-nav-item {
-		white-space: nowrap;
-	}
-	.ppm-sidebar-foot {
-		flex-direction: row;
-		align-items: center;
-		flex-wrap: wrap;
-	}
-	.ppm-sidebar-foot > * {
-		flex: 1 1 auto;
-	}
 	.ppm-dash-grid {
 		grid-template-columns: minmax(0, 1fr);
 	}
@@ -786,6 +602,16 @@ a {
 	}
 	.ppm-page-body {
 		padding: 18px;
+	}
+}
+
+/* Page container on wide screens: 36px padding (header aligns). */
+@media (min-width: 1280px) {
+	.ppm-page-header {
+		padding-inline: 36px;
+	}
+	.ppm-page-body {
+		padding: 36px;
 	}
 }
 

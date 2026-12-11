@@ -1,9 +1,10 @@
 import { IconPlus, IconTrash } from "@tabler/icons-react";
 import { useMemo, useState } from "react";
 import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
+import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { ApiError } from "../api/client";
 import { useLocale, type Dict } from "../context/LocaleContext";
-import { Alert, Button, FieldError, FieldHelp, FieldLabel, Input, SelectField, Switch, Textarea } from "./primitives";
+import { Alert, Button, Input, SelectField, Switch, Textarea } from "./primitives";
 import { Modal } from "./ui";
 
 export type FieldType =
@@ -32,6 +33,24 @@ export interface FieldDef {
 
 type Values = Record<string, unknown>;
 
+/** Required asterisk inside a coss FieldLabel (primary color, as before). */
+function RequiredMark() {
+	return (
+		<span aria-hidden="true" className="ms-1 text-primary">
+			*
+		</span>
+	);
+}
+
+/**
+ * One form field in the real coss Field composition (ui/field):
+ * Field.Root carries the validity state — the `invalid` prop is driven
+ * by this panel's manual error strings (Base UI's documented path for
+ * externally controlled validity) — FieldLabel labels the control,
+ * FieldDescription carries the help text and FieldError renders the
+ * error string (`match` forces visibility under external control,
+ * since the message does not come from Base UI's own validation).
+ */
 function FieldInput({
 	field,
 	value,
@@ -45,41 +64,51 @@ function FieldInput({
 }) {
 	const { t } = useLocale();
 	if (field.type === "checkbox") {
-		// coss settings-row: title + muted description at the start, switch at the end.
+		// coss settings-row inside a Field: label + description at the
+		// start, switch at the end. FieldLabel is a real <label> bound to
+		// the switch, so clicking the label still toggles it.
 		return (
-			<div className="ppm-field ppm-field-wide">
-				<label className="flex cursor-pointer items-center justify-between gap-3 py-1.5">
-					<span className="min-w-0">
-						<span className="block text-[13.5px] font-medium text-foreground">{t(field.label)}</span>
-						{field.help && (
-							<span className="mt-0.5 block text-[12px] leading-normal text-muted-foreground">{t(field.help)}</span>
-						)}
-					</span>
+			<Field invalid={Boolean(invalid)}>
+				<div className="flex w-full items-center justify-between gap-3 py-1.5">
+					<div className="min-w-0">
+						<FieldLabel>
+							{t(field.label)}
+							{field.required && <RequiredMark />}
+						</FieldLabel>
+						{field.help && <FieldDescription className="mt-0.5">{t(field.help)}</FieldDescription>}
+					</div>
 					<Switch checked={Boolean(value)} onChange={onChange} />
-				</label>
-			</div>
+				</div>
+				{invalid && <FieldError match>{invalid}</FieldError>}
+			</Field>
 		);
 	}
 	if (field.type === "select") {
 		return (
-			<div className="ppm-field">
-				<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
+			<Field invalid={Boolean(invalid)}>
+				<FieldLabel>
+					{t(field.label)}
+					{field.required && <RequiredMark />}
+				</FieldLabel>
 				<SelectField
 					value={String(value ?? "")}
 					onChange={onChange}
 					invalid={Boolean(invalid)}
 					options={(field.options ?? []).map((o) => ({ value: String(o.value), label: o.label }))}
 				/>
-				{field.help && <FieldHelp>{t(field.help)}</FieldHelp>}
-				{invalid && <FieldError>{invalid}</FieldError>}
-			</div>
+				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
+				{invalid && <FieldError match>{invalid}</FieldError>}
+			</Field>
 		);
 	}
 	if (field.type === "domains") {
 		const text = Array.isArray(value) ? (value as string[]).join("\n") : "";
 		return (
-			<div className="ppm-field ppm-field-wide">
-				<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
+			<Field invalid={Boolean(invalid)}>
+				<FieldLabel>
+					{t(field.label)}
+					{field.required && <RequiredMark />}
+				</FieldLabel>
 				<Textarea
 					rows={3}
 					dir="ltr"
@@ -87,19 +116,22 @@ function FieldInput({
 					invalid={Boolean(invalid)}
 					onChange={(e) => onChange(e.target.value.split("\n").map((s) => s.trim()).filter(Boolean))}
 				/>
-				<FieldHelp>{t("domainsHint")}</FieldHelp>
-				{invalid && <FieldError>{invalid}</FieldError>}
-			</div>
+				<FieldDescription>{t("domainsHint")}</FieldDescription>
+				{invalid && <FieldError match>{invalid}</FieldError>}
+			</Field>
 		);
 	}
 	if (field.type === "textarea") {
 		return (
-			<div className="ppm-field ppm-field-wide">
-				<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
+			<Field invalid={Boolean(invalid)}>
+				<FieldLabel>
+					{t(field.label)}
+					{field.required && <RequiredMark />}
+				</FieldLabel>
 				<Textarea rows={4} dir="ltr" value={String(value ?? "")} invalid={Boolean(invalid)} onChange={(e) => onChange(e.target.value)} />
-				{field.help && <FieldHelp>{t(field.help)}</FieldHelp>}
-				{invalid && <FieldError>{invalid}</FieldError>}
-			</div>
+				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
+				{invalid && <FieldError match>{invalid}</FieldError>}
+			</Field>
 		);
 	}
 	if (field.type === "locations" || field.type === "authItems" || field.type === "clients") {
@@ -128,64 +160,72 @@ function FieldInput({
 					? { username: "", password: "" }
 					: { address: "", directive: "allow" };
 		return (
-			<div className="ppm-field ppm-field-wide">
-				<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
-				{rows.map((row, i) => (
-					<div key={i} className="mb-3 rounded-xl border bg-muted p-3">
-						<div className="flex items-center gap-1.5">
-							{cols.map((c) =>
-								c.type === "select" ? (
-									<SelectField
-										key={c.key}
-										className="min-w-0 flex-1"
-										ariaLabel={t(c.label)}
-										value={String(row[c.key] ?? "")}
-										onChange={(v) => {
-											const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
-											onChange(next);
-										}}
-										options={(c.options ?? []).map((o) => ({ value: o, label: o }))}
-									/>
-								) : (
-									<Input
-										key={c.key}
-										className="min-w-0 flex-1"
-										dir="ltr"
-										type={c.type}
-										placeholder={t(c.label)}
-										aria-label={t(c.label)}
-										value={String(row[c.key] ?? "")}
-										onChange={(e) => {
-											const v = c.type === "number" ? Number(e.target.value) : e.target.value;
-											const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
-											onChange(next);
-										}}
-									/>
-								),
-							)}
-							<Button
-								variant="ghost-danger"
-								iconOnly
-								className="shrink-0"
-								aria-label={t("delete")}
-								onClick={() => onChange(rows.filter((_, j) => j !== i))}
-							>
-								<IconTrash size={18} />
-							</Button>
+			<Field invalid={Boolean(invalid)}>
+				<FieldLabel>
+					{t(field.label)}
+					{field.required && <RequiredMark />}
+				</FieldLabel>
+				<div className="flex w-full flex-col gap-3">
+					{rows.map((row, i) => (
+						<div key={i} className="rounded-xl border bg-muted p-3">
+							<div className="flex items-center gap-1.5">
+								{cols.map((c) =>
+									c.type === "select" ? (
+										<SelectField
+											key={c.key}
+											className="min-w-0 flex-1"
+											ariaLabel={t(c.label)}
+											value={String(row[c.key] ?? "")}
+											onChange={(v) => {
+												const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
+												onChange(next);
+											}}
+											options={(c.options ?? []).map((o) => ({ value: o, label: o }))}
+										/>
+									) : (
+										<Input
+											key={c.key}
+											className="min-w-0 flex-1"
+											dir="ltr"
+											type={c.type}
+											placeholder={t(c.label)}
+											aria-label={t(c.label)}
+											value={String(row[c.key] ?? "")}
+											onChange={(e) => {
+												const v = c.type === "number" ? Number(e.target.value) : e.target.value;
+												const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
+												onChange(next);
+											}}
+										/>
+									),
+								)}
+								<Button
+									variant="ghost-danger"
+									iconOnly
+									className="shrink-0"
+									aria-label={t("delete")}
+									onClick={() => onChange(rows.filter((_, j) => j !== i))}
+								>
+									<IconTrash size={18} />
+								</Button>
+							</div>
 						</div>
-					</div>
-				))}
-				<Button className="w-full border-dashed" onClick={() => onChange([...rows, blank])}>
-					<IconPlus size={15} /> {t("addRow")}
-				</Button>
-				{field.help && <FieldHelp>{t(field.help)}</FieldHelp>}
-				{invalid && <FieldError>{invalid}</FieldError>}
-			</div>
+					))}
+					<Button className="w-full border-dashed" onClick={() => onChange([...rows, blank])}>
+						<IconPlus size={15} /> {t("addRow")}
+					</Button>
+				</div>
+				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
+				{invalid && <FieldError match>{invalid}</FieldError>}
+			</Field>
 		);
 	}
 	return (
-		<div className="ppm-field">
-			<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
+		<Field invalid={Boolean(invalid)}>
+			<FieldLabel>
+				{t(field.label)}
+				{field.required && <RequiredMark />}
+			</FieldLabel>
 			<Input
 				dir={field.type === "email" || field.type === "number" ? "ltr" : undefined}
 				type={field.type === "number" ? "number" : field.type}
@@ -193,9 +233,9 @@ function FieldInput({
 				invalid={Boolean(invalid)}
 				onChange={(e) => onChange(field.type === "number" ? Number(e.target.value) : e.target.value)}
 			/>
-			{field.help && <FieldHelp>{t(field.help)}</FieldHelp>}
-			{invalid && <FieldError>{invalid}</FieldError>}
-		</div>
+			{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
+			{invalid && <FieldError match>{invalid}</FieldError>}
+		</Field>
 	);
 }
 
@@ -277,13 +317,13 @@ export function EntityForm({
 	return (
 		<Modal title={title} description={description} wide={wide} onClose={onClose} dirty={dirty && !submitting}>
 			<form onSubmit={submit} noValidate className="flex min-h-0 flex-col">
-				<DialogPanel className="ppm-form-grid">
+				{/* coss form particles are single-column: fields stack with
+				    an 18px rhythm inside the dialog panel. */}
+				<DialogPanel className="flex flex-col gap-[18px]">
 					{serverError && (
-						<div className="ppm-field-wide">
-							<Alert>
-								{t("serverError")}: {serverError}
-							</Alert>
-						</div>
+						<Alert>
+							{t("serverError")}: {serverError}
+						</Alert>
 					)}
 					{fields.map((f) => (
 						<FieldInput

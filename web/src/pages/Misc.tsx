@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Badge as CossBadge } from "@/components/ui/badge";
-import { Card, CardFooter, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
+import { Frame, FrameFooter, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, resource } from "../api/client";
 import type { AuditLogEntry, ProxyHost, SettingsData } from "../api/types";
@@ -81,7 +81,12 @@ export function AuditLogPage() {
 						<TableBody>
 							{filtered.map((r) => (
 								<TableRow key={r.id}>
-									<TableCell className="leading-normal whitespace-normal">{r.user_name ?? r.user_id}</TableCell>
+									<TableCell className="leading-normal whitespace-normal">
+										<div className="font-medium">{r.user_name ?? `#${r.user_id}`}</div>
+										{r.user_name && (
+											<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums">#{r.user_id}</div>
+										)}
+									</TableCell>
 									<TableCell className="leading-normal whitespace-normal">
 										<ActionPill>
 											<span dir="ltr">{r.action}</span>
@@ -196,11 +201,12 @@ export function LogsPage() {
 
 	return (
 		<div className="ppm-page">
-			<PageHeader
-				title={t("logs")}
-				description={t("descLogs")}
-				actions={
-					<div className="ppm-list-tools">
+			<PageHeader title={t("logs")} description={t("descLogs")} />
+			<div className="ppm-page-body">
+				{/* coss Frame composition: toolbar zone on the frame's muted
+				    header band, the code view inside the framed panel. */}
+				<Frame>
+					<FrameHeader className="flex-row flex-wrap items-center gap-[9px] py-3">
 						<SelectField
 							className="min-w-[180px]"
 							value={source}
@@ -217,29 +223,27 @@ export function LogsPage() {
 							value={query}
 							onChange={(e) => setQuery(e.target.value)}
 						/>
-						<span className="ppm-nowrap">
+						<span className="whitespace-nowrap">
 							<Switch checked={auto} onChange={setAuto} label={t("autoRefresh")} />
 						</span>
-					</div>
-				}
-			/>
-			<div className="ppm-page-body">
-				{state === "loading" ? (
-					<Spinner />
-				) : shown.length === 0 ? (
-					<EmptyState text={t("noLogs")} />
-				) : (
-					<Card className="overflow-hidden">
-						<div
-							className="max-h-[540px] overflow-auto bg-code p-[18px] font-mono text-[12.5px] leading-[1.8] text-code-foreground"
-							dir="ltr"
-						>
-							{shown.map((line, i) => (
-								<LogLine key={i} line={line} />
-							))}
-						</div>
-					</Card>
-				)}
+					</FrameHeader>
+					<FramePanel className="overflow-hidden p-0">
+						{state === "loading" ? (
+							<Spinner />
+						) : shown.length === 0 ? (
+							<EmptyState text={t("noLogs")} />
+						) : (
+							<div
+								className="max-h-[540px] overflow-auto bg-code p-[18px] font-mono text-[12.5px] leading-[1.8] text-code-foreground"
+								dir="ltr"
+							>
+								{shown.map((line, i) => (
+									<LogLine key={i} line={line} />
+								))}
+							</div>
+						)}
+					</FramePanel>
+				</Frame>
 			</div>
 		</div>
 	);
@@ -313,100 +317,104 @@ export function SettingsPage() {
 		<div className="ppm-page">
 			<PageHeader title={t("settings")} description={t("descSettings")} />
 			<div className="ppm-page-body">
-				<form onSubmit={submit} className="flex flex-col gap-[18px]">
-					<Card>
-						<CardHeader className="border-b px-[18px] py-3">
-							<CardTitle className="text-[14px]">{t("generalGroup")}</CardTitle>
-						</CardHeader>
-						<CardPanel className="p-[18px]">
-							{serverError && <Alert>{serverError}</Alert>}
-							<div className="divide-y divide-border">
-								<SettingRow title={t("defaultHost")} desc={t("defaultHostDesc")}>
-									<SelectField
-										className="w-[180px]"
-										value={data.default_host ?? "404"}
-										onChange={(v) => setData((p) => ({ ...p, default_host: v }))}
-										options={[
-											{ value: "404", label: "404" },
-											{ value: "redirect", label: "redirect" },
-											{ value: "custom", label: "custom" },
-										]}
-									/>
-								</SettingRow>
-								{data.default_host === "redirect" && (
-									<SettingRow title={t("forwardDomain")}>
-										<Input
-											className="w-[270px] tabular-nums"
-											dir="ltr"
-											value={data.default_redirect_url ?? ""}
-											onChange={(e) => setData((p) => ({ ...p, default_redirect_url: e.target.value }))}
+				{/* coss framed settings: constrained 768px column, one Frame
+				    per group (header + settings rows), save in the frame footer. */}
+				<div className="mx-auto w-full max-w-[768px]">
+					<form onSubmit={submit} className="flex flex-col gap-[18px]">
+						<Frame>
+							<FrameHeader>
+								<FrameTitle>{t("generalGroup")}</FrameTitle>
+							</FrameHeader>
+							<FramePanel>
+								{serverError && <Alert>{serverError}</Alert>}
+								<div className="divide-y divide-border">
+									<SettingRow title={t("defaultHost")} desc={t("defaultHostDesc")}>
+										<SelectField
+											className="w-[180px]"
+											value={data.default_host ?? "404"}
+											onChange={(v) => setData((p) => ({ ...p, default_host: v }))}
+											options={[
+												{ value: "404", label: "404" },
+												{ value: "redirect", label: "redirect" },
+												{ value: "custom", label: "custom" },
+											]}
 										/>
 									</SettingRow>
-								)}
-								{data.default_host === "custom" && (
-									<div className="py-[12px]">
-										<div className="text-[13.5px] font-medium">{t("advancedConfig")}</div>
-										<div className="mt-[9px]">
-											<Textarea
-												rows={4}
+									{data.default_host === "redirect" && (
+										<SettingRow title={t("forwardDomain")}>
+											<Input
+												className="w-[270px] tabular-nums"
 												dir="ltr"
-												value={data.default_custom_html ?? ""}
-												onChange={(e) => setData((p) => ({ ...p, default_custom_html: e.target.value }))}
+												value={data.default_redirect_url ?? ""}
+												onChange={(e) => setData((p) => ({ ...p, default_redirect_url: e.target.value }))}
 											/>
+										</SettingRow>
+									)}
+									{data.default_host === "custom" && (
+										<div className="py-[12px]">
+											<div className="text-[13.5px] font-medium">{t("advancedConfig")}</div>
+											<div className="mt-[9px]">
+												<Textarea
+													rows={4}
+													dir="ltr"
+													value={data.default_custom_html ?? ""}
+													onChange={(e) => setData((p) => ({ ...p, default_custom_html: e.target.value }))}
+												/>
+											</div>
 										</div>
-									</div>
-								)}
-								<SettingRow title={t("language")} desc={t("languageDesc")}>
-									<SelectField
-										className="w-[180px]"
-										value={lang}
-										onChange={(v) => setLang(v as "fa" | "en")}
-										options={[
-											{ value: "fa", label: "فارسی" },
-											{ value: "en", label: "English" },
-										]}
-									/>
-								</SettingRow>
-							</div>
-						</CardPanel>
-					</Card>
-					<Card>
-						<CardHeader className="border-b px-[18px] py-3">
-							<CardTitle className="text-[14px]">{t("settingsSecurity")}</CardTitle>
-						</CardHeader>
-						<CardPanel className="p-[18px]">
-							<div className="divide-y divide-border">
-								<SettingRow title={t("forceSslAdmin")} desc={t("forceSslAdminDesc")}>
-									<Switch
-										checked={Boolean(data.force_ssl_admin)}
-										onChange={(c) => setData((p) => ({ ...p, force_ssl_admin: c }))}
-									/>
-								</SettingRow>
-								<SettingRow title={t("allowPrivateUpstreams")} desc={t("allowPrivateUpstreamsDesc")}>
-									<Switch
-										checked={Boolean(data.allow_private_upstreams)}
-										onChange={(c) => setData((p) => ({ ...p, allow_private_upstreams: c }))}
-									/>
-								</SettingRow>
-								<SettingRow title={t("sessionTimeout")} desc={t("sessionTimeoutDesc")}>
-									<Input
-										className="w-[120px] tabular-nums"
-										dir="ltr"
-										type="number"
-										min={3}
-										value={data.session_timeout_minutes ?? ""}
-										onChange={(e) => setData((p) => ({ ...p, session_timeout_minutes: Number(e.target.value) }))}
-									/>
-								</SettingRow>
-							</div>
-						</CardPanel>
-						<CardFooter className="justify-end gap-[9px] border-t px-[18px] py-3">
-							<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
-								{submitting ? t("loading") : t("save")}
-							</Button>
-						</CardFooter>
-					</Card>
-				</form>
+									)}
+									<SettingRow title={t("language")} desc={t("languageDesc")}>
+										<SelectField
+											className="w-[180px]"
+											value={lang}
+											onChange={(v) => setLang(v as "fa" | "en")}
+											options={[
+												{ value: "fa", label: "فارسی" },
+												{ value: "en", label: "English" },
+											]}
+										/>
+									</SettingRow>
+								</div>
+							</FramePanel>
+						</Frame>
+						<Frame>
+							<FrameHeader>
+								<FrameTitle>{t("settingsSecurity")}</FrameTitle>
+							</FrameHeader>
+							<FramePanel>
+								<div className="divide-y divide-border">
+									<SettingRow title={t("forceSslAdmin")} desc={t("forceSslAdminDesc")}>
+										<Switch
+											checked={Boolean(data.force_ssl_admin)}
+											onChange={(c) => setData((p) => ({ ...p, force_ssl_admin: c }))}
+										/>
+									</SettingRow>
+									<SettingRow title={t("allowPrivateUpstreams")} desc={t("allowPrivateUpstreamsDesc")}>
+										<Switch
+											checked={Boolean(data.allow_private_upstreams)}
+											onChange={(c) => setData((p) => ({ ...p, allow_private_upstreams: c }))}
+										/>
+									</SettingRow>
+									<SettingRow title={t("sessionTimeout")} desc={t("sessionTimeoutDesc")}>
+										<Input
+											className="w-[120px] tabular-nums"
+											dir="ltr"
+											type="number"
+											min={3}
+											value={data.session_timeout_minutes ?? ""}
+											onChange={(e) => setData((p) => ({ ...p, session_timeout_minutes: Number(e.target.value) }))}
+										/>
+									</SettingRow>
+								</div>
+							</FramePanel>
+							<FrameFooter className="flex justify-end">
+								<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
+									{submitting ? t("loading") : t("save")}
+								</Button>
+							</FrameFooter>
+						</Frame>
+					</form>
+				</div>
 			</div>
 		</div>
 	);

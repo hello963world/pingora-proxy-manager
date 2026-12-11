@@ -1,12 +1,22 @@
-import { IconEdit, IconPlus, IconPower, IconTrash } from "@tabler/icons-react";
+import { IconEdit, IconPlus, IconPower, IconSearch, IconTrash } from "@tabler/icons-react";
+import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Frame, FrameFooter, FramePanel } from "@/components/ui/frame";
+import {
+	Pagination,
+	PaginationContent,
+	PaginationEllipsis,
+	PaginationItem,
+	PaginationLink,
+} from "@/components/ui/pagination";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ApiError, type Resource } from "../api/client";
 import { useLocale, type Dict } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EntityForm, type FieldDef } from "./Form";
 import { Button, Input } from "./primitives";
-import { ConfirmDelete, EmptyState, ErrorState, PageHeader, Spinner } from "./ui";
+import { ConfirmDelete, EmptyState, ErrorState, PageHeader } from "./ui";
 
 export interface Column<T> {
 	label: keyof Dict;
@@ -25,6 +35,23 @@ interface Props<T extends { id: number }> {
 	canToggle?: boolean;
 }
 
+/** Client-side page size for every CrudPage table (coss table pattern). */
+export const CRUD_PAGE_SIZE = 12;
+
+/** Page-number sequence with ellipses: 1 … 4 5 6 … 12 (all pages when ≤ 7). */
+function pageItems(current: number, total: number): (number | "ellipsis")[] {
+	if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+	const keep = [...new Set([1, total, current - 1, current, current + 1])]
+		.filter((p) => p >= 1 && p <= total)
+		.sort((a, b) => a - b);
+	const out: (number | "ellipsis")[] = [];
+	keep.forEach((p, i) => {
+		if (i > 0 && p - keep[i - 1] > 1) out.push("ellipsis");
+		out.push(p);
+	});
+	return out;
+}
+
 export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?: boolean }>({
 	title,
 	description,
@@ -41,6 +68,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 	const [rows, setRows] = useState<T[]>([]);
 	const [state, setState] = useState<"loading" | "error" | "ready">("loading");
 	const [query, setQuery] = useState("");
+	const [page, setPage] = useState(1);
 	const [editing, setEditing] = useState<T | null>(null);
 	const [creating, setCreating] = useState(false);
 	const [deleting, setDeleting] = useState<T | null>(null);
@@ -64,6 +92,17 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 		const q = query.toLowerCase();
 		return rows.filter((r) => searchText(r).toLowerCase().includes(q));
 	}, [rows, query, searchText]);
+
+	/* Pagination: page resets whenever the search text changes, and is
+	   clamped when a reload shrinks the result set below the current page. */
+	const totalPages = Math.max(1, Math.ceil(filtered.length / CRUD_PAGE_SIZE));
+	useEffect(() => {
+		setPage(1);
+	}, [query]);
+	useEffect(() => {
+		if (page > totalPages) setPage(totalPages);
+	}, [page, totalPages]);
+	const paged = filtered.slice((page - 1) * CRUD_PAGE_SIZE, page * CRUD_PAGE_SIZE);
 
 	const submit = async (values: Record<string, unknown>) => {
 		if (editing) {
@@ -109,74 +148,202 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 		await load();
 	};
 
+	const goTo = (p: number) => (e: React.MouseEvent) => {
+		e.preventDefault();
+		setPage(Math.min(Math.max(1, p), totalPages));
+	};
+
+	const headerRow = (
+		<TableRow>
+			{columns.map((c) => (
+				<TableHead key={c.label}>{t(c.label)}</TableHead>
+			))}
+			<TableHead>{t("actions")}</TableHead>
+		</TableRow>
+	);
+
 	return (
 		<div className="ppm-page">
 			<PageHeader
 				title={t(title)}
 				description={description ? t(description) : undefined}
 				actions={
-					<>
-						{searchText && (
-							<Input
-								className="min-w-[180px]"
-								type="search"
-								placeholder={t("search")}
-								value={query}
-								onChange={(e) => setQuery(e.target.value)}
-							/>
-						)}
-						<Button variant="primary" onClick={() => setCreating(true)}>
-							<IconPlus size={18} /> {t("create")}
-						</Button>
-					</>
+					<Button variant="primary" onClick={() => setCreating(true)}>
+						<IconPlus size={18} /> {t("create")}
+					</Button>
 				}
 			/>
 			<div className="ppm-page-body">
-				{state === "loading" ? (
-					<Spinner />
-				) : state === "error" ? (
-					<ErrorState onRetry={load} />
-				) : filtered.length === 0 ? (
-					<EmptyState description={t("emptyHint")} />
-				) : (
-					<Table variant="card">
-						<TableHeader>
-							<TableRow>
-								{columns.map((c) => (
-									<TableHead key={c.label}>{t(c.label)}</TableHead>
-								))}
-								<TableHead>{t("actions")}</TableHead>
-							</TableRow>
-						</TableHeader>
-						<TableBody>
-							{filtered.map((row) => (
-								<TableRow key={row.id}>
-									{columns.map((c) => (
-										<TableCell key={c.label} className="leading-normal whitespace-normal">
-											{c.render(row)}
-										</TableCell>
-									))}
-									<TableCell>
-										<div className="ppm-row-actions">
-											{extraActions?.(row, load)}
-											{canToggle && (
-												<Button variant="ghost" iconOnly title={t("enabled")} onClick={() => doToggle(row)}>
-													<IconPower size={18} className={row.enabled ?? !row.is_disabled ? "text-success" : "text-muted-foreground"} />
-												</Button>
-											)}
-											<Button variant="ghost" iconOnly title={t("edit")} onClick={() => setEditing(row)}>
-												<IconEdit size={18} />
-											</Button>
-											<Button variant="ghost-danger" iconOnly title={t("delete")} onClick={() => setDeleting(row)}>
-												<IconTrash size={18} />
-											</Button>
-										</div>
-									</TableCell>
-								</TableRow>
-							))}
-						</TableBody>
-					</Table>
+				{searchText && (
+					<div className="mb-[18px] flex flex-wrap items-center gap-3">
+						<div className="relative w-full max-w-[300px]">
+							<IconSearch
+								size={16}
+								className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground"
+							/>
+							<Input
+								className="ps-9"
+								type="search"
+								placeholder={t("search")}
+								value={query}
+								disabled={state === "loading"}
+								onChange={(e) => setQuery(e.target.value)}
+							/>
+						</div>
+						<span className="ms-auto text-[13px] text-muted-foreground tabular-nums">
+							{state === "loading" ? <Skeleton className="h-4 w-9" /> : filtered.length}
+						</span>
+					</div>
 				)}
+				<Frame className="w-full">
+					{state === "loading" ? (
+						<Table variant="card">
+							<TableHeader>{headerRow}</TableHeader>
+							<TableBody>
+								{Array.from({ length: 6 }, (_, r) => (
+									<TableRow key={r}>
+										{columns.map((c, i) => (
+											<TableCell key={c.label}>
+												<Skeleton
+													className={`h-4 ${["w-3/4", "w-1/2", "w-2/3", "w-1/3"][i % 4]}`}
+												/>
+											</TableCell>
+										))}
+										<TableCell>
+											<span className="flex items-center gap-1.5">
+												<Skeleton className="size-6 rounded-md" />
+												<Skeleton className="size-6 rounded-md" />
+												<Skeleton className="size-6 rounded-md" />
+											</span>
+										</TableCell>
+									</TableRow>
+								))}
+							</TableBody>
+						</Table>
+					) : state === "error" ? (
+						<FramePanel className="p-0">
+							<ErrorState onRetry={load} />
+						</FramePanel>
+					) : filtered.length === 0 ? (
+						<FramePanel className="p-0">
+							<EmptyState
+								text={query ? t("empty") : undefined}
+								description={query ? undefined : t("emptyHint")}
+							/>
+						</FramePanel>
+					) : (
+						<>
+							<Table variant="card">
+								<TableHeader>{headerRow}</TableHeader>
+								<TableBody>
+									{paged.map((row) => (
+										<TableRow key={row.id}>
+											{columns.map((c, i) => (
+												<TableCell
+													key={c.label}
+													className={
+														i === 0
+															? "font-medium leading-normal whitespace-normal"
+															: "leading-normal whitespace-normal"
+													}
+												>
+													{c.render(row)}
+												</TableCell>
+											))}
+											<TableCell>
+												<div className="flex items-center gap-1">
+													{extraActions?.(row, load)}
+													{canToggle && (
+														<Button
+															variant="ghost"
+															iconOnly
+															title={t("enabled")}
+															onClick={() => doToggle(row)}
+														>
+															<IconPower
+																size={18}
+																className={
+																	row.enabled ?? !row.is_disabled
+																		? "text-success"
+																		: "text-muted-foreground"
+																}
+															/>
+														</Button>
+													)}
+													<Button
+														variant="ghost"
+														iconOnly
+														title={t("edit")}
+														onClick={() => setEditing(row)}
+													>
+														<IconEdit size={18} />
+													</Button>
+													<Button
+														variant="ghost-danger"
+														iconOnly
+														title={t("delete")}
+														onClick={() => setDeleting(row)}
+													>
+														<IconTrash size={18} />
+													</Button>
+												</div>
+											</TableCell>
+										</TableRow>
+									))}
+								</TableBody>
+							</Table>
+							<FrameFooter className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
+								<span className="text-[13px] text-muted-foreground tabular-nums">{rows.length}</span>
+								{totalPages > 1 && (
+									<Pagination className="mx-0 w-auto justify-end">
+										<PaginationContent>
+											<PaginationItem>
+												<PaginationLink
+													href="#"
+													aria-label="Previous page"
+													onClick={goTo(page - 1)}
+													className={page <= 1 ? "pointer-events-none opacity-50" : undefined}
+												>
+													<ChevronLeftIcon className="rtl:rotate-180" />
+												</PaginationLink>
+											</PaginationItem>
+											{pageItems(page, totalPages).map((item, i) =>
+												item === "ellipsis" ? (
+													<PaginationItem key={`e${i}`}>
+														<PaginationEllipsis />
+													</PaginationItem>
+												) : (
+													<PaginationItem key={item}>
+														<PaginationLink
+															href="#"
+															isActive={item === page}
+															onClick={goTo(item)}
+															className="tabular-nums"
+														>
+															{item}
+														</PaginationLink>
+													</PaginationItem>
+												),
+											)}
+											<PaginationItem>
+												<PaginationLink
+													href="#"
+													aria-label="Next page"
+													onClick={goTo(page + 1)}
+													className={
+														page >= totalPages ? "pointer-events-none opacity-50" : undefined
+													}
+												>
+													<ChevronRightIcon className="rtl:rotate-180" />
+												</PaginationLink>
+											</PaginationItem>
+										</PaginationContent>
+									</Pagination>
+								)}
+							</FrameFooter>
+						</>
+					)}
+				</Frame>
 			</div>
 			{(creating || editing) && (
 				<EntityForm

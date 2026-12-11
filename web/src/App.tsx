@@ -10,10 +10,27 @@ import {
 	IconSettings,
 	IconUsers,
 } from "@tabler/icons-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import {
+	Sidebar,
+	SidebarContent,
+	SidebarFooter,
+	SidebarGroup,
+	SidebarGroupContent,
+	SidebarGroupLabel,
+	SidebarHeader,
+	SidebarInset,
+	SidebarMenu,
+	SidebarMenuButton,
+	SidebarMenuItem,
+	SidebarProvider,
+	SidebarSeparator,
+	SidebarTrigger,
+	useSidebar,
+} from "@/components/ui/sidebar";
 import { api, ApiError, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
 import { Button } from "./components/primitives";
@@ -60,16 +77,17 @@ function NavItem({ to, icon, label }: { to: string; icon: ReactNode; label: stri
 	const location = useLocation();
 	const active = location.pathname === to;
 	return (
-		<Link to={to} className={`ppm-nav-item${active ? " active" : ""}`}>
-			{icon}
-			<span>{label}</span>
-		</Link>
+		<SidebarMenuItem>
+			<SidebarMenuButton isActive={active} render={<Link to={to} />}>
+				{icon}
+				<span>{label}</span>
+			</SidebarMenuButton>
+		</SidebarMenuItem>
 	);
 }
 
 function Layout({ children }: { children: ReactNode }) {
-	const { t } = useLocale();
-	const navigate = useNavigate();
+	const { lang } = useLocale();
 	const [me, setMe] = useState<User | null>(null);
 	const [version, setVersion] = useState("");
 	useEffect(() => {
@@ -79,6 +97,41 @@ function Layout({ children }: { children: ReactNode }) {
 			.then((d) => setVersion(d.version ?? ""))
 			.catch(() => {});
 	}, []);
+	return (
+		<SidebarProvider style={{ "--sidebar-width": "15rem" } as CSSProperties}>
+			<Shell me={me} version={version} side={lang === "fa" ? "right" : "left"}>
+				{children}
+			</Shell>
+		</SidebarProvider>
+	);
+}
+
+/**
+ * App shell on the real coss Sidebar: brand in SidebarHeader, grouped
+ * navigation in SidebarContent, language/theme switches and the user
+ * card in SidebarFooter, pages inside SidebarInset. On mobile the
+ * shipped Sidebar renders itself as a Sheet; the bar below (visible
+ * only under the coss mobile breakpoint, 800px) carries its trigger.
+ * In RTL the sidebar sits at the inline start (right) via side="right".
+ */
+function Shell({
+	me,
+	version,
+	side,
+	children,
+}: {
+	me: User | null;
+	version: string;
+	side: "left" | "right";
+	children: ReactNode;
+}) {
+	const { t } = useLocale();
+	const navigate = useNavigate();
+	const location = useLocation();
+	const { setOpenMobile } = useSidebar();
+	useEffect(() => {
+		setOpenMobile(false);
+	}, [location.pathname, setOpenMobile]);
 	const logout = () => {
 		setToken(null);
 		navigate("/login", { replace: true });
@@ -115,41 +168,48 @@ function Layout({ children }: { children: ReactNode }) {
 		},
 	];
 	return (
-		<div className="ppm-shell">
-			<aside className="ppm-sidebar">
-				<div className="ppm-brand">
-					<img className="ppm-logo" src="/logo.svg" alt="" width="30" height="30" />
-					<div className="ppm-brand-text">
-						<span className="ppm-brand-name">{t("appName")}</span>
-						{version && (
-							<span className="ppm-brand-version">
-								{t("version")} <span dir="ltr">{version}</span>
-							</span>
-						)}
-					</div>
-				</div>
-				<nav className="ppm-nav">
-					{groups.map((g) => (
-						<div key={g.label} className="ppm-nav-group">
-							<div className="ppm-nav-label">{g.label}</div>
-							{g.items.map((item) => (
-								<NavItem key={item.to} to={item.to} icon={item.icon} label={item.label} />
-							))}
+		<>
+			<Sidebar side={side}>
+				<SidebarHeader>
+					<div className="flex items-center gap-[9px] px-[9px] py-[6px]">
+						<img src="/logo.svg" alt="" width="30" height="30" className="size-[30px] shrink-0 rounded-[9px]" />
+						<div className="flex min-w-0 flex-col leading-[1.35]">
+							<span className="truncate text-sm font-semibold">{t("appName")}</span>
+							{version && (
+								<span className="text-xs text-muted-foreground">
+									{t("version")} <span dir="ltr">{version}</span>
+								</span>
+							)}
 						</div>
+					</div>
+				</SidebarHeader>
+				<SidebarContent>
+					{groups.map((g) => (
+						<SidebarGroup key={g.label}>
+							<SidebarGroupLabel>{g.label}</SidebarGroupLabel>
+							<SidebarGroupContent>
+								<SidebarMenu>
+									{g.items.map((item) => (
+										<NavItem key={item.to} to={item.to} icon={item.icon} label={item.label} />
+									))}
+								</SidebarMenu>
+							</SidebarGroupContent>
+						</SidebarGroup>
 					))}
-				</nav>
-				<div className="ppm-sidebar-foot">
+				</SidebarContent>
+				<SidebarSeparator />
+				<SidebarFooter>
 					<LangSwitch />
 					<ThemeSwitch />
-					<div className="ppm-user-card">
+					<div className="flex items-center gap-[9px] px-[9px] py-[6px]">
 						<Avatar className="size-[30px]">
 							<AvatarFallback className="bg-[image:var(--brand-gradient)] font-bold text-primary-foreground">
 								{(me?.name ?? "—").trim().charAt(0).toUpperCase()}
 							</AvatarFallback>
 						</Avatar>
-						<div className="ppm-user-meta">
-							<span className="ppm-user-name">{me?.name ?? "—"}</span>
-							<span className="ppm-user-email" dir="ltr">
+						<div className="flex min-w-0 flex-1 flex-col leading-[1.35]">
+							<span className="truncate text-[13px] font-medium">{me?.name ?? "—"}</span>
+							<span className="truncate text-xs text-muted-foreground" dir="ltr">
 								{me?.email ?? ""}
 							</span>
 						</div>
@@ -157,10 +217,17 @@ function Layout({ children }: { children: ReactNode }) {
 							<IconLogout size={16} />
 						</Button>
 					</div>
+				</SidebarFooter>
+			</Sidebar>
+			<SidebarInset>
+				<div className="flex items-center gap-[9px] border-b px-[18px] py-[9px] min-[800px]:hidden">
+					<SidebarTrigger />
+					<img src="/logo.svg" alt="" width="24" height="24" className="size-6 shrink-0 rounded-[6px]" />
+					<span className="truncate text-sm font-semibold">{t("appName")}</span>
 				</div>
-			</aside>
-			<main className="ppm-main">{children}</main>
-		</div>
+				{children}
+			</SidebarInset>
+		</>
 	);
 }
 

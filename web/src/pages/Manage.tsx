@@ -27,8 +27,9 @@ const pillTones: Record<PillTone, NonNullable<BadgeProps["variant"]>> = {
 };
 
 function Pill({ tone, children }: { tone: PillTone; children: ReactNode }) {
+	/* coss Badge exactly as shipped (variant + own shape), per p-table-1/2. */
 	return (
-		<CossBadge variant={pillTones[tone]} className="rounded-full tabular-nums">
+		<CossBadge variant={pillTones[tone]} className="tabular-nums">
 			{children}
 		</CossBadge>
 	);

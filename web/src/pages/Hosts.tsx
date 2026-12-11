@@ -71,9 +71,25 @@ export function ProxyHostsPage() {
 	const columns: Column<ProxyHost>[] = [
 		{ label: "domains", render: (r) => <span dir="ltr">{r.domain_names.join(", ")}</span> },
 		{ label: "destination", render: (r) => <span dir="ltr">{`${r.forward_scheme}://${r.forward_host}:${r.forward_port}`}</span> },
-		{ label: "ssl", render: (r) => (r.certificate_id ? <Badge on={r.ssl_forced} labelOn={t("forceSsl")} labelOff={t("ssl")} /> : t("none")) },
+		{
+			label: "ssl",
+			render: (r) =>
+				r.certificate_id ? (
+					<Badge on={r.ssl_forced} labelOn={t("forceSsl")} labelOff={t("ssl")} />
+				) : (
+					<span className="text-muted-foreground">{t("none")}</span>
+				),
+		},
 		{ label: "status", render: (r) => <Badge on={Boolean(r.enabled)} labelOn={t("enabled")} labelOff={t("disabled")} /> },
-		{ label: "online", render: (r) => (r.online === undefined ? "—" : <Badge on={r.online} labelOn={t("online")} labelOff={t("offline")} />) },
+		{
+			label: "online",
+			render: (r) =>
+				r.online === undefined ? (
+					<span className="text-muted-foreground">—</span>
+				) : (
+					<Badge on={r.online} labelOn={t("online")} labelOff={t("offline")} />
+				),
+		},
 	];
 	return (
 		<CrudPage<ProxyHost>
@@ -181,7 +197,10 @@ export function DeadHostsPage() {
 	];
 	const columns: Column<DeadHost>[] = [
 		{ label: "domains", render: (r) => <span dir="ltr">{r.domain_names.join(", ")}</span> },
-		{ label: "ssl", render: (r) => (r.certificate_id ? t("ssl") : t("none")) },
+		{
+			label: "ssl",
+			render: (r) => <span className="text-muted-foreground">{r.certificate_id ? t("ssl") : t("none")}</span>,
+		},
 		{ label: "status", render: (r) => <Badge on={r.enabled} labelOn={t("enabled")} labelOff={t("disabled")} /> },
 	];
 	return (
@@ -219,7 +238,13 @@ export function StreamsPage() {
 	const columns: Column<Stream>[] = [
 		{ label: "incomingPort", render: (r) => r.incoming_port },
 		{ label: "destination", render: (r) => <span dir="ltr">{`${r.forwarding_host}:${r.forwarding_port}`}</span> },
-		{ label: "tcp", render: (r) => [r.tcp_forwarding ? "TCP" : null, r.udp_forwarding ? "UDP" : null].filter(Boolean).join(" + ") || "—" },
+		{
+			label: "tcp",
+			render: (r) =>
+				[r.tcp_forwarding ? "TCP" : null, r.udp_forwarding ? "UDP" : null].filter(Boolean).join(" + ") || (
+					<span className="text-muted-foreground">—</span>
+				),
+		},
 		{ label: "status", render: (r) => <Badge on={r.enabled} labelOn={t("enabled")} labelOff={t("disabled")} /> },
 	];
 	return (
