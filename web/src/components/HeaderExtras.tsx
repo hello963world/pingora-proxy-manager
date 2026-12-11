@@ -407,7 +407,7 @@ export function NotificationsBell() {
 					</span>
 				)}
 			</MenuTrigger>
-			<MenuPopup align="end" className="min-w-[320px] max-w-[min(360px,92vw)]" data-lenis-prevent>
+			<MenuPopup align="end" className="w-[432px] max-w-[92vw]" data-lenis-prevent>
 				<div className="px-2 pb-1 pt-1.5 text-[13px] font-semibold">{t("notifications")}</div>
 				{items.length === 0 ? (
 					<div className="px-3 py-6 text-center text-[13px] text-muted-foreground">{t("noNotifications")}</div>
