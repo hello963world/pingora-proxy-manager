@@ -1024,19 +1024,106 @@ async fn dashboard_h(State(st): State<Arc<AppState>>, _auth: AuthUser) -> ApiRes
 // ---------- system / container resource usage ----------
 
 async fn system_h(State(_st): State<Arc<AppState>>, _auth: AuthUser) -> ApiResult {
-    Ok(Json(sysstat::collect()))
+    Ok(Json(
+        serde_json::to_value(sysstat::sample()).unwrap_or(Value::Null),
+    ))
 }
 
-/// Resource-usage sampling for `GET /api/system` (dashboard widgets).
-/// Everything is read from /proc and the cgroup filesystem at request
-/// time; CPU percentages are deltas against the previous call, kept in
-/// `CPU_PREV` (a module-level Mutex because `AppState` is constructed
-/// in main.rs and cannot grow a field from here). Every reader is
-/// total: a missing/unparsable source degrades to zeros/nulls, never
-/// a panic and never an error response.
-mod sysstat {
-    use serde_json::{json, Value};
+/// Resource history for the Monitoring page: samples persisted by the
+/// background sampler (see main.rs), averaged into time buckets for
+/// longer ranges so the payload stays small.
+async fn system_history_h(
+    State(st): State<Arc<AppState>>,
+    _auth: AuthUser,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let minutes: i64 = q
+        .get("minutes")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30)
+        .clamp(5, 1440);
+    // Raw 10s samples up to an hour, 1-minute buckets up to 6 hours,
+    // 5-minute buckets beyond that.
+    let bucket_seconds: i64 = if minutes <= 60 {
+        0
+    } else if minutes <= 360 {
+        60
+    } else {
+        300
+    };
+    let since = now_unix() - minutes * 60;
+    let rows = st
+        .store
+        .system_samples_query(since, bucket_seconds)
+        .map_err(|e| bad(&e))?;
+    let samples: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "ts": r.ts,
+                "host_cpu": r.host_cpu,
+                "host_mem_pct": r.host_mem_pct,
+                "disk_pct": r.disk_pct,
+                "load1": r.load1,
+                "cont_cpu": r.cont_cpu,
+                "cont_rss_mb": (r.cont_rss as f64 / 1_048_576.0 * 10.0).round() / 10.0,
+                "cont_mem_pct": r.cont_mem_pct,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "samples": samples,
+        "bucket_seconds": bucket_seconds,
+    })))
+}
+
+/// Resource-usage sampling for `GET /api/system` (dashboard widgets),
+/// the background sampler in main.rs and `GET /api/system/history`
+/// (Monitoring page). Everything is read from /proc and the cgroup
+/// filesystem at sample time; CPU percentages are deltas against the
+/// previous sample, kept in `CPU_PREV` (a module-level Mutex because
+/// `AppState` is constructed in main.rs and cannot grow a field from
+/// here). Every reader is total: a missing/unparsable source degrades
+/// to zeros/nulls, never a panic and never an error response.
+pub(crate) mod sysstat {
+    use serde::Serialize;
     use std::sync::Mutex;
+
+    /// Host-wide resource usage in one sample.
+    #[derive(Debug, Clone, Copy, Serialize)]
+    pub struct HostStats {
+        pub cpu_percent: f64,
+        pub cores: u32,
+        pub mem_total_bytes: u64,
+        pub mem_used_bytes: u64,
+        pub mem_percent: f64,
+        pub swap_total_bytes: u64,
+        pub swap_used_bytes: u64,
+        pub disk_total_bytes: u64,
+        pub disk_used_bytes: u64,
+        pub disk_percent: f64,
+        pub load: [f64; 3],
+        pub uptime_seconds: u64,
+    }
+
+    /// This process's (the container's) resource usage in one sample.
+    #[derive(Debug, Clone, Copy, Serialize)]
+    pub struct ContainerStats {
+        pub cpu_percent: f64,
+        pub mem_rss_bytes: u64,
+        pub mem_limit_bytes: Option<u64>,
+        pub mem_percent: Option<f64>,
+        pub uptime_seconds: u64,
+    }
+
+    /// One full resource sample — the `GET /api/system` payload; the
+    /// background sampler also persists it (see store::SystemSample).
+    #[derive(Debug, Clone, Copy, Serialize)]
+    pub struct SystemInfo {
+        pub host: HostStats,
+        pub container: ContainerStats,
+        pub version: &'static str,
+    }
 
     /// One combined CPU observation: host jiffies from /proc/stat and
     /// this process's jiffies from /proc/self/stat, read together so
@@ -1194,7 +1281,9 @@ mod sysstat {
         (total, total.saturating_sub(free))
     }
 
-    pub fn collect() -> Value {
+    /// Take one resource sample now. CPU percentages are deltas
+    /// against the previous call (0.0 on the first call).
+    pub fn sample() -> SystemInfo {
         // --- CPU: host + this process, delta against previous call ---
         let host_cpu = read("/proc/stat").and_then(|c| parse_proc_stat_cpu(&c));
         let self_stat = read("/proc/self/stat").and_then(|c| parse_self_stat(&c));
@@ -1266,30 +1355,30 @@ mod sysstat {
             .map(|c| parse_loadavg(&c))
             .unwrap_or([0.0; 3]);
 
-        json!({
-            "host": {
-                "cpu_percent": pct1(host_cpu_percent),
-                "cores": cores,
-                "mem_total_bytes": mem.total,
-                "mem_used_bytes": mem_used,
-                "mem_percent": pct1(mem_percent),
-                "swap_total_bytes": mem.swap_total,
-                "swap_used_bytes": swap_used,
-                "disk_total_bytes": disk_total,
-                "disk_used_bytes": disk_used,
-                "disk_percent": pct1(disk_percent),
-                "load": load,
-                "uptime_seconds": host_uptime as u64,
+        SystemInfo {
+            host: HostStats {
+                cpu_percent: pct1(host_cpu_percent),
+                cores,
+                mem_total_bytes: mem.total,
+                mem_used_bytes: mem_used,
+                mem_percent: pct1(mem_percent),
+                swap_total_bytes: mem.swap_total,
+                swap_used_bytes: swap_used,
+                disk_total_bytes: disk_total,
+                disk_used_bytes: disk_used,
+                disk_percent: pct1(disk_percent),
+                load,
+                uptime_seconds: host_uptime as u64,
             },
-            "container": {
-                "cpu_percent": pct1(proc_cpu_percent),
-                "mem_rss_bytes": rss,
-                "mem_limit_bytes": limit,
-                "mem_percent": mem_percent_c,
-                "uptime_seconds": proc_uptime,
+            container: ContainerStats {
+                cpu_percent: pct1(proc_cpu_percent),
+                mem_rss_bytes: rss,
+                mem_limit_bytes: limit,
+                mem_percent: mem_percent_c,
+                uptime_seconds: proc_uptime,
             },
-            "version": env!("CARGO_PKG_VERSION"),
-        })
+            version: env!("CARGO_PKG_VERSION"),
+        }
     }
 
     #[cfg(test)]
@@ -2085,6 +2174,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/dashboard", get(dashboard_h))
         .route("/api/system", get(system_h))
+        .route("/api/system/history", get(system_history_h))
         .route("/api/users", get(users_list_h).post(user_create_h))
         .route(
             "/api/users/{id}",

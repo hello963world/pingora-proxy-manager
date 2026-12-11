@@ -176,6 +176,22 @@ export interface SystemInfo {
 	version: string;
 }
 
+/** One resource sample of GET /api/system/history. All values are
+    percents (0..100); container_mem is null when the container runs
+    without a memory limit. */
+export interface SystemHistoryPoint {
+	/** Unix seconds. */
+	t: number;
+	host_cpu: number;
+	host_mem: number;
+	container_cpu: number;
+	container_mem: number | null;
+}
+
+export interface SystemHistory {
+	points: SystemHistoryPoint[];
+}
+
 export interface RequestLogEntry {
 	id: number;
 	/** Unix seconds. */

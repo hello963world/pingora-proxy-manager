@@ -239,4 +239,12 @@ export const en: Dict = {
 	requestsToday: "Requests today",
 	avgLatency: "Avg latency",
 	noRequestLogs: "No requests logged yet",
+	monitoring: "Monitoring",
+	range30m: "Last 30 minutes",
+	range3h: "Last 3 hours",
+	range24h: "Last 24 hours",
+	hostCpu: "Server CPU",
+	hostMemory: "Server memory",
+	containerCpu: "Container CPU",
+	containerMemory: "Container memory",
 } as unknown as Dict;

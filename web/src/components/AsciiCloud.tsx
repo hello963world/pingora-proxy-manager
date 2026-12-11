@@ -100,9 +100,16 @@ export function AsciiCloud({
 	outsideAlpha = 0.055,
 	outlineAlpha = 1,
 	listenTarget = "container",
+	shape = true,
 }: {
 	containerRef: RefObject<HTMLElement | null>;
 	anchorRef: RefObject<HTMLDivElement | null>;
+	/** When false, render ONLY the animated glyph field: no cloud
+	 *  outline, no anchor squares, no woven word layers — every cell
+	 *  rests at outsideAlpha and pointer ripples still brighten and
+	 *  cycle glyphs. The anchor ref is unused in this mode (the app
+	 *  background layer). The hero keeps the default (true). */
+	shape?: boolean;
 	/** Resting glyph alpha inside the cloud (extracted value: 0.42). */
 	insideAlpha?: number;
 	/** Resting glyph alpha outside the cloud (extracted value: 0.055). */
@@ -123,13 +130,15 @@ export function AsciiCloud({
 		const canvas0 = canvasRef.current;
 		const container0 = containerRef.current;
 		const anchor0 = anchorRef.current;
-		if (!canvas0 || !container0 || !anchor0) return;
+		/* The anchor is only required in shape mode (hero); the field
+		   mode has no outline to anchor. */
+		if (!canvas0 || !container0 || (shape && !anchor0)) return;
 		const ctx0 = canvas0.getContext("2d");
 		if (!ctx0) return;
 		/* Non-null aliases (narrowing does not persist into closures). */
 		const canvas: HTMLCanvasElement = canvas0;
 		const container: HTMLElement = container0;
-		const anchor: HTMLDivElement = anchor0;
+		const anchor: HTMLDivElement | null = anchor0;
 		const ctx: CanvasRenderingContext2D = ctx0;
 		const hit = document.createElement("canvas").getContext("2d");
 		const path = new Path2D(CLOUD_D);
@@ -166,13 +175,17 @@ export function AsciiCloud({
 
 		function buildGrid() {
 			const cr = container.getBoundingClientRect();
-			const ar = anchor.getBoundingClientRect();
-			ax = ar.left - cr.left;
-			ay = ar.top - cr.top;
-			aw = ar.width;
-			ah = ar.height;
-			const sx = aw / CLOUD_W;
-			const sy = ah / CLOUD_H;
+			let sx = 1;
+			let sy = 1;
+			if (shape && anchor) {
+				const ar = anchor.getBoundingClientRect();
+				ax = ar.left - cr.left;
+				ay = ar.top - cr.top;
+				aw = ar.width;
+				ah = ar.height;
+				sx = aw / CLOUD_W;
+				sy = ah / CLOUD_H;
+			}
 			cells = [];
 			const cols = Math.ceil(W / CELL_W);
 			const rows = Math.ceil(H / CELL_H);
@@ -180,7 +193,7 @@ export function AsciiCloud({
 				for (let c = 0; c < cols; c++) {
 					const x = c * CELL_W + CELL_W / 2;
 					const y = r * CELL_H + CELL_H / 2;
-					const inside = hit ? hit.isPointInPath(path, (x - ax) / sx, (y - ay) / sy) : false;
+					const inside = shape && hit ? hit.isPointInPath(path, (x - ax) / sx, (y - ay) / sy) : false;
 					cells.push({
 						x,
 						y,
@@ -232,11 +245,11 @@ export function AsciiCloud({
 			for (const cell of cells) {
 				const inf = ripples.length ? influenceAt(cell.x, cell.y) : 0;
 				let ch = GLYPHS[cell.glyph];
-				if (cell.word !== " " && cell.u < V) ch = cell.word;
+				if (shape && cell.word !== " " && cell.u < V) ch = cell.word;
 				if (inf > 0.25) {
 					/* Inside a fresh ripple the glyphs cycle fast. */
 					ch = GLYPHS[(Math.random() * GLYPHS.length) | 0];
-				} else if (inf > 0.03 && cell.pat !== " ") {
+				} else if (shape && inf > 0.03 && cell.pat !== " ") {
 					/* Ripples reveal the hidden pattern layer. */
 					ch = cell.pat;
 				} else if (Math.random() < 0.005) {
@@ -248,39 +261,43 @@ export function AsciiCloud({
 				ctx.globalAlpha = base + (0.92 - base) * inf;
 				ctx.fillText(ch, cell.x, cell.y);
 			}
-			/* Outline pass, in cloud-anchor coordinates. */
-			const sx = aw / CLOUD_W;
-			const sy = ah / CLOUD_H;
-			ctx.save();
-			ctx.translate(ax, ay);
-			ctx.scale(sx, sy);
-			ctx.strokeStyle = INK;
-			ctx.fillStyle = INK;
-			if (O > 0.005) {
-				const blur = 10 * O * (1 + Math.sin(frameNo * 0.02) * 0.1);
-				ctx.filter = `blur(${blur.toFixed(2)}px)`;
-				ctx.globalAlpha = 0.1 * O * outlineAlpha;
-				ctx.lineWidth = 4;
+			/* Outline pass, in cloud-anchor coordinates (shape mode
+			   only — the field mode draws glyphs and nothing else). */
+			if (shape) {
+				const sx = aw / CLOUD_W;
+				const sy = ah / CLOUD_H;
+				ctx.save();
+				ctx.translate(ax, ay);
+				ctx.scale(sx, sy);
+				ctx.strokeStyle = INK;
+				ctx.fillStyle = INK;
+				if (O > 0.005) {
+					const blur = 10 * O * (1 + Math.sin(frameNo * 0.02) * 0.1);
+					ctx.filter = `blur(${blur.toFixed(2)}px)`;
+					ctx.globalAlpha = 0.1 * O * outlineAlpha;
+					ctx.lineWidth = 4;
+					ctx.stroke(path);
+					ctx.globalAlpha = 0.06 * O * outlineAlpha;
+					ctx.fill(path);
+					ctx.filter = "none";
+				}
+				ctx.globalAlpha = 0.4 * outlineAlpha;
+				ctx.lineWidth = 1.25;
 				ctx.stroke(path);
-				ctx.globalAlpha = 0.06 * O * outlineAlpha;
-				ctx.fill(path);
-				ctx.filter = "none";
+				ctx.globalAlpha = outlineAlpha;
+				for (const [x, y] of ANCHORS) ctx.fillRect(x, y, 4, 4);
+				ctx.restore();
 			}
-			ctx.globalAlpha = 0.4 * outlineAlpha;
-			ctx.lineWidth = 1.25;
-			ctx.stroke(path);
-			ctx.globalAlpha = outlineAlpha;
-			for (const [x, y] of ANCHORS) ctx.fillRect(x, y, 4, 4);
-			ctx.restore();
 			ctx.globalAlpha = 1;
 		}
 
 		function hoverTarget(): number {
-			if (!pointer) return 0;
+			if (!shape || !pointer) return 0;
 			return pointer.x >= ax - 40 && pointer.x <= ax + aw + 40 && pointer.y >= ay - 40 && pointer.y <= ay + ah + 40 ? 1 : 0;
 		}
 
 		function needsWork(): boolean {
+			if (!shape) return ripples.length > 0;
 			return ripples.length > 0 || Math.abs(VT - V) > 0.002 || Math.abs(hoverTarget() - O) > 0.002;
 		}
 
@@ -331,9 +348,10 @@ export function AsciiCloud({
 		/* Rotating words: every 18s a 30% chance the base layer
 		   switches to a single rotating word (otherwise back to the
 		   base pair); the word layer fades out and back in via V. */
-		const wordTimer = reduced
-			? 0
-			: window.setInterval(() => {
+		const wordTimer =
+			reduced || !shape
+				? 0
+				: window.setInterval(() => {
 					if (Math.random() < 0.3) {
 						let w = singleWord;
 						while (!w || w === singleWord) w = ROTATING_WORDS[(Math.random() * ROTATING_WORDS.length) | 0];
@@ -405,7 +423,13 @@ export function AsciiCloud({
 				container.removeEventListener("pointerleave", onLeave);
 			}
 		};
-	}, [containerRef, anchorRef, insideAlpha, outsideAlpha, outlineAlpha, listenTarget]);
+	}, [containerRef, anchorRef, insideAlpha, outsideAlpha, outlineAlpha, listenTarget, shape]);
 
-	return <canvas ref={canvasRef} className="ppm-ascii-canvas" aria-hidden="true" />;
+	return (
+		<canvas
+			ref={canvasRef}
+			className={shape ? "ppm-ascii-canvas" : "ppm-ascii-canvas ppm-ascii-field"}
+			aria-hidden="true"
+		/>
+	);
 }

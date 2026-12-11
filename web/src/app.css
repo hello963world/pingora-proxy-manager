@@ -209,7 +209,9 @@
 	--primary: #ff5e1f;
 	--primary-hover: #d63c01;
 	--primary-active: #bf4c14;
-	--primary-foreground: #1f1f1f;
+	/* Owner override of the extracted palette: filled-orange
+	   surfaces take WHITE text (the CF token was #1f1f1f). */
+	--primary-foreground: #ffffff;
 	--brand-gradient: linear-gradient(135deg, #ff5e1f 0%, #ff7038 100%);
 	--secondary: #f5f5f5;
 	--secondary-hover: #f5f5f5;
@@ -261,7 +263,7 @@
 	--sidebar: #fafafa;
 	--sidebar-foreground: #171717;
 	--sidebar-primary: #ff5e1f;
-	--sidebar-primary-foreground: #1f1f1f;
+	--sidebar-primary-foreground: #ffffff;
 	--sidebar-accent: #f5f5f5;
 	--sidebar-accent-foreground: #171717;
 	--sidebar-border: #e5e5e5;
@@ -281,7 +283,7 @@
 	--primary: #ff5e1f;
 	--primary-hover: #ff7038;
 	--primary-active: #ff5e1f;
-	--primary-foreground: #1f1f1f;
+	--primary-foreground: #ffffff;
 	--brand-gradient: linear-gradient(135deg, #ff5e1f 0%, #ff7038 100%);
 	--secondary: #262626;
 	--secondary-hover: #2a2927;
@@ -332,7 +334,7 @@
 	--sidebar: #171717;
 	--sidebar-foreground: #fafafa;
 	--sidebar-primary: #ff5e1f;
-	--sidebar-primary-foreground: #1f1f1f;
+	--sidebar-primary-foreground: #ffffff;
 	--sidebar-accent: #262626;
 	--sidebar-accent-foreground: #fafafa;
 	--sidebar-border: #262626;
@@ -366,6 +368,59 @@ body {
 	line-height: 1.5;
 	font-variant-numeric: tabular-nums;
 	-webkit-font-smoothing: antialiased;
+}
+
+/* ---------- Motion: smooth scroll, palette scrollbar, page-in ----------
+   Smooth scrolling on the document scroller (the shell's main scroll
+   container — the coss inset itself does not scroll) plus a thin
+   palette scrollbar: thumb from the strong border token, accent on
+   hover. Route changes replay a short fade/slide on the page
+   container (.ppm-page mounts per route). Transform/opacity only.
+   Reduced motion disables both. */
+
+html {
+	scroll-behavior: smooth;
+	scrollbar-width: thin;
+	scrollbar-color: var(--border-strong) transparent;
+}
+
+main[data-slot="sidebar-inset"] {
+	scroll-behavior: smooth;
+}
+
+::-webkit-scrollbar {
+	width: 9px;
+	height: 9px;
+}
+
+::-webkit-scrollbar-track {
+	background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+	background: var(--border-strong);
+	border-radius: 9px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+	background: var(--primary);
+}
+
+@keyframes ppm-page-in {
+	from {
+		opacity: 0;
+		transform: translateY(6px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	html {
+		scroll-behavior: auto;
+	}
 }
 
 /* No global anchor color: every link in the panel renders through a
@@ -439,6 +494,14 @@ body {
 	display: flex;
 	flex-direction: column;
 	min-height: 100%;
+	animation: ppm-page-in 180ms ease-out;
+}
+
+/* After the .ppm-page rule so the override wins under reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+	.ppm-page {
+		animation: none;
+	}
 }
 
 .ppm-page-body {
@@ -554,15 +617,14 @@ body {
 }
 
 /* ---------- App background (AsciiCloud glyph field, shell-wide) ----------
-   The same glyph field as a fixed layer behind the authenticated
-   shell (components/AppBackground.tsx). The layer never intercepts
-   input; the sidebar wrapper paints above it (relative, z-index 1)
-   with the sidebar itself opaque (bg-sidebar) and the page inset
-   transparent, so the field shows in the open areas of every page
-   while cards keep their own surfaces. The cloud anchor zone is
-   centered over the main content region — past the sidebar from
-   800px up (the coss sidebar breakpoint) — with its center at 35%
-   of the viewport height, matching the canvas mask focal. */
+   The glyph field alone (no cloud shape — owner order) as a fixed
+   layer behind the authenticated shell (components/AppBackground.tsx).
+   The layer never intercepts input; the sidebar wrapper paints above
+   it (relative, z-index 1) with the sidebar itself opaque (bg-sidebar)
+   and the page inset transparent, so the field shows in the open
+   areas of every page while cards keep their own surfaces. The field
+   canvas drops the hero's radial mask so glyphs span the whole
+   viewport uniformly. */
 
 .ppm-app-bg {
 	position: fixed;
@@ -572,20 +634,9 @@ body {
 	overflow: hidden;
 }
 
-.ppm-app-bg-anchor-zone {
-	position: absolute;
-	inset-inline-start: 0;
-	inset-inline-end: 0;
-	top: 0;
-	height: 70%;
-	display: grid;
-	place-items: center;
-}
-
-@media (min-width: 800px) {
-	.ppm-app-bg-anchor-zone {
-		inset-inline-start: var(--sidebar-w);
-	}
+.ppm-ascii-canvas.ppm-ascii-field {
+	-webkit-mask-image: none;
+	mask-image: none;
 }
 
 [data-slot="sidebar-wrapper"] {

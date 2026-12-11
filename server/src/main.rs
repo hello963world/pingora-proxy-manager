@@ -119,6 +119,47 @@ fn main() {
     let challenges = Arc::new(acme::ChallengeStore::new());
     acme::spawn(store.clone(), challenges.clone(), data_dir.clone());
 
+    // System-resource sampler: persist one sysstat sample every 10s
+    // for the Monitoring page's history graphs; prune samples older
+    // than 48h once an hour. Sampling is total by design (missing
+    // /proc sources degrade to zeros), and the whole step is wrapped
+    // in catch_unwind + error logging so it can never take the
+    // process down.
+    {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let mut tick: u64 = 0;
+            loop {
+                std::thread::sleep(Duration::from_secs(10));
+                tick += 1;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let info = api::sysstat::sample();
+                    store.system_sample_insert(&store::SystemSample {
+                        created_at: auth::now_unix(),
+                        host_cpu: info.host.cpu_percent,
+                        host_mem_pct: info.host.mem_percent,
+                        disk_pct: info.host.disk_percent,
+                        load1: info.host.load[0],
+                        cont_cpu: info.container.cpu_percent,
+                        cont_rss: info.container.mem_rss_bytes as i64,
+                        cont_mem_pct: info.container.mem_percent,
+                    })
+                }));
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => log::warn!("system sampler: insert failed: {e}"),
+                    Err(_) => log::warn!("system sampler: sampling panicked; continuing"),
+                }
+                if tick.is_multiple_of(360) {
+                    let cutoff = auth::now_unix() - 48 * 3600;
+                    if let Err(e) = store.system_samples_prune(cutoff) {
+                        log::warn!("system sampler: prune failed: {e}");
+                    }
+                }
+            }
+        });
+    }
+
     // Data plane: Pingora (this thread runs it forever).
     let mut server = Server::new(None).unwrap();
     server.bootstrap();

@@ -3,6 +3,7 @@ import {
 	IconCertificate,
 	IconDashboard,
 	IconFileText,
+	IconGauge,
 	IconHistory,
 	IconListCheck,
 	IconLogout,
@@ -60,6 +61,7 @@ const AuditLogPage = lazy(() => import("./pages/Misc").then((m) => ({ default: m
 const LogsPage = lazy(() => import("./pages/Misc").then((m) => ({ default: m.LogsPage })));
 const SettingsPage = lazy(() => import("./pages/Misc").then((m) => ({ default: m.SettingsPage })));
 const ProfilePage = lazy(() => import("./pages/Profile").then((m) => ({ default: m.ProfilePage })));
+const MonitoringPage = lazy(() => import("./pages/Monitoring").then((m) => ({ default: m.MonitoringPage })));
 
 type Gate = "checking" | "setup" | "login" | "ready";
 
@@ -185,7 +187,10 @@ function Shell({
 	const groups: { label: string; items: { to: string; icon: ReactNode; label: string }[] }[] = [
 		{
 			label: t("navOverview"),
-			items: [{ to: "/", icon: <IconDashboard size={16} />, label: t("dashboard") }],
+			items: [
+				{ to: "/", icon: <IconDashboard size={16} />, label: t("dashboard") },
+				{ to: "/monitoring", icon: <IconGauge size={16} />, label: t("monitoring") },
+			],
 		},
 		{
 			label: t("navHosts"),
@@ -350,6 +355,7 @@ export default function App() {
 			<Suspense fallback={<PageSpinner />}>
 				<Routes>
 					<Route path="/" element={<DashboardPage />} />
+					<Route path="/monitoring" element={<MonitoringPage />} />
 					<Route path="/hosts/proxy" element={<ProxyHostsPage />} />
 					<Route path="/hosts/redirection" element={<RedirectionHostsPage />} />
 					<Route path="/hosts/404" element={<DeadHostsPage />} />

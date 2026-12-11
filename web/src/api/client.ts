@@ -97,6 +97,48 @@ export interface TwoFactorSetup {
 	qr_svg: string;
 }
 
+/** Normalize a /api/system/history payload into typed points. The
+    endpoint answers { points: [...] } (a bare array is also accepted);
+    per-point field aliases are tolerated so a naming drift on either
+    side degrades to fewer points instead of a crash. */
+function normalizeHistoryPoints(raw: unknown): import("./types").SystemHistoryPoint[] {
+	const list: unknown[] = Array.isArray(raw)
+		? raw
+		: raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).points)
+			? ((raw as Record<string, unknown>).points as unknown[])
+			: raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).samples)
+				? ((raw as Record<string, unknown>).samples as unknown[])
+				: [];
+	const num = (v: unknown): number | null =>
+		typeof v === "number" && Number.isFinite(v) ? v : null;
+	const pick = (o: Record<string, unknown>, keys: string[]): number | null => {
+		for (const k of keys) {
+			const v = num(o[k]);
+			if (v != null) return v;
+		}
+		return null;
+	};
+	const out: import("./types").SystemHistoryPoint[] = [];
+	for (const item of list) {
+		if (!item || typeof item !== "object") continue;
+		const o = item as Record<string, unknown>;
+		const t = pick(o, ["t", "ts", "time", "timestamp", "created_at"]);
+		const host_cpu = pick(o, ["host_cpu", "hostCpu"]);
+		const host_mem = pick(o, ["host_mem", "host_mem_pct", "host_memory", "hostMem", "hostMemory"]);
+		const container_cpu = pick(o, ["container_cpu", "cont_cpu", "containerCpu"]);
+		if (t == null || host_cpu == null || host_mem == null || container_cpu == null) continue;
+		out.push({
+			t,
+			host_cpu,
+			host_mem,
+			container_cpu,
+			container_mem: pick(o, ["container_mem", "cont_mem_pct", "container_memory", "containerMem", "containerMemory"]),
+		});
+	}
+	out.sort((a, b) => a.t - b.t);
+	return out;
+}
+
 export const api = {
 	setupStatus: () => request<{ setup: boolean }>("/setup"),
 	setup: (body: { name: string; email: string; password: string }) =>
@@ -128,6 +170,10 @@ export const api = {
 		}),
 	dashboard: () => request<import("./types").DashboardData>("/dashboard"),
 	getSystem: () => request<import("./types").SystemInfo>("/system"),
+	getSystemHistory: async (minutes: number): Promise<import("./types").SystemHistory> => {
+		const raw = await request<unknown>(`/system/history?minutes=${minutes}`);
+		return { points: normalizeHistoryPoints(raw) };
+	},
 	getPanelDomain: () => request<import("./types").PanelDomain>("/panel-domain"),
 	setPanelDomain: (domain: string) =>
 		request<import("./types").PanelDomain>("/panel-domain", {

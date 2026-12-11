@@ -71,6 +71,38 @@ impl AcmeRequest {
     }
 }
 
+/// One persisted resource sample (mirrors the `system_samples`
+/// table; written by the sampler in main.rs from
+/// `api::sysstat::sample()`).
+#[derive(Debug, Clone, Copy)]
+pub struct SystemSample {
+    pub created_at: i64,
+    pub host_cpu: f64,
+    pub host_mem_pct: f64,
+    pub disk_pct: f64,
+    pub load1: f64,
+    pub cont_cpu: f64,
+    /// Container RSS in bytes.
+    pub cont_rss: i64,
+    /// Container memory as % of its cgroup limit; None when the
+    /// container has no memory limit.
+    pub cont_mem_pct: Option<f64>,
+}
+
+/// One row of `system_samples_query`: a raw sample, or a bucket
+/// average when bucketing was requested (`ts` = bucket start).
+#[derive(Debug, Clone, Copy)]
+pub struct SystemSampleRow {
+    pub ts: i64,
+    pub host_cpu: f64,
+    pub host_mem_pct: f64,
+    pub disk_pct: f64,
+    pub load1: f64,
+    pub cont_cpu: f64,
+    pub cont_rss: i64,
+    pub cont_mem_pct: Option<f64>,
+}
+
 pub struct UserRow {
     pub id: i64,
     pub email: String,
@@ -148,6 +180,18 @@ CREATE TABLE IF NOT EXISTS request_logs (
     user_agent TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs (created_at);
+CREATE TABLE IF NOT EXISTS system_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    host_cpu REAL NOT NULL DEFAULT 0,
+    host_mem_pct REAL NOT NULL DEFAULT 0,
+    disk_pct REAL NOT NULL DEFAULT 0,
+    load1 REAL NOT NULL DEFAULT 0,
+    cont_cpu REAL NOT NULL DEFAULT 0,
+    cont_rss INTEGER NOT NULL DEFAULT 0,
+    cont_mem_pct REAL
+);
+CREATE INDEX IF NOT EXISTS idx_system_samples_created_at ON system_samples (created_at);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS acme_requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -203,6 +247,14 @@ impl Store {
             "users",
             "recovery_codes",
             "ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        // Container memory % joined system_samples after the table
+        // shipped; NULL when the container has no memory limit.
+        ensure_column(
+            &conn,
+            "system_samples",
+            "cont_mem_pct",
+            "ALTER TABLE system_samples ADD COLUMN cont_mem_pct REAL",
         )?;
         Ok(Store {
             conn: Mutex::new(conn),
@@ -773,6 +825,104 @@ impl Store {
         }))
     }
 
+    // ---- system samples (resource history, see api::sysstat) ----
+
+    /// Persist one resource sample. Called only by the sampler task
+    /// in main.rs (every 10 seconds).
+    pub fn system_sample_insert(&self, s: &SystemSample) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO system_samples
+             (created_at, host_cpu, host_mem_pct, disk_pct, load1, cont_cpu, cont_rss, cont_mem_pct)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                s.created_at,
+                s.host_cpu,
+                s.host_mem_pct,
+                s.disk_pct,
+                s.load1,
+                s.cont_cpu,
+                s.cont_rss,
+                s.cont_mem_pct
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Samples at or after `since_unix`, oldest first. When
+    /// `bucket_seconds > 0`, samples are averaged into buckets aligned
+    /// to unix-epoch multiples of the bucket size and `ts` is the
+    /// bucket start; otherwise rows are the raw samples.
+    pub fn system_samples_query(
+        &self,
+        since_unix: i64,
+        bucket_seconds: i64,
+    ) -> Result<Vec<SystemSampleRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let map = |r: &rusqlite::Row<'_>| {
+            Ok(SystemSampleRow {
+                ts: r.get(0)?,
+                host_cpu: r.get(1)?,
+                host_mem_pct: r.get(2)?,
+                disk_pct: r.get(3)?,
+                load1: r.get(4)?,
+                cont_cpu: r.get(5)?,
+                cont_rss: r.get(6)?,
+                cont_mem_pct: r.get(7)?,
+            })
+        };
+        let mut out = Vec::new();
+        if bucket_seconds > 0 {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT (created_at / ?2) * ?2 AS ts,
+                            AVG(host_cpu), AVG(host_mem_pct), AVG(disk_pct),
+                            AVG(load1), AVG(cont_cpu),
+                            CAST(AVG(cont_rss) AS INTEGER), AVG(cont_mem_pct)
+                     FROM system_samples
+                     WHERE created_at >= ?1
+                     GROUP BY created_at / ?2
+                     ORDER BY ts ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![since_unix, bucket_seconds], map)
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT created_at, host_cpu, host_mem_pct, disk_pct,
+                            load1, cont_cpu, cont_rss, cont_mem_pct
+                     FROM system_samples
+                     WHERE created_at >= ?1
+                     ORDER BY created_at ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![since_unix], map)
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Retention: drop samples older than `older_than` (unix seconds).
+    pub fn system_samples_prune(&self, older_than: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM system_samples WHERE created_at < ?1",
+            params![older_than],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn settings_get(&self) -> Result<Value, String> {
         let conn = self.conn.lock().unwrap();
         let v: Option<String> = conn
@@ -1200,6 +1350,84 @@ mod tests {
         assert_eq!(items[0]["status"], 500);
         assert_eq!(items[1]["status"], 404);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn memory_store() -> Store {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION).unwrap();
+        Store {
+            conn: Mutex::new(conn),
+            data_dir: std::env::temp_dir(),
+        }
+    }
+
+    #[test]
+    fn system_samples_raw_bucketed_and_pruned() {
+        let store = memory_store();
+        // Divisible by both 60 and 300 so bucket starts are exact.
+        let base: i64 = 1_700_000_100;
+        let sample = |ts: i64, cpu: f64, rss: i64| SystemSample {
+            created_at: ts,
+            host_cpu: cpu,
+            host_mem_pct: 50.0,
+            disk_pct: 25.0,
+            load1: 1.5,
+            cont_cpu: cpu / 2.0,
+            cont_rss: rss,
+            cont_mem_pct: Some(cpu * 3.0),
+        };
+        // Three samples in bucket [base, base+60), one in the next
+        // 60s bucket (same 300s bucket), one in the next 300s bucket,
+        // and one with no container memory limit (NULL pct).
+        store.system_sample_insert(&sample(base, 10.0, 100)).unwrap();
+        store.system_sample_insert(&sample(base + 10, 20.0, 200)).unwrap();
+        store.system_sample_insert(&sample(base + 20, 30.0, 300)).unwrap();
+        store.system_sample_insert(&sample(base + 70, 40.0, 400)).unwrap();
+        store.system_sample_insert(&sample(base + 310, 50.0, 500)).unwrap();
+        let mut no_limit = sample(base + 620, 60.0, 600);
+        no_limit.cont_mem_pct = None;
+        store.system_sample_insert(&no_limit).unwrap();
+
+        // Raw: every sample, oldest first, ts = created_at.
+        let rows = store.system_samples_query(base, 0).unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].ts, base);
+        assert_eq!(rows[4].ts, base + 310);
+        assert!((rows[1].host_cpu - 20.0).abs() < 1e-9);
+        assert_eq!(rows[5].cont_mem_pct, None, "NULL pct round-trips");
+        // `since` filter applies to raw rows too.
+        assert_eq!(store.system_samples_query(base + 70, 0).unwrap().len(), 3);
+
+        // 60s buckets: [10,20,30] -> 20, [40] -> 40, [50] -> 50,
+        // [60 with NULL pct] -> 60 / None.
+        let rows = store.system_samples_query(base, 60).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].ts, base);
+        assert!((rows[0].host_cpu - 20.0).abs() < 1e-9);
+        assert!((rows[0].cont_mem_pct.unwrap() - 60.0).abs() < 1e-9);
+        assert_eq!(rows[0].cont_rss, 200);
+        assert_eq!(rows[1].ts, base + 60);
+        assert!((rows[1].host_cpu - 40.0).abs() < 1e-9);
+        assert_eq!(rows[2].ts, base + 300);
+        assert!((rows[2].host_cpu - 50.0).abs() < 1e-9);
+        assert_eq!(rows[3].ts, base + 600);
+        assert_eq!(rows[3].cont_mem_pct, None, "all-NULL bucket stays NULL");
+
+        // 300s buckets: [10,20,30,40] -> 25 (rss avg 250), [50] -> 50.
+        let rows = store.system_samples_query(base, 300).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].ts, base);
+        assert!((rows[0].host_cpu - 25.0).abs() < 1e-9);
+        assert!((rows[0].cont_cpu - 12.5).abs() < 1e-9);
+        assert!((rows[0].cont_mem_pct.unwrap() - 75.0).abs() < 1e-9);
+        assert_eq!(rows[0].cont_rss, 250);
+        assert_eq!(rows[1].ts, base + 300);
+
+        // Prune drops strictly-older rows.
+        store.system_samples_prune(base + 60).unwrap();
+        let rows = store.system_samples_query(0, 0).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].ts, base + 70);
     }
 
     #[test]

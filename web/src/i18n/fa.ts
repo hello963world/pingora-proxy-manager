@@ -237,6 +237,14 @@ export const fa = {
 	requestsToday: "درخواست‌های امروز",
 	avgLatency: "میانگین تأخیر",
 	noRequestLogs: "هنوز درخواستی ثبت نشده است",
+	monitoring: 'مانیتورینگ',
+	range30m: '۳۰ دقیقهٔ اخیر',
+	range3h: '۳ ساعت اخیر',
+	range24h: '۲۴ ساعت اخیر',
+	hostCpu: 'پردازندهٔ سرور',
+	hostMemory: 'حافظهٔ سرور',
+	containerCpu: 'پردازندهٔ کانتینر',
+	containerMemory: 'حافظهٔ کانتینر',
 };
 
 export type Dict = typeof fa;
