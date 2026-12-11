@@ -7,6 +7,7 @@ import {
 	IconHistory,
 	IconListCheck,
 	IconLogout,
+	IconArrowsExchange,
 	IconRoute,
 	IconSettings,
 	IconUsers,
@@ -197,7 +198,7 @@ function Shell({
 			label: t("navHosts"),
 			items: [
 				{ to: "/hosts/proxy", icon: <IconRoute size={16} />, label: t("proxyHosts") },
-				{ to: "/hosts/redirection", icon: <IconRoute size={16} />, label: t("redirectionHosts") },
+				{ to: "/hosts/redirection", icon: <IconArrowsExchange size={16} />, label: t("redirectionHosts") },
 				{ to: "/hosts/404", icon: <IconFileText size={16} />, label: t("deadHosts") },
 				{ to: "/hosts/streams", icon: <IconAccessPoint size={16} />, label: t("streams") },
 			],

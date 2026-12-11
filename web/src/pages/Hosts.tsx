@@ -1,4 +1,4 @@
-import { IconAccessPoint, IconFileText, IconRoute } from "@tabler/icons-react";
+import { IconAccessPoint, IconArrowsExchange, IconFileText, IconRoute } from "@tabler/icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { resource, type Resource } from "../api/client";
 import type { AccessList, Certificate, DeadHost, ProxyHost, RedirectionHost, Stream } from "../api/types";
@@ -160,7 +160,7 @@ export function RedirectionHostsPage() {
 	return (
 		<CrudPage<RedirectionHost>
 			title="redirectionHosts"
-			icon={<IconRoute size={20} />}
+			icon={<IconArrowsExchange size={20} />}
 			description="descRedirectionHosts"
 			resource={res}
 			columns={columns}
