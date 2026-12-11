@@ -360,9 +360,31 @@ async fn create_account(cfg: &AcmeConfig) -> Result<Account, Failure> {
 /// Restore the stored account if there is one; create (and persist) a
 /// new one otherwise. A stored file that no longer parses is replaced —
 /// loudly, in the log — rather than crashing the module.
+/// Whether a stored account may be reused for the configured directory.
+/// instant-acme restores an account against the directory recorded in
+/// its own credentials, NOT the builder's — so reusing a staging account
+/// after switching to production silently keeps issuing staging certs
+/// (live find, 2026-12-11: panel showed the production directory while
+/// every issued cert was staging-signed and browsers rejected them).
+/// The stored directory must match the configured one exactly.
+fn account_directory_matches(stored: Option<&str>, configured: &str) -> bool {
+    stored == Some(configured)
+}
+
 async fn load_or_create_account(cfg: &AcmeConfig) -> Result<Account, Failure> {
     let path = cfg.account_path();
     if let Ok(body) = std::fs::read_to_string(&path) {
+        let stored_directory = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["directory"].as_str().map(str::to_string));
+        if !account_directory_matches(stored_directory.as_deref(), &cfg.directory_url) {
+            log::warn!(
+                "stored ACME account belongs to {:?}, configured directory is {}; creating a new account",
+                stored_directory,
+                cfg.directory_url
+            );
+            return create_account(cfg).await;
+        }
         match serde_json::from_str::<AccountCredentials>(&body) {
             Ok(creds) => {
                 let builder = account_builder(cfg)?;
@@ -778,6 +800,16 @@ mod tests {
             "http://127.0.0.1:9/directory"
         );
         assert_eq!(directory_url(Some("  "), None), prod);
+    }
+
+    #[test]
+    fn account_reuse_requires_same_directory() {
+        let prod = LetsEncrypt::Production.url();
+        let staging = LetsEncrypt::Staging.url();
+        assert!(account_directory_matches(Some(prod), prod));
+        assert!(!account_directory_matches(Some(staging), prod));
+        assert!(!account_directory_matches(Some(prod), staging));
+        assert!(!account_directory_matches(None, prod));
     }
 
     #[test]
