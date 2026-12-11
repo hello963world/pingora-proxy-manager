@@ -476,7 +476,7 @@ export function NotificationsBell() {
 						<span className="flex items-center gap-1">
 							<button
 								type="button"
-								className="flex size-7 items-center justify-center rounded-[9px] bg-primary text-primary-foreground transition-opacity hover:opacity-90"
+								className="flex size-7 items-center justify-center rounded-[9px] border border-primary bg-transparent text-icon transition-colors hover:bg-icon-tile"
 								title={t("markAllRead")}
 								aria-label={t("markAllRead")}
 								onClick={(e) => {
@@ -488,7 +488,7 @@ export function NotificationsBell() {
 							</button>
 							<button
 								type="button"
-								className="flex size-7 items-center justify-center rounded-[9px] bg-primary text-primary-foreground transition-opacity hover:opacity-90"
+								className="flex size-7 items-center justify-center rounded-[9px] border border-primary bg-transparent text-icon transition-colors hover:bg-icon-tile"
 								title={t("clearAll")}
 								aria-label={t("clearAll")}
 								onClick={(e) => {
