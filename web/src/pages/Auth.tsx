@@ -5,7 +5,7 @@ import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { api, ApiError, setToken } from "../api/client";
 import { AsciiCloud } from "../components/AsciiCloud";
 import { Alert, Button, Input } from "../components/primitives";
-import { LangSwitch, ThemeSwitch } from "../components/ui";
+import { GitHubButton, LangSwitch, ThemeSwitch } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
 import { useTheme } from "../hooks/use-theme";
 
@@ -66,6 +66,7 @@ function AuthShell({ title, children }: { title: string; children: React.ReactNo
 					<div className="mt-[18px] flex w-full items-center gap-[9px]">
 						<LangSwitch />
 						<ThemeSwitch />
+						<GitHubButton />
 					</div>
 				</div>
 			</div>

@@ -2,7 +2,6 @@ import { IconAlertTriangle, IconInbox, IconMoon, IconSun } from "@tabler/icons-r
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { Avatar, AvatarImage } from "@/components/ui/avatar";
 import { buttonVariants } from "@/components/ui/button";
-import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { cn } from "@/lib/utils";
 import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -105,6 +104,24 @@ export function EmptyState({ text, description }: { text?: string; description?:
 
 type Theme = "light" | "dark";
 
+/**
+ * The one 36px square box shared by the whole header/auth control
+ * family (LangSwitch trigger, both ThemeSwitch buttons, the GitHub
+ * button): fixed size-9, radius 9px, no padding, never stretches to
+ * its container (owner order — every control the exact same box).
+ * Always composed over the coss outline button variant, which
+ * supplies the border + surface treatment.
+ */
+const controlBoxClass = "size-9 shrink-0 self-center rounded-[9px] p-0 sm:size-9";
+
+/**
+ * Theme switch as two square buttons in the shared control box —
+ * the same 36x36 LangSwitch box, not a segmented pill (owner
+ * order). The active theme takes the icon-tile tint surface with a
+ * foreground icon; the inactive one is a plain muted icon. Both
+ * icons render at full opacity in the exact theme tokens
+ * (--muted-foreground / --foreground).
+ */
 export function ThemeSwitch() {
 	const [theme, setTheme] = useState<Theme>(() =>
 		typeof document !== "undefined" && document.documentElement.dataset.theme === "dark" ? "dark" : "light",
@@ -119,23 +136,67 @@ export function ThemeSwitch() {
 		}
 	};
 	const options: { value: Theme; ariaLabel: string; icon: ReactNode }[] = [
-		{ value: "light", ariaLabel: "Light", icon: <IconSun size={15} className="opacity-100" /> },
-		{ value: "dark", ariaLabel: "Dark", icon: <IconMoon size={15} className="opacity-100" /> },
+		{ value: "light", ariaLabel: "Light", icon: <IconSun size={20} stroke={1.5} className="size-5 opacity-100" /> },
+		{ value: "dark", ariaLabel: "Dark", icon: <IconMoon size={20} stroke={1.5} className="size-5 opacity-100" /> },
 	];
 	return (
-		<SegmentedControl aria-label="Theme" className="h-9">
-			{options.map((o) => (
-				<SegmentedControlItem
-					key={o.value}
-					aria-label={o.ariaLabel}
-					data-pressed={theme === o.value || undefined}
-					onClick={() => apply(o.value)}
-					className="h-8 text-muted-foreground hover:text-foreground data-pressed:border-border sm:h-8"
-				>
-					{o.icon}
-				</SegmentedControlItem>
-			))}
-		</SegmentedControl>
+		<div className="flex items-center gap-[9px]" role="group" aria-label="Theme">
+			{options.map((o) => {
+				const active = theme === o.value;
+				return (
+					<button
+						key={o.value}
+						type="button"
+						aria-label={o.ariaLabel}
+						aria-pressed={active}
+						onClick={() => apply(o.value)}
+						className={cn(
+							buttonVariants({ variant: "outline" }),
+							controlBoxClass,
+							active
+								? "bg-icon-tile text-foreground hover:bg-icon-tile"
+								: "text-muted-foreground hover:text-foreground",
+						)}
+					>
+						{o.icon}
+					</button>
+				);
+			})}
+		</div>
+	);
+}
+
+/**
+ * GitHub button in the shared 36px control box, linking to the
+ * project repository. The mark is the official simple-icons GitHub
+ * path (fill, currentColor, 20px); its color follows the theme
+ * buttons — muted at rest, foreground on hover.
+ */
+export function GitHubButton() {
+	return (
+		<a
+			href="https://github.com/hello963world/pingora-proxy-manager"
+			target="_blank"
+			rel="noreferrer"
+			aria-label="GitHub"
+			title="GitHub"
+			className={cn(
+				buttonVariants({ variant: "outline" }),
+				controlBoxClass,
+				"text-muted-foreground hover:text-foreground",
+			)}
+		>
+			<svg
+				viewBox="0 0 24 24"
+				width="20"
+				height="20"
+				fill="currentColor"
+				aria-hidden="true"
+				className="size-5 opacity-100"
+			>
+				<path d="M12 .297c-6.63 0-12 5.373-12 12c0 5.303 3.438 9.8 8.205 11.385c.6.113.82-.258.82-.577c0-.285-.01-1.04-.015-2.04c-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729c1.205.084 1.838 1.236 1.838 1.236c1.07 1.835 2.809 1.305 3.495.998c.108-.776.417-1.305.76-1.605c-2.665-.3-5.466-1.332-5.466-5.93c0-1.31.465-2.38 1.235-3.22c-.135-.303-.54-1.523.105-3.176c0 0 1.005-.322 3.3 1.23c.96-.267 1.98-.399 3-.405c1.02.006 2.04.138 3 .405c2.28-1.552 3.285-1.23 3.285-1.23c.645 1.653.24 2.873.12 3.176c.765.84 1.23 1.91 1.23 3.22c0 4.61-2.805 5.625-5.475 5.92c.42.36.81 1.096.81 2.22c0 1.606-.015 2.896-.015 3.286c0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
+			</svg>
+		</a>
 	);
 }
 
@@ -177,10 +238,7 @@ export function LangSwitch() {
 				render={
 					<button
 						type="button"
-						className={cn(
-							buttonVariants({ variant: "outline" }),
-							"size-9 shrink-0 self-center rounded-[9px] p-0 sm:size-9",
-						)}
+						className={cn(buttonVariants({ variant: "outline" }), controlBoxClass)}
 						aria-label={current?.nativeName}
 						title={current?.nativeName}
 					/>

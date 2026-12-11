@@ -43,7 +43,7 @@ import { api, ApiError, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
 import { AppBackground } from "./components/AppBackground";
 import { Button } from "./components/primitives";
-import { FullPageSpinner, LangSwitch, PageSpinner, ThemeSwitch } from "./components/ui";
+import { FullPageSpinner, GitHubButton, LangSwitch, PageSpinner, ThemeSwitch } from "./components/ui";
 import { localeMeta, useLocale } from "./context/LocaleContext";
 import { LoginPage, SetupPage } from "./pages/Auth";
 import { DashboardPage } from "./pages/Dashboard";
@@ -301,9 +301,10 @@ function Shell({
 							</BreadcrumbList>
 						</Breadcrumb>
 					)}
-					<div className="ms-auto flex items-center gap-2">
+					<div className="ms-auto flex items-center gap-[9px]">
 						<LangSwitch />
 						<ThemeSwitch />
+						<GitHubButton />
 					</div>
 				</header>
 				{children}
