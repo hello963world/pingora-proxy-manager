@@ -442,10 +442,121 @@ body {
 .ppm-auth {
 	min-height: 100vh;
 	display: flex;
+	flex-direction: column;
+	background: var(--surface-muted);
+}
+
+.ppm-auth-main {
+	flex: 1;
+	display: flex;
 	align-items: center;
 	justify-content: center;
 	padding: 18px;
-	background: var(--surface-muted);
+}
+
+/* ---------- Auth hero (wireframe cloud panel) ----------
+   Dark panel carrying CloudHero: always dark (#141414) in both
+   themes, with a soft radial orange glow behind the cloud. On lg
+   it becomes the start-side half of a split auth screen; below lg
+   it collapses to a compact band (cloud only, no text block). */
+
+.ppm-auth-hero {
+	background: radial-gradient(60% 55% at 50% 42%, rgba(246, 130, 31, 0.12), rgba(246, 130, 31, 0) 70%), #141414;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 21px 18px 9px;
+	overflow: hidden;
+}
+
+.ppm-auth-hero-inner {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+}
+
+.ppm-hero-svg {
+	display: block;
+	height: 180px;
+	width: auto;
+	max-width: 100%;
+}
+
+.ppm-auth-hero-text {
+	display: none;
+}
+
+.ppm-hero-outline {
+	stroke: var(--primary);
+}
+
+.ppm-hero-glyphs {
+	font-family: var(--font-mono);
+	font-size: 15px;
+}
+
+@media (min-width: 1024px) {
+	.ppm-auth {
+		flex-direction: row;
+	}
+
+	.ppm-auth-hero {
+		flex: 0 0 55%;
+		padding: 36px;
+	}
+
+	.ppm-hero-svg {
+		height: auto;
+		width: min(720px, 100%);
+	}
+
+	.ppm-auth-hero-text {
+		display: block;
+		margin-block-start: 27px;
+		text-align: center;
+	}
+
+	.ppm-auth-hero-name {
+		font-size: 27px;
+		font-weight: 600;
+		line-height: 1.35;
+		color: #f3f3f3;
+	}
+
+	.ppm-auth-hero-sub {
+		margin-block-start: 6px;
+		font-size: 14px;
+		line-height: 1.5;
+		color: #a3a3a3;
+	}
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.ppm-hero-dash {
+		animation: ppm-hero-dash-drift 40s linear infinite;
+	}
+
+	.ppm-hero-glow-el {
+		animation: ppm-hero-breathe 6s ease-in-out infinite alternate;
+	}
+}
+
+@keyframes ppm-hero-dash-drift {
+	from {
+		stroke-dashoffset: 0;
+	}
+	to {
+		stroke-dashoffset: -240;
+	}
+}
+
+@keyframes ppm-hero-breathe {
+	from {
+		opacity: 0.5;
+	}
+	to {
+		opacity: 1;
+	}
 }
 
 .ppm-auth-card {

@@ -1,5 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError, setToken } from "../api/client";
+import { CloudHero } from "../CloudHero";
 import { useLocale } from "../context/LocaleContext";
 import { useNavigate } from "../router";
 import {
@@ -17,26 +18,38 @@ import {
 } from "../ui";
 
 /**
- * Dash-login composition: centered 400px column — logo, title and
- * muted subtitle above a bordered card holding the form (labels
- * above fields, full-width blue submit); language + theme controls
- * below the card.
+ * Dash-login composition: at >=1024px the screen splits — a dark
+ * wireframe-cloud hero panel (~55%, CloudHero + app name + page
+ * title) beside the form column; below that, a single centered
+ * 400px column (logo, title, muted subtitle, compact cloud above a
+ * bordered card holding the form; language + theme controls below
+ * the card).
  */
 function AuthShell({ title, children }: { title: string; children: ReactNode }) {
 	const { t } = useLocale();
 	return (
 		<div className="cf-auth">
-			<div className="cf-auth-col">
-				<img className="cf-auth-logo" src="/logo.svg" alt="" width={36} height={36} />
-				<h1 className="cf-auth-title">{title}</h1>
-				<div className="cf-auth-subtitle">{t("appName")}</div>
-				<Card className="cf-auth-card">
-					<CardPanel>{children}</CardPanel>
-				</Card>
-				<div className="cf-auth-below">
-					<LangSwitch />
-					<div style={{ display: "flex", justifyContent: "center" }}>
-						<ThemeSwitch />
+			<aside className="cf-auth-hero" aria-hidden="true">
+				<CloudHero />
+				<div className="cf-auth-hero-name">{t("appName")}</div>
+				<div className="cf-auth-hero-sub">{title}</div>
+			</aside>
+			<div className="cf-auth-main">
+				<div className="cf-auth-col">
+					<img className="cf-auth-logo" src="/logo.svg" alt="" width={36} height={36} />
+					<h1 className="cf-auth-title">{title}</h1>
+					<div className="cf-auth-subtitle">{t("appName")}</div>
+					<div className="cf-auth-compact">
+						<CloudHero compact />
+					</div>
+					<Card className="cf-auth-card">
+						<CardPanel>{children}</CardPanel>
+					</Card>
+					<div className="cf-auth-below">
+						<LangSwitch />
+						<div style={{ display: "flex", justifyContent: "center" }}>
+							<ThemeSwitch />
+						</div>
 					</div>
 				</div>
 			</div>

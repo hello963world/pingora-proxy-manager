@@ -1225,10 +1225,66 @@ html[dir="rtl"] .cf-pagination .cf-page-link svg {
 .cf-auth {
 	min-height: 100vh;
 	display: flex;
+	align-items: stretch;
+	background: var(--cf-bg);
+}
+.cf-auth-main {
+	flex: 1;
+	min-width: 0;
+	display: flex;
 	align-items: flex-start;
 	justify-content: center;
 	padding: 72px 16px 32px;
-	background: var(--cf-bg);
+}
+/* Dark wireframe-cloud hero panel — wide screens only; its text
+   duplicates the form column header, which is hidden there. */
+.cf-auth-hero {
+	display: none;
+}
+@media (min-width: 1024px) {
+	.cf-auth-hero {
+		display: flex;
+		flex: 0 0 55%;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 12px;
+		padding: 48px;
+		background: #141414;
+		color: #f2f2f2;
+		text-align: center;
+	}
+	.cf-auth-col .cf-auth-title,
+	.cf-auth-col .cf-auth-subtitle {
+		display: none;
+	}
+	.cf-auth-main {
+		align-items: center;
+		padding: 32px 16px;
+	}
+}
+.cf-auth-hero-name {
+	font-size: 30px;
+	font-weight: 600;
+	line-height: 1.3;
+}
+.cf-auth-hero-sub {
+	font-size: 15px;
+	color: rgba(242, 242, 242, 0.6);
+}
+/* Compact cloud above the card on narrow screens. */
+.cf-auth-compact {
+	width: 100%;
+	height: 180px;
+	margin-top: 20px;
+	background: #141414;
+	border-radius: 12px;
+	overflow: hidden;
+}
+@media (min-width: 1024px) {
+	.cf-auth-compact {
+		display: none;
+	}
 }
 .cf-auth-col {
 	width: 100%;
@@ -1273,6 +1329,60 @@ html[dir="rtl"] .cf-pagination .cf-page-link svg {
 	color: var(--cf-text-2);
 	margin: 0 0 16px;
 	line-height: 1.6;
+}
+
+/* ---------- Cloud hero artwork ---------- */
+.cf-hero {
+	position: relative;
+	width: 100%;
+	max-width: 640px;
+	margin-inline: auto;
+}
+.cf-hero-glow {
+	position: absolute;
+	inset: -12% -6%;
+	background: radial-gradient(ellipse 62% 58% at 50% 50%, rgba(246, 130, 31, 0.2), rgba(246, 130, 31, 0) 70%);
+	pointer-events: none;
+}
+.cf-hero-svg {
+	position: relative;
+	display: block;
+	width: 100%;
+	height: auto;
+}
+.cf-hero-glyph {
+	font-family: var(--cf-font-mono);
+	font-size: 15px;
+	fill: #f6821f;
+	opacity: 0.25;
+}
+.cf-hero--compact {
+	height: 100%;
+	max-width: none;
+}
+.cf-hero--compact .cf-hero-svg {
+	height: 100%;
+}
+@keyframes cf-hero-breathe {
+	from {
+		opacity: 0.55;
+	}
+	to {
+		opacity: 1;
+	}
+}
+@keyframes cf-hero-dash {
+	to {
+		stroke-dashoffset: -240;
+	}
+}
+@media (prefers-reduced-motion: no-preference) {
+	.cf-hero-glow {
+		animation: cf-hero-breathe 6s ease-in-out infinite alternate;
+	}
+	.cf-hero-dash {
+		animation: cf-hero-dash 40s linear infinite;
+	}
 }
 
 /* ---------- Misc ---------- */

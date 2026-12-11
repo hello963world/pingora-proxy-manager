@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { Card, CardPanel } from "@/components/ui/card";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { api, ApiError, setToken } from "../api/client";
+import { CloudHero } from "../components/CloudHero";
 import { Alert, Button, Input } from "../components/primitives";
 import { LangSwitch, ThemeSwitch } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
@@ -17,24 +18,38 @@ function RequiredMark() {
 }
 
 /**
- * coss auth composition: a centered narrow column (max-w 400px) —
- * logo, title and muted subtitle above a framed card that holds the
- * form; the language/theme segmented controls sit below the card.
+ * coss auth composition: on lg screens a split — a dark hero panel
+ * (wireframe cloud + app name) beside the form column; below lg a
+ * single column with a compact hero band above the card. The form
+ * column itself is unchanged: logo, title and muted subtitle above a
+ * framed card that holds the form; the language/theme segmented
+ * controls sit below the card.
  */
 function AuthShell({ title, children }: { title: string; children: React.ReactNode }) {
 	const { t } = useLocale();
 	return (
 		<div className="ppm-auth">
-			<div className="flex w-full max-w-[400px] flex-col items-center">
-				<img className="ppm-auth-logo" src="/logo.svg" alt="" width="36" height="36" />
-				<h1 className="ppm-auth-title mt-[12px]">{title}</h1>
-				<div className="ppm-auth-subtitle mt-[3px]">{t("appName")}</div>
-				<Card className="mt-[18px] w-full">
-					<CardPanel className="p-[18px]">{children}</CardPanel>
-				</Card>
-				<div className="mt-[18px] flex w-full flex-col gap-[9px]">
-					<LangSwitch />
-					<ThemeSwitch />
+			<aside className="ppm-auth-hero" aria-hidden="true">
+				<div className="ppm-auth-hero-inner">
+					<CloudHero />
+					<div className="ppm-auth-hero-text">
+						<div className="ppm-auth-hero-name">{t("appName")}</div>
+						<div className="ppm-auth-hero-sub">{title}</div>
+					</div>
+				</div>
+			</aside>
+			<div className="ppm-auth-main">
+				<div className="flex w-full max-w-[400px] flex-col items-center">
+					<img className="ppm-auth-logo" src="/logo.svg" alt="" width="36" height="36" />
+					<h1 className="ppm-auth-title mt-[12px]">{title}</h1>
+					<div className="ppm-auth-subtitle mt-[3px]">{t("appName")}</div>
+					<Card className="mt-[18px] w-full">
+						<CardPanel className="p-[18px]">{children}</CardPanel>
+					</Card>
+					<div className="mt-[18px] flex w-full flex-col gap-[9px]">
+						<LangSwitch />
+						<ThemeSwitch />
+					</div>
 				</div>
 			</div>
 		</div>
