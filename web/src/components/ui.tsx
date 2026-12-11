@@ -1,13 +1,15 @@
-import { IconAlertTriangle, IconCheck, IconInbox, IconMoon, IconSun } from "@tabler/icons-react";
+import { IconAlertTriangle, IconInbox, IconMoon, IconSun } from "@tabler/icons-react";
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { Avatar, AvatarImage } from "@/components/ui/avatar";
 import { buttonVariants } from "@/components/ui/button";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { cn } from "@/lib/utils";
 import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { Spinner as CossSpinner } from "@/components/ui/spinner";
 import { LOCALES, localeMeta, useLocale } from "../context/LocaleContext";
-import { BadgePill, Button, ConfirmDialog, ModalDialog, Segmented } from "./primitives";
+import { BadgePill, Button, ConfirmDialog, ModalDialog } from "./primitives";
 
 /**
  * Page header with the TeamPlus anatomy: an optional 40px icon tile
@@ -116,16 +118,24 @@ export function ThemeSwitch() {
 			// storage unavailable: theme still applies for this session
 		}
 	};
+	const options: { value: Theme; ariaLabel: string; icon: ReactNode }[] = [
+		{ value: "light", ariaLabel: "Light", icon: <IconSun size={15} className="opacity-100" /> },
+		{ value: "dark", ariaLabel: "Dark", icon: <IconMoon size={15} className="opacity-100" /> },
+	];
 	return (
-		<Segmented<Theme>
-			ariaLabel="Theme"
-			value={theme}
-			onChange={apply}
-			options={[
-				{ value: "light", ariaLabel: "Light", label: <IconSun size={15} /> },
-				{ value: "dark", ariaLabel: "Dark", label: <IconMoon size={15} /> },
-			]}
-		/>
+		<SegmentedControl aria-label="Theme" className="h-9">
+			{options.map((o) => (
+				<SegmentedControlItem
+					key={o.value}
+					aria-label={o.ariaLabel}
+					data-pressed={theme === o.value || undefined}
+					onClick={() => apply(o.value)}
+					className="h-8 text-muted-foreground hover:text-foreground data-pressed:border-border sm:h-8"
+				>
+					{o.icon}
+				</SegmentedControlItem>
+			))}
+		</SegmentedControl>
 	);
 }
 
@@ -133,9 +143,10 @@ export function ThemeSwitch() {
  * Circular country flag on the coss Avatar primitive (rounded-full,
  * overflow-hidden, sized by --avatar-size) — TeamPlus's CountryFlag
  * approach. Decorative: the surrounding label carries the meaning.
- * Ladder sizes only: trigger 16, menu rows 18.
+ * Ladder sizes only: 16 (compact inline), 18, 20 (switcher trigger
+ * and menu rows).
  */
-export function CountryFlag({ iso2, size = 16 }: { iso2: string; size?: 16 | 18 }) {
+export function CountryFlag({ iso2, size = 16 }: { iso2: string; size?: 16 | 18 | 20 }) {
 	return (
 		<Avatar
 			aria-hidden="true"
@@ -149,11 +160,13 @@ export function CountryFlag({ iso2, size = 16 }: { iso2: string; size?: 16 | 18 
 
 /**
  * Language switcher on the real coss Menu (TeamPlus pattern): the
- * trigger is an outline button showing ONLY the current locale's
- * circular flag (owner order — no name text, no chevron; the name
- * survives as the accessible label / tooltip). Each menu row shows
- * its flag + native name, with a check at the end on the current
- * locale.
+ * trigger is a compact 36px square outline button showing ONLY the
+ * current locale's circular flag (owner order — no name text, no
+ * chevron anywhere in the switcher UI; names survive only as
+ * accessible labels / tooltips). The trigger carries its own fixed
+ * size so it can never stretch to its container. The dropdown is a
+ * compact flag picker: each item is only a flag, and the current
+ * locale's item is marked by the icon-tile tint background.
  */
 export function LangSwitch() {
 	const { lang, setLang } = useLocale();
@@ -164,25 +177,29 @@ export function LangSwitch() {
 				render={
 					<button
 						type="button"
-						className={buttonVariants({ variant: "outline" })}
+						className={cn(
+							buttonVariants({ variant: "outline" }),
+							"size-9 shrink-0 self-center rounded-[9px] p-0 sm:size-9",
+						)}
 						aria-label={current?.nativeName}
 						title={current?.nativeName}
 					/>
 				}
 			>
-				{current && <CountryFlag iso2={current.flag} size={16} />}
+				{current && <CountryFlag iso2={current.flag} size={20} />}
 			</MenuTrigger>
-			<MenuPopup align="end" className="w-(--anchor-width) min-w-[168px]">
+			<MenuPopup align="end" className="min-w-[52px]!">
 				{LOCALES.map((item) => (
 					<MenuItem
 						key={item.code}
+						aria-label={item.nativeName}
+						title={item.nativeName}
+						className={cn("justify-center px-2", item.code === lang && "bg-icon-tile")}
 						onClick={() => {
 							if (item.code !== lang) setLang(item.code);
 						}}
 					>
-						<CountryFlag iso2={item.flag} size={18} />
-						<span>{item.nativeName}</span>
-						{item.code === lang && <IconCheck className="ms-auto size-4" aria-hidden="true" />}
+						<CountryFlag iso2={item.flag} size={20} />
 					</MenuItem>
 				))}
 			</MenuPopup>

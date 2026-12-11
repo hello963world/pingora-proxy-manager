@@ -26,8 +26,8 @@ function RequiredMark() {
  * The canvas covers the hero panel; the cloud outline anchors to an
  * invisible 196x92-aspect div in the content column. The form column
  * itself is unchanged: logo, title and muted subtitle above a framed
- * card that holds the form; the language/theme segmented controls
- * sit below the card.
+ * card that holds the form; the language/theme controls sit below
+ * the card in a single 36px row aligned to the form's start edge.
  */
 function AuthShell({ title, children }: { title: string; children: React.ReactNode }) {
 	const { t } = useLocale();
@@ -63,7 +63,7 @@ function AuthShell({ title, children }: { title: string; children: React.ReactNo
 					<Card className="mt-[18px] w-full">
 						<CardPanel className="p-[18px]">{children}</CardPanel>
 					</Card>
-					<div className="mt-[18px] flex w-full flex-col gap-[9px]">
+					<div className="mt-[18px] flex w-full items-center gap-[9px]">
 						<LangSwitch />
 						<ThemeSwitch />
 					</div>
