@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pingora Proxy Manager</title>
+<meta name="description" content="Pingora Proxy Manager - reverse proxy management platform built on Cloudflare Pingora (Rust). Dynamic routing, per-SNI TLS, built-in ACME, admin panel.">
+<style>
+  :root { --bg:#0b0e14; --surface:#12161f; --text:#e6e9ef; --muted:#9aa3b2; --accent:#f6821f; --border:#232936; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--text); font-family:"Segoe UI",system-ui,-apple-system,sans-serif; }
+  .wrap { max-width:960px; margin:0 auto; padding:36px 18px 54px; text-align:center; }
+  .logo { margin:36px auto 18px; }
+  h1 { font-size:36px; line-height:42px; font-weight:700; }
+  .tagline { color:var(--muted); font-size:18px; line-height:27px; margin:12px auto 36px; max-width:630px; }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:18px; margin:36px 0; }
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:9px; padding:18px; text-align:left; }
+  .card h2 { font-size:18px; margin-bottom:9px; }
+  .card p { color:var(--muted); font-size:15px; line-height:24px; }
+  .actions { margin:36px 0 18px; }
+  .btn { display:inline-block; padding:12px 36px; margin:0 6px; border-radius:6px; font-size:15px; text-decoration:none; }
+  .btn-primary { background:var(--accent); color:#111; font-weight:600; }
+  .btn-ghost { border:1px solid var(--border); color:var(--text); }
+  pre { background:var(--surface); border:1px solid var(--border); border-radius:9px; padding:18px; text-align:left; overflow-x:auto; font-size:13px; line-height:21px; margin:18px 0 36px; }
+  footer { color:var(--muted); font-size:13px; margin-top:36px; }
+  @media (max-width:720px) { .grid { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <svg class="logo" width="72" height="72" viewBox="0 0 72 72" fill="none" aria-hidden="true">
+    <path d="M36 3 66 20v32L36 69 6 52V20L36 3Z" stroke="#f6821f" stroke-width="3"/>
+    <path d="M36 21v30M21 30l15 12 15-12" stroke="#e6e9ef" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>
+  <h1>Pingora Proxy Manager</h1>
+  <p class="tagline">A reverse proxy management platform built on Cloudflare Pingora.
+  Route domains, terminate TLS and manage certificates from one admin panel -
+  routes and certificates swap in memory, with no restart and no dropped connections.</p>
+  <div class="actions">
+    <a class="btn btn-primary" href="https://github.com/hello963world/pingora-proxy-manager">GitHub Repository</a>
+    <a class="btn btn-ghost" href="https://github.com/hello963world/pingora-proxy-manager#quick-setup">Quick Setup</a>
+  </div>
+  <div class="grid">
+    <div class="card"><h2>Dynamic Routing</h2><p>Proxy, redirection, 404 and stream hosts managed from the panel and applied atomically to the Pingora data plane.</p></div>
+    <div class="card"><h2>Built-in ACME</h2><p>Free Let's Encrypt certificates with automatic renewal, per-SNI selection and custom certificate upload.</p></div>
+    <div class="card"><h2>Access Control</h2><p>Per-host access lists with IP allow/deny rules and HTTP Basic Authentication, user roles and an audit log.</p></div>
+  </div>
+  <pre>services:
+  app:
+    image: 'pingora-proxy-manager:latest'
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+      - '127.0.0.1:81:81'
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt</pre>
+  <footer>Pingora Proxy Manager - MIT License</footer>
+</div>
+</body>
+</html>
