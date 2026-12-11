@@ -271,7 +271,7 @@ export function ModalDialog({
 }: {
 	open: boolean;
 	onClose: () => void;
-	title: string;
+	title: ReactNode;
 	description?: string;
 	closeLabel: string;
 	wide?: boolean;
@@ -308,6 +308,7 @@ export function ConfirmDialog({
 	body,
 	confirmLabel,
 	cancelLabel,
+	icon,
 }: {
 	open: boolean;
 	onCancel: () => void;
@@ -316,6 +317,7 @@ export function ConfirmDialog({
 	body: string;
 	confirmLabel: string;
 	cancelLabel: string;
+	icon?: ReactNode;
 }) {
 	return (
 		<AlertDialog
@@ -326,7 +328,10 @@ export function ConfirmDialog({
 		>
 			<AlertDialogPopup>
 				<AlertDialogHeader>
-					<AlertDialogTitle>{title}</AlertDialogTitle>
+					<AlertDialogTitle className={icon ? "flex items-center gap-2" : undefined}>
+						{icon}
+						{title}
+					</AlertDialogTitle>
 					<AlertDialogDescription>{body}</AlertDialogDescription>
 				</AlertDialogHeader>
 				<AlertDialogFooter>

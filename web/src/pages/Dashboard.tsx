@@ -5,7 +5,9 @@ import {
 	IconArrowsShuffle,
 	IconCertificate,
 	IconDashboard,
+	IconRoute,
 	IconServer,
+	IconTag,
 	IconUsers,
 	IconWorld,
 } from "@tabler/icons-react";
@@ -58,12 +60,12 @@ function StatCard({
 /** Label/value rows as a coss Table (default variant) in the p-table-1
     mini composition: muted label at the start, semibold tabular value
     at the end, horizontal rules only. */
-function RowsTable({ rows }: { rows: { label: string; value: ReactNode }[] }) {
+function RowsTable({ rows }: { rows: { label: ReactNode; value: ReactNode }[] }) {
 	return (
 		<Table className="text-[13px]">
 			<TableBody>
-				{rows.map((r) => (
-					<TableRow key={r.label} className="hover:bg-transparent">
+				{rows.map((r, i) => (
+					<TableRow key={i} className="hover:bg-transparent">
 						<TableCell className="px-0 py-[9px] leading-normal whitespace-normal text-muted-foreground">
 							{r.label}
 						</TableCell>
@@ -216,8 +218,16 @@ export function DashboardPage() {
 		{ label: t("totalCerts"), value: data.certificates ?? 0 },
 		{ label: t("totalUsers"), value: data.users ?? 0 },
 	];
-	const systemRows: { label: string; value: ReactNode }[] = [
-		{ label: t("version"), value: <span dir="ltr">{data.version ?? "—"}</span> },
+	const systemRows: { label: ReactNode; value: ReactNode }[] = [
+		{
+			label: (
+				<span className="flex items-center gap-2">
+					<IconTag size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{t("version")}
+				</span>
+			),
+			value: <span dir="ltr">{data.version ?? "—"}</span>,
+		},
 		{ label: t("totalHosts"), value: totalHosts },
 		{ label: t("accessLists"), value: accessLists ?? 0 },
 		{
@@ -243,7 +253,10 @@ export function DashboardPage() {
 				{expiringSoon > 0 && (
 					<Alert variant="warning">
 						<IconAlertTriangle size={16} stroke={1.5} />
-						<AlertTitle>{t("expiringSoon")}</AlertTitle>
+						<AlertTitle className="flex items-center gap-2">
+							<IconCertificate size={18} stroke={1.5} className="shrink-0 text-icon" />
+							{t("expiringSoon")}
+						</AlertTitle>
 						<AlertDescription>
 							<span className="tabular-nums">{expiringSoon}</span> {t("expiringCount")}
 						</AlertDescription>
@@ -260,7 +273,10 @@ export function DashboardPage() {
 				<div className="ppm-dash-grid">
 					<Card>
 						<CardHeader className="border-b px-[18px] py-3">
-							<CardTitle className="text-[14px]">{t("hostOverview")}</CardTitle>
+							<CardTitle className="flex items-center gap-2 text-[14px]">
+								<IconRoute size={18} stroke={1.5} className="shrink-0 text-icon" />
+								{t("hostOverview")}
+							</CardTitle>
 							<CardDescription className="text-xs">
 								<span className="tabular-nums">{totalHosts}</span> {t("totalHosts")}
 							</CardDescription>
@@ -275,7 +291,10 @@ export function DashboardPage() {
 					</Card>
 					<Card>
 						<CardHeader className="border-b px-[18px] py-3">
-							<CardTitle className="text-[14px]">{t("systemStatus")}</CardTitle>
+							<CardTitle className="flex items-center gap-2 text-[14px]">
+								<IconServer size={18} stroke={1.5} className="shrink-0 text-icon" />
+								{t("systemStatus")}
+							</CardTitle>
 							<CardDescription className="text-xs">
 								{t("version")} <span dir="ltr">{data.version ?? "—"}</span>
 							</CardDescription>

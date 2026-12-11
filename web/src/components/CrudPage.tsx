@@ -351,6 +351,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 			{(creating || editing) && (
 				<EntityForm
 					title={`${editing ? t("edit") : t("create")} · ${t(title)}`}
+					icon={icon}
 					description={description ? t(description) : undefined}
 					fields={fields}
 					initial={{ ...defaults, ...(editing ?? {}) } as Record<string, unknown>}

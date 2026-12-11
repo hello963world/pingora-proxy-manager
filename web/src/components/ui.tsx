@@ -1,4 +1,4 @@
-import { IconAlertTriangle, IconInbox, IconMoon, IconSun } from "@tabler/icons-react";
+import { IconAlertTriangle, IconInbox, IconMoon, IconSun, IconTrash } from "@tabler/icons-react";
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { Avatar, AvatarImage } from "@/components/ui/avatar";
 import { buttonVariants } from "@/components/ui/button";
@@ -285,7 +285,7 @@ export function Modal({
 	dirty,
 	wide,
 }: {
-	title: string;
+	title: ReactNode;
 	description?: string;
 	onClose: () => void;
 	children: ReactNode;
@@ -335,6 +335,7 @@ export function ConfirmDelete({
 			onCancel={onCancel}
 			onConfirm={onConfirm}
 			title={t("delete")}
+			icon={<IconTrash size={18} stroke={1.5} className="shrink-0 text-destructive" />}
 			body={name ? t("confirmDeleteNamed").replace("{name}", name) : t("confirmDelete")}
 			confirmLabel={t("delete")}
 			cancelLabel={t("cancel")}

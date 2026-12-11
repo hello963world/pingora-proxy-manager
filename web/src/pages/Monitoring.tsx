@@ -368,6 +368,7 @@ function ChartEmpty() {
 
 function ChartCard({
 	title,
+	icon,
 	series,
 	latestText,
 	loading,
@@ -376,6 +377,7 @@ function ChartCard({
 	windowSec,
 }: {
 	title: string;
+	icon: ReactNode;
 	series: SeriesPoint[];
 	latestText?: string;
 	loading: boolean;
@@ -386,7 +388,10 @@ function ChartCard({
 	return (
 		<Card>
 			<CardHeader className="border-b px-[18px] py-3">
-				<CardTitle className="text-[14px]">{title}</CardTitle>
+				<CardTitle className="flex items-center gap-2 text-[14px]">
+					{icon}
+					{title}
+				</CardTitle>
 				{latestText ? (
 					<CardDescription className="text-xs tabular-nums">{latestText}</CardDescription>
 				) : null}
@@ -635,6 +640,7 @@ export function MonitoringPage() {
 				<div className="ppm-dash-grid">
 					<ChartCard
 						title={t("hostCpu")}
+						icon={<IconCpu size={18} stroke={1.5} className="shrink-0 text-icon" />}
 						series={hostCpuSeries}
 						latestText={lastText(hostCpuSeries)}
 						loading={history === null}
@@ -644,6 +650,7 @@ export function MonitoringPage() {
 					/>
 					<ChartCard
 						title={t("hostMemory")}
+						icon={<IconDatabase size={18} stroke={1.5} className="shrink-0 text-icon" />}
 						series={hostMemSeries}
 						latestText={lastText(hostMemSeries)}
 						loading={history === null}
@@ -653,6 +660,7 @@ export function MonitoringPage() {
 					/>
 					<ChartCard
 						title={t("containerCpu")}
+						icon={<IconCpu size={18} stroke={1.5} className="shrink-0 text-icon" />}
 						series={contCpuSeries}
 						latestText={lastText(contCpuSeries)}
 						loading={history === null}
@@ -662,6 +670,7 @@ export function MonitoringPage() {
 					/>
 					<ChartCard
 						title={t("containerMemory")}
+						icon={<IconDatabase size={18} stroke={1.5} className="shrink-0 text-icon" />}
 						series={contMemSeries}
 						latestText={lastText(contMemSeries)}
 						loading={history === null}

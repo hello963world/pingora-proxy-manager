@@ -1,4 +1,13 @@
-import { IconFileText, IconHistory, IconSearch, IconSettings } from "@tabler/icons-react";
+import {
+	IconActivity,
+	IconFileText,
+	IconHistory,
+	IconSearch,
+	IconSettings,
+	IconShieldLock,
+	IconVolume,
+	IconWorldWww,
+} from "@tabler/icons-react";
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Badge as CossBadge, type BadgeProps } from "@/components/ui/badge";
@@ -644,8 +653,24 @@ export function LogsPage() {
 						value={tab}
 						onChange={setTab}
 						options={[
-							{ value: "requests", label: t("requestLogs") },
-							{ value: "text", label: t("textLogs") },
+							{
+								value: "requests",
+								label: (
+									<span className="flex items-center gap-2">
+										<IconActivity size={18} stroke={1.5} className="shrink-0 text-icon" />
+										{t("requestLogs")}
+									</span>
+								),
+							},
+							{
+								value: "text",
+								label: (
+									<span className="flex items-center gap-2">
+										<IconFileText size={18} stroke={1.5} className="shrink-0 text-icon" />
+										{t("textLogs")}
+									</span>
+								),
+							},
 						]}
 					/>
 				</div>
@@ -747,7 +772,7 @@ function TextLogsView() {
 /* ---------- Settings ---------- */
 
 /** coss settings row: title + muted description at the start, control at the end. */
-function SettingRow({ title, desc, children }: { title: string; desc?: string; children: ReactNode }) {
+function SettingRow({ title, desc, children }: { title: ReactNode; desc?: string; children: ReactNode }) {
 	return (
 		<div className="flex items-center justify-between gap-[18px] py-[12px]">
 			<div className="min-w-0">
@@ -857,7 +882,10 @@ function PanelDomainSection() {
 		<Frame>
 			<FrameHeader className="flex-row flex-wrap items-center justify-between gap-3">
 				<div>
-					<FrameTitle>{t("panelDomain")}</FrameTitle>
+					<FrameTitle className="flex items-center gap-2">
+						<IconWorldWww size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("panelDomain")}
+					</FrameTitle>
 					<FrameDescription>{t("panelDomainDesc")}</FrameDescription>
 				</div>
 				{meta && (
@@ -1003,7 +1031,10 @@ export function SettingsPage() {
 					<form onSubmit={submit} className="flex flex-col gap-[18px]">
 						<Frame>
 							<FrameHeader>
-								<FrameTitle>{t("generalGroup")}</FrameTitle>
+								<FrameTitle className="flex items-center gap-2">
+									<IconSettings size={18} stroke={1.5} className="shrink-0 text-icon" />
+									{t("generalGroup")}
+								</FrameTitle>
 							</FrameHeader>
 							<FramePanel>
 								{serverError && <Alert>{serverError}</Alert>}
@@ -1056,7 +1087,10 @@ export function SettingsPage() {
 						</Frame>
 						<Frame>
 							<FrameHeader>
-								<FrameTitle>{t("settingsSecurity")}</FrameTitle>
+								<FrameTitle className="flex items-center gap-2">
+									<IconShieldLock size={18} stroke={1.5} className="shrink-0 text-icon" />
+									{t("settingsSecurity")}
+								</FrameTitle>
 							</FrameHeader>
 							<FramePanel>
 								<div className="divide-y divide-border">
@@ -1095,7 +1129,14 @@ export function SettingsPage() {
 					    above — this frame never submits to /api/settings. */}
 					<Frame>
 						<FramePanel>
-							<SettingRow title={t("soundEffects")}>
+							<SettingRow
+								title={
+									<span className="flex items-center gap-2">
+										<IconVolume size={18} stroke={1.5} className="shrink-0 text-icon" />
+										{t("soundEffects")}
+									</span>
+								}
+							>
 								<Switch checked={sfxOn} onChange={toggleSfx} />
 							</SettingRow>
 						</FramePanel>

@@ -312,6 +312,7 @@ function layoutBlocks(fields: FieldDef[]): LayoutBlock[] {
 
 export function EntityForm({
 	title,
+	icon,
 	description,
 	fields,
 	initial,
@@ -320,6 +321,15 @@ export function EntityForm({
 }: {
 	title: string;
 	description?: string;
+	/**
+	 * Optional title icon (a Tabler element styled size 18, stroke 1.5,
+	 * `shrink-0 text-icon`) for the inline-start of the dialog title.
+	 * Accepted here so call sites can pass entity icons; the dialog
+	 * title itself is rendered by Modal (components/ui) from a plain
+	 * string, so actually painting the icon in the title row requires
+	 * Modal/ModalDialog to expose a title slot — outside this file.
+	 */
+	icon?: ReactNode;
 	fields: FieldDef[];
 	initial: Values;
 	onClose: () => void;
@@ -383,7 +393,22 @@ export function EntityForm({
 	);
 
 	return (
-		<Modal title={title} description={description} wide={wide} onClose={onClose} dirty={dirty && !submitting}>
+		<Modal
+			title={
+				icon ? (
+					<span className="flex items-center gap-2">
+						{icon}
+						{title}
+					</span>
+				) : (
+					title
+				)
+			}
+			description={description}
+			wide={wide}
+			onClose={onClose}
+			dirty={dirty && !submitting}
+		>
 			<form onSubmit={submit} noValidate className="flex min-h-0 flex-col">
 				{/* Fields stack with an 18px rhythm inside the dialog panel;
 				    `row` groups share one flex row and `half` fields pair in

@@ -1,4 +1,4 @@
-import { IconCheck, IconCopy, IconShieldCheck, IconUserCircle } from "@tabler/icons-react";
+import { IconCheck, IconCopy, IconLock, IconShieldCheck, IconShieldLock, IconUser, IconUserCircle } from "@tabler/icons-react";
 import { useCallback, useEffect, useState } from "react";
 import { sfx } from "../lib/sfx";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -147,7 +147,10 @@ function PersonalInfoFrame({ user, onSaved }: { user: User; onSaved: (u: User) =
 	return (
 		<Frame>
 			<FrameHeader>
-				<FrameTitle>{t("personalInfo")}</FrameTitle>
+				<FrameTitle className="flex items-center gap-2">
+					<IconUser size={18} stroke={1.5} className="shrink-0 text-icon" />
+					{t("personalInfo")}
+				</FrameTitle>
 				<FrameDescription>{t("personalInfoDesc")}</FrameDescription>
 			</FrameHeader>
 			<form onSubmit={submit} noValidate>
@@ -225,7 +228,10 @@ function ChangePasswordFrame() {
 	return (
 		<Frame>
 			<FrameHeader>
-				<FrameTitle>{t("changePassword")}</FrameTitle>
+				<FrameTitle className="flex items-center gap-2">
+					<IconLock size={18} stroke={1.5} className="shrink-0 text-icon" />
+					{t("changePassword")}
+				</FrameTitle>
 			</FrameHeader>
 			<form onSubmit={submit} noValidate>
 				<FramePanel className="flex flex-col gap-[18px]">
@@ -516,7 +522,10 @@ function TwoFactorFrame({ enabled, onChanged }: { enabled: boolean; onChanged: (
 		<Frame>
 			<FrameHeader className="flex-row flex-wrap items-center justify-between gap-3">
 				<div>
-					<FrameTitle>{t("twoFactor")}</FrameTitle>
+					<FrameTitle className="flex items-center gap-2">
+						<IconShieldLock size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("twoFactor")}
+					</FrameTitle>
 					<FrameDescription>{t("twoFactorDesc")}</FrameDescription>
 				</div>
 				<CossBadge variant={enabled ? "success" : "secondary"} className="rounded-full">
