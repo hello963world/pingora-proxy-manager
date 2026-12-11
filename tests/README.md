@@ -1,7 +1,5 @@
 # Tests — Pingora Proxy Manager
 
-Project owner: Abolfazl Ghasemi (hello963world)
-
 ## integration.sh
 
 End-to-end HTTP scenarios for a running test instance, following the

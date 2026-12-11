@@ -1,9 +1,7 @@
 # Pingora Proxy Manager — Web Panel
 
-Copyright (c) 2026 Abolfazl Ghasemi (hello963world). All rights reserved.
-
 The web administration panel of **Pingora Proxy Manager**, an independent
-project owned and developed by Abolfazl Ghasemi. It provides a full management
+project. It provides a full management
 UI for the Pingora-based reverse proxy: proxy / redirection / 404 hosts,
 streams, certificates, access lists, users, audit log, logs and settings.
 

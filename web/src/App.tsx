@@ -100,7 +100,7 @@ function Layout({ children }: { children: ReactNode }) {
 					<button type="button" className="btn btn-ghost-danger w-100" onClick={logout}>
 						<IconLogout size={18} /> {t("logout")}
 					</button>
-					<div className="ppm-owner">© Abolfazl Ghasemi (hello963world)</div>
+					<div className="ppm-owner">© 2026 Pingora Proxy Manager</div>
 				</div>
 			</aside>
 			<main className="ppm-main">{children}</main>

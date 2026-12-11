@@ -1,7 +1,5 @@
 # Pingora Proxy Manager
 
-**Owner: Abolfazl Ghasemi** ([hello963world](https://github.com/hello963world))
-Copyright (c) 2026 Abolfazl Ghasemi. All rights reserved.
 
 Pingora Proxy Manager is a reverse proxy management platform built on
 [Pingora](https://github.com/cloudflare/pingora), Cloudflare's Rust framework
@@ -69,4 +67,4 @@ to create the first administrator account.
 
 ## License
 
-MIT — see `LICENSE`. Copyright (c) 2026 Abolfazl Ghasemi.
+MIT — see `LICENSE`.

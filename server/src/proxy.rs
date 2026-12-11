@@ -1,8 +1,7 @@
 //! Data plane: a Pingora ProxyHttp service whose routing table is a
 //! shared, atomically-swapped Snapshot (see model.rs). One instance serves
 //! plain HTTP (port 80), another terminates TLS (port 443) with dynamic
-//! per-SNI certificate selection. Project: Pingora Proxy Manager,
-//! (c) Abolfazl Ghasemi (hello963world).
+//! per-SNI certificate selection. Project: Pingora Proxy Manager.
 
 use async_trait::async_trait;
 use base64::Engine;

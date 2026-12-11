@@ -1,7 +1,7 @@
 //! Pingora Proxy Manager — single binary: Pingora data plane (80/443)
 //! plus the axum control-plane API (81) on a separate tokio runtime.
 //!
-//! Copyright (c) 2026 Abolfazl Ghasemi (hello963world). All rights reserved.
+//! Copyright (c) 2026 Pingora Proxy Manager.
 //!
 //! Configuration (environment):
 //!   PPM_DATA_DIR    data directory (default /data): database.sqlite,
