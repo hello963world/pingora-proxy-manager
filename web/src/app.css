@@ -1,5 +1,37 @@
 @import "tailwindcss";
 
+/* Inter (variable) + Geist Mono — bundled locally (Fontsource packages).
+   The panel previously loaded both from Google Fonts, which failed in
+   restricted networks and broke the self-contained rule. */
+@font-face {
+	font-family: "Inter";
+	src: url("/fonts/inter/Inter-var.woff2") format("woff2");
+	font-weight: 100 900;
+	font-style: normal;
+	font-display: swap;
+}
+@font-face {
+	font-family: "Inter";
+	src: url("/fonts/inter/Inter-var-italic.woff2") format("woff2");
+	font-weight: 100 900;
+	font-style: italic;
+	font-display: swap;
+}
+@font-face {
+	font-family: "Geist Mono";
+	src: url("/fonts/geist-mono/geist-mono-latin-400-normal.woff2") format("woff2");
+	font-weight: 400;
+	font-style: normal;
+	font-display: swap;
+}
+@font-face {
+	font-family: "Geist Mono";
+	src: url("/fonts/geist-mono/geist-mono-latin-500-normal.woff2") format("woff2");
+	font-weight: 500;
+	font-style: normal;
+	font-display: swap;
+}
+
 /* IRANSans — bundled from the owner's TeamPlus project
    (apps/admin/public/fonts/iransans), same @font-face metrics
    (ascent/descent overrides prevent CLS on swap). */

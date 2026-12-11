@@ -521,6 +521,14 @@ fn write_cert_files(st: &AppState, id: i64, body: &Value) -> Result<(), String> 
 
 // ---------- auth / setup / dashboard ----------
 
+/// Setup status for the panel's route gate: `{"setup": true}` once the
+/// first admin exists. The frontend polls this on navigation; until this
+/// handler existed it got 405 on every page (only POST was registered).
+async fn setup_status_h(State(st): State<Arc<AppState>>) -> ApiResult {
+    let count = st.store.user_count().map_err(|e| bad(&e))?;
+    Ok(Json(json!({ "setup": count > 0 })))
+}
+
 async fn setup_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
     let email = body["email"].as_str().unwrap_or("");
     let name = body["name"].as_str().unwrap_or("");
@@ -1305,7 +1313,7 @@ fn resource(router: Router<Arc<AppState>>, base: &str, kind: Kind) -> Router<Arc
 pub fn router(state: Arc<AppState>) -> Router {
     let mut r = Router::new()
         .route("/api/health", get(health_h))
-        .route("/api/setup", post(setup_h))
+        .route("/api/setup", get(setup_status_h).post(setup_h))
         .route("/api/auth/login", post(login_h))
         .route("/api/auth/me", get(me_h))
         .route("/api/dashboard", get(dashboard_h))
