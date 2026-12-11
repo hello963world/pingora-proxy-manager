@@ -98,7 +98,7 @@
 	--cf-warning-bg: #fffaeb;
 	--cf-error: #d92d20;
 	--cf-error-bg: #fef3f2;
-	--cf-focus: rgba(0, 81, 195, 0.35);
+	--cf-focus: rgba(246, 130, 31, 0.35);
 	--cf-shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.12);
 	--cf-radius: 6px;
 	--cf-radius-card: 8px;
@@ -125,7 +125,7 @@ html[data-theme="dark"] {
 	--cf-warning-bg: #3a2e10;
 	--cf-error: #f97066;
 	--cf-error-bg: #3d1a16;
-	--cf-focus: rgba(76, 148, 232, 0.45);
+	--cf-focus: rgba(246, 130, 31, 0.45);
 	--cf-shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.5);
 }
 /* Per-language font stacks — same rules as web/ (fa/ar lead with
@@ -359,7 +359,7 @@ html[data-theme="dark"] .cf-btn--primary:disabled {
 .cf-textarea:focus,
 .cf-select:focus {
 	outline: none;
-	border-color: var(--cf-blue);
+	border-color: #f6821f;
 	box-shadow: 0 0 0 3px var(--cf-focus);
 }
 .cf-input:disabled,
