@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Badge as CossBadge } from "@/components/ui/badge";
+import { Card, CardFooter, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, resource } from "../api/client";
 import type { AuditLogEntry, ProxyHost, SettingsData } from "../api/types";
 import { Alert, Button, Input, SelectField, Switch, Textarea } from "../components/primitives";
@@ -13,9 +16,9 @@ const proxyRes = resource<ProxyHost>("proxy-hosts");
 
 function ActionPill({ children }: { children: ReactNode }) {
 	return (
-		<span className="inline-flex items-center rounded-full bg-surface-muted px-[9px] py-[3px] text-[12px] font-medium leading-[1.45] whitespace-nowrap text-muted-foreground">
+		<CossBadge variant="secondary" className="rounded-full">
 			{children}
-		</span>
+		</CossBadge>
 	);
 }
 
@@ -59,55 +62,51 @@ export function AuditLogPage() {
 				}
 			/>
 			<div className="ppm-page-body">
-				<div className="card">
-					{state === "loading" ? (
-						<Spinner />
-					) : state === "error" ? (
-						<ErrorState onRetry={load} />
-					) : filtered.length === 0 ? (
-						<EmptyState description={t("emptyHint")} />
-					) : (
-						<div className="table-responsive">
-							<table className="table table-vcenter">
-								<thead>
-									<tr>
-										<th>{t("user")}</th>
-										<th>{t("action")}</th>
-										<th>{t("object")}</th>
-										<th>{t("time")}</th>
-									</tr>
-								</thead>
-								<tbody>
-									{filtered.map((r) => (
-										<tr key={r.id}>
-											<td>{r.user_name ?? r.user_id}</td>
-											<td>
-												<ActionPill>
-													<span dir="ltr">{r.action}</span>
-												</ActionPill>
-											</td>
-											<td>
-												<div className="font-medium" dir="ltr">
-													{r.object_type}
-												</div>
-												{r.object_id != null && (
-													<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums" dir="ltr">
-														#{r.object_id}
-													</div>
-												)}
-											</td>
-											<td>
-												<span className="text-muted-foreground tabular-nums" dir="ltr">
-													{new Date(r.created_on).toLocaleString()}
-												</span>
-											</td>
-										</tr>
-									))}
-								</tbody>
-							</table>
-						</div>
-					)}
-				</div>
+				{state === "loading" ? (
+					<Spinner />
+				) : state === "error" ? (
+					<ErrorState onRetry={load} />
+				) : filtered.length === 0 ? (
+					<EmptyState description={t("emptyHint")} />
+				) : (
+					<Table variant="card">
+						<TableHeader>
+							<TableRow>
+								<TableHead>{t("user")}</TableHead>
+								<TableHead>{t("action")}</TableHead>
+								<TableHead>{t("object")}</TableHead>
+								<TableHead>{t("time")}</TableHead>
+							</TableRow>
+						</TableHeader>
+						<TableBody>
+							{filtered.map((r) => (
+								<TableRow key={r.id}>
+									<TableCell className="leading-normal whitespace-normal">{r.user_name ?? r.user_id}</TableCell>
+									<TableCell className="leading-normal whitespace-normal">
+										<ActionPill>
+											<span dir="ltr">{r.action}</span>
+										</ActionPill>
+									</TableCell>
+									<TableCell className="leading-normal whitespace-normal">
+										<div className="font-medium" dir="ltr">
+											{r.object_type}
+										</div>
+										{r.object_id != null && (
+											<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums" dir="ltr">
+												#{r.object_id}
+											</div>
+										)}
+									</TableCell>
+									<TableCell className="leading-normal whitespace-normal">
+										<span className="text-muted-foreground tabular-nums" dir="ltr">
+											{new Date(r.created_on).toLocaleString()}
+										</span>
+									</TableCell>
+								</TableRow>
+							))}
+						</TableBody>
+					</Table>
+				)}
 			</div>
 		</div>
 	);
@@ -225,22 +224,22 @@ export function LogsPage() {
 				}
 			/>
 			<div className="ppm-page-body">
-				<div className="card">
-					{state === "loading" ? (
-						<Spinner />
-					) : shown.length === 0 ? (
-						<EmptyState text={t("noLogs")} />
-					) : (
+				{state === "loading" ? (
+					<Spinner />
+				) : shown.length === 0 ? (
+					<EmptyState text={t("noLogs")} />
+				) : (
+					<Card className="overflow-hidden">
 						<div
-							className="max-h-[540px] overflow-auto bg-code-bg p-[18px] font-mono text-[12.5px] leading-[1.8] text-code-text"
+							className="max-h-[540px] overflow-auto bg-code p-[18px] font-mono text-[12.5px] leading-[1.8] text-code-foreground"
 							dir="ltr"
 						>
 							{shown.map((line, i) => (
 								<LogLine key={i} line={line} />
 							))}
 						</div>
-					)}
-				</div>
+					</Card>
+				)}
 			</div>
 		</div>
 	);
@@ -315,16 +314,12 @@ export function SettingsPage() {
 			<PageHeader title={t("settings")} description={t("descSettings")} />
 			<div className="ppm-page-body">
 				<form onSubmit={submit} className="flex flex-col gap-[18px]">
-					<div className="card">
-						<div className="card-header">
-							<h2 className="card-title">{t("generalGroup")}</h2>
-						</div>
-						<div className="card-body">
-							{serverError && (
-								<div className="pb-[12px]">
-									<Alert>{serverError}</Alert>
-								</div>
-							)}
+					<Card>
+						<CardHeader className="border-b px-[18px] py-3">
+							<CardTitle className="text-[14px]">{t("generalGroup")}</CardTitle>
+						</CardHeader>
+						<CardPanel className="p-[18px]">
+							{serverError && <Alert>{serverError}</Alert>}
 							<div className="divide-y divide-border">
 								<SettingRow title={t("defaultHost")} desc={t("defaultHostDesc")}>
 									<SelectField
@@ -373,13 +368,13 @@ export function SettingsPage() {
 									/>
 								</SettingRow>
 							</div>
-						</div>
-					</div>
-					<div className="card">
-						<div className="card-header">
-							<h2 className="card-title">{t("settingsSecurity")}</h2>
-						</div>
-						<div className="card-body">
+						</CardPanel>
+					</Card>
+					<Card>
+						<CardHeader className="border-b px-[18px] py-3">
+							<CardTitle className="text-[14px]">{t("settingsSecurity")}</CardTitle>
+						</CardHeader>
+						<CardPanel className="p-[18px]">
 							<div className="divide-y divide-border">
 								<SettingRow title={t("forceSslAdmin")} desc={t("forceSslAdminDesc")}>
 									<Switch
@@ -404,13 +399,13 @@ export function SettingsPage() {
 									/>
 								</SettingRow>
 							</div>
-						</div>
-						<div className="card-footer ppm-actions">
-							<Button type="submit" variant="primary" disabled={submitting}>
+						</CardPanel>
+						<CardFooter className="justify-end gap-[9px] border-t px-[18px] py-3">
+							<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
 								{submitting ? t("loading") : t("save")}
 							</Button>
-						</div>
-					</div>
+						</CardFooter>
+					</Card>
 				</form>
 			</div>
 		</div>

@@ -6,6 +6,9 @@ import {
 	IconUsers,
 	IconWorld,
 } from "@tabler/icons-react";
+import { Card, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { api } from "../api/client";
 import type { DashboardData } from "../api/types";
 import { Badge, ErrorState, PageHeader, Spinner } from "../components/ui";
@@ -18,18 +21,20 @@ function numField(data: DashboardData, key: string): number | undefined {
 	return typeof v === "number" ? v : undefined;
 }
 
-/** Compact in-card empty state: same composition as EmptyState
-    (icon tile + title + muted description) with card-sized padding. */
+/** Compact in-card empty state: the coss Empty composition with
+    card-sized padding. */
 function CardEmpty({ description }: { description: string }) {
 	const { t } = useLocale();
 	return (
-		<div className="flex flex-col items-center justify-center gap-[9px] px-[18px] py-6 text-center">
-			<div className="ppm-state-icon">
-				<IconServer size={18} stroke={1.5} />
-			</div>
-			<div className="ppm-state-title">{t("empty")}</div>
-			<div className="ppm-state-desc">{description}</div>
-		</div>
+		<Empty className="px-[18px] py-6 md:py-6">
+			<EmptyHeader>
+				<EmptyMedia variant="icon">
+					<IconServer size={18} stroke={1.5} />
+				</EmptyMedia>
+				<EmptyTitle className="text-[15px] font-semibold">{t("empty")}</EmptyTitle>
+				<EmptyDescription>{description}</EmptyDescription>
+			</EmptyHeader>
+		</Empty>
 	);
 }
 
@@ -116,7 +121,7 @@ export function DashboardPage() {
 			<div className="ppm-page-body">
 				<div className="ppm-stat-grid">
 					{stats.map((c) => (
-						<div key={c.label} className="card ppm-stat">
+						<Card key={c.label} className="ppm-stat">
 							<div className="flex items-start justify-between gap-3">
 								<div className="flex min-w-0 flex-col gap-[3px]">
 									<div className="ppm-stat-label">{c.label}</div>
@@ -125,109 +130,127 @@ export function DashboardPage() {
 								</div>
 								<div className="ppm-state-icon shrink-0">{c.icon}</div>
 							</div>
-						</div>
+						</Card>
 					))}
 				</div>
 				{/* The two permanent cards always fill the first grid row, so the
 				    composition stays a symmetric two columns for every data state;
 				    the data-driven cards below join the same rhythm when present. */}
 				<div className="ppm-dash-grid">
-					<div className="card">
-						<div className="card-header">
-							<h3 className="card-title">{t("hostOverview")}</h3>
-						</div>
+					<Card>
+						<CardHeader className="border-b px-[18px] py-3">
+							<CardTitle className="text-[14px]">{t("hostOverview")}</CardTitle>
+						</CardHeader>
 						{overviewEmpty ? (
 							<CardEmpty description={t("emptyHint")} />
 						) : (
-							<div className="card-body">
-								<table className="ppm-mini-table">
-									<tbody>
+							<CardPanel className="p-[18px]">
+								<Table className="text-[13px]">
+									<TableBody>
 										{hostRows.map((r) => (
-											<tr key={r.label}>
-												<td className="text-muted-foreground">{r.label}</td>
-												<td>{r.value ?? 0}</td>
-											</tr>
+											<TableRow key={r.label} className="last:border-0 hover:bg-transparent">
+												<TableCell className="px-0 py-[9px] leading-normal whitespace-normal text-muted-foreground">
+													{r.label}
+												</TableCell>
+												<TableCell className="px-0 py-[9px] text-end leading-normal font-semibold whitespace-normal">
+													{r.value ?? 0}
+												</TableCell>
+											</TableRow>
 										))}
-									</tbody>
-								</table>
-							</div>
+									</TableBody>
+								</Table>
+							</CardPanel>
 						)}
-					</div>
-					<div className="card">
-						<div className="card-header">
-							<h3 className="card-title">{t("systemStatus")}</h3>
-						</div>
-						<div className="card-body">
-							<table className="ppm-mini-table">
-								<tbody>
-									<tr>
-										<td className="text-muted-foreground">{t("version")}</td>
-										<td>
+					</Card>
+					<Card>
+						<CardHeader className="border-b px-[18px] py-3">
+							<CardTitle className="text-[14px]">{t("systemStatus")}</CardTitle>
+						</CardHeader>
+						<CardPanel className="p-[18px]">
+							<Table className="text-[13px]">
+								<TableBody>
+									<TableRow className="hover:bg-transparent">
+										<TableCell className="px-0 py-[9px] leading-normal whitespace-normal text-muted-foreground">
+											{t("version")}
+										</TableCell>
+										<TableCell className="px-0 py-[9px] text-end leading-normal font-semibold whitespace-normal">
 											<span dir="ltr">{data.version ?? "—"}</span>
-										</td>
-									</tr>
-									<tr>
-										<td className="text-muted-foreground">{t("totalHosts")}</td>
-										<td>{totalHosts}</td>
-									</tr>
-									<tr>
-										<td className="text-muted-foreground">{t("accessLists")}</td>
-										<td>{accessLists ?? 0}</td>
-									</tr>
-									<tr>
-										<td className="text-muted-foreground">{t("expiringSoon")}</td>
-										<td>
+										</TableCell>
+									</TableRow>
+									<TableRow className="hover:bg-transparent">
+										<TableCell className="px-0 py-[9px] leading-normal whitespace-normal text-muted-foreground">
+											{t("totalHosts")}
+										</TableCell>
+										<TableCell className="px-0 py-[9px] text-end leading-normal font-semibold whitespace-normal">
+											{totalHosts}
+										</TableCell>
+									</TableRow>
+									<TableRow className="hover:bg-transparent">
+										<TableCell className="px-0 py-[9px] leading-normal whitespace-normal text-muted-foreground">
+											{t("accessLists")}
+										</TableCell>
+										<TableCell className="px-0 py-[9px] text-end leading-normal font-semibold whitespace-normal">
+											{accessLists ?? 0}
+										</TableCell>
+									</TableRow>
+									<TableRow className="last:border-0 hover:bg-transparent">
+										<TableCell className="px-0 py-[9px] leading-normal whitespace-normal text-muted-foreground">
+											{t("expiringSoon")}
+										</TableCell>
+										<TableCell className="px-0 py-[9px] text-end leading-normal font-semibold whitespace-normal">
 											{expiringSoon > 0 ? (
-												<span className="text-warning-text">{expiringSoon}</span>
+												<span className="text-warning-foreground">{expiringSoon}</span>
 											) : (
 												expiringSoon
 											)}
-										</td>
-									</tr>
-								</tbody>
-							</table>
-						</div>
-					</div>
+										</TableCell>
+									</TableRow>
+								</TableBody>
+							</Table>
+						</CardPanel>
+					</Card>
 					{Boolean(data.expiring_certificates?.length) && (
-						<div className="card">
-							<div className="card-header">
-								<h3 className="card-title">{t("expiringSoon")}</h3>
-							</div>
-							<div className="table-responsive">
-								<table className="table table-vcenter">
-									<tbody>
-										{data.expiring_certificates?.map((c) => (
-											<tr key={c.id}>
-												<td>{c.nice_name}</td>
-												<td dir="ltr">{c.domain_names.join(", ")}</td>
-												<td dir="ltr">{c.expires_on ? new Date(c.expires_on).toLocaleDateString() : "—"}</td>
-											</tr>
-										))}
-									</tbody>
-								</table>
-							</div>
-						</div>
+						<Card>
+							<CardHeader className="border-b px-[18px] py-3">
+								<CardTitle className="text-[14px]">{t("expiringSoon")}</CardTitle>
+							</CardHeader>
+							<Table>
+								<TableBody>
+									{data.expiring_certificates?.map((c) => (
+										<TableRow key={c.id}>
+											<TableCell className="leading-normal whitespace-normal">{c.nice_name}</TableCell>
+											<TableCell dir="ltr" className="leading-normal whitespace-normal">
+												{c.domain_names.join(", ")}
+											</TableCell>
+											<TableCell dir="ltr" className="leading-normal whitespace-normal">
+												{c.expires_on ? new Date(c.expires_on).toLocaleDateString() : "—"}
+											</TableCell>
+										</TableRow>
+									))}
+								</TableBody>
+							</Table>
+						</Card>
 					)}
 					{Boolean(data.upstreams?.length) && (
-						<div className="card">
-							<div className="card-header">
-								<h3 className="card-title">{t("upstreams")}</h3>
-							</div>
-							<div className="table-responsive">
-								<table className="table table-vcenter">
-									<tbody>
-										{data.upstreams?.map((u) => (
-											<tr key={u.host}>
-												<td dir="ltr">{u.host}</td>
-												<td>
-													<Badge on={u.online} labelOn={t("online")} labelOff={t("offline")} />
-												</td>
-											</tr>
-										))}
-									</tbody>
-								</table>
-							</div>
-						</div>
+						<Card>
+							<CardHeader className="border-b px-[18px] py-3">
+								<CardTitle className="text-[14px]">{t("upstreams")}</CardTitle>
+							</CardHeader>
+							<Table>
+								<TableBody>
+									{data.upstreams?.map((u) => (
+										<TableRow key={u.host}>
+											<TableCell dir="ltr" className="leading-normal whitespace-normal">
+												{u.host}
+											</TableCell>
+											<TableCell className="leading-normal whitespace-normal">
+												<Badge on={u.online} labelOn={t("online")} labelOff={t("offline")} />
+											</TableCell>
+										</TableRow>
+									))}
+								</TableBody>
+							</Table>
+						</Card>
 					)}
 				</div>
 			</div>

@@ -446,6 +446,41 @@ async fn delete_h(
     kind: Kind,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    if kind == Kind::Certificates {
+        // Guard (live find, 2026-12-11): a certificate was deleted from the
+        // panel while a proxy host still referenced it; the host kept
+        // pointing at the dead cert and its TLS handshake failed for every
+        // visitor. Refuse to delete a certificate that is still in use.
+        for host_kind in [Kind::ProxyHosts, Kind::RedirectionHosts, Kind::DeadHosts] {
+            let in_use = st
+                .store
+                .list(host_kind)
+                .map_err(|e| bad(&e))?
+                .iter()
+                .any(|h| h["certificate_id"].as_i64() == Some(id));
+            if in_use {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "certificate is in use by a host; detach it first",
+                ));
+            }
+        }
+    }
+    if kind == Kind::AccessLists {
+        // Same dangling-reference hazard for access lists on proxy hosts.
+        let in_use = st
+            .store
+            .list(Kind::ProxyHosts)
+            .map_err(|e| bad(&e))?
+            .iter()
+            .any(|h| h["access_list_id"].as_i64() == Some(id));
+        if in_use {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "access list is in use by a host; detach it first",
+            ));
+        }
+    }
     if !st.store.delete(kind, id).map_err(|e| bad(&e))? {
         return Err(not_found());
     }

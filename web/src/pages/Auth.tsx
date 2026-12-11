@@ -1,6 +1,6 @@
-import { IconLoader2 } from "@tabler/icons-react";
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { Card, CardPanel } from "@/components/ui/card";
 import { api, ApiError, setToken } from "../api/client";
 import { Alert, Button, FieldError, FieldLabel, Input } from "../components/primitives";
 import { LangSwitch, ThemeSwitch } from "../components/ui";
@@ -10,8 +10,8 @@ function AuthShell({ title, children }: { title: string; children: React.ReactNo
 	const { t } = useLocale();
 	return (
 		<div className="ppm-auth">
-			<div className="card ppm-auth-card">
-				<div className="card-body">
+			<Card className="ppm-auth-card">
+				<CardPanel className="p-[18px]">
 					<div className="ppm-auth-head">
 						<img className="ppm-auth-logo" src="/logo.svg" alt="" width="36" height="36" />
 						<h2 className="ppm-auth-title">{title}</h2>
@@ -22,8 +22,8 @@ function AuthShell({ title, children }: { title: string; children: React.ReactNo
 						<LangSwitch />
 						<ThemeSwitch />
 					</div>
-				</div>
-			</div>
+				</CardPanel>
+			</Card>
 		</div>
 	);
 }
@@ -64,14 +64,8 @@ export function LoginPage() {
 					<FieldLabel required>{t("password")}</FieldLabel>
 					<Input dir="ltr" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
 				</div>
-				<Button type="submit" variant="primary" className="w-full" disabled={submitting}>
-					{submitting ? (
-						<>
-							<IconLoader2 className="ppm-spin" size={15} /> {t("loading")}
-						</>
-					) : (
-						t("login")
-					)}
+				<Button type="submit" variant="primary" className="w-full" loading={submitting} disabled={submitting}>
+					{submitting ? t("loading") : t("login")}
 				</Button>
 			</form>
 		</AuthShell>
@@ -132,14 +126,8 @@ export function SetupPage() {
 					<Input dir="ltr" type="password" value={password} invalid={Boolean(fieldErrors.password)} onChange={(e) => setPassword(e.target.value)} required />
 					{fieldErrors.password && <FieldError>{fieldErrors.password}</FieldError>}
 				</div>
-				<Button type="submit" variant="primary" className="w-full" disabled={submitting}>
-					{submitting ? (
-						<>
-							<IconLoader2 className="ppm-spin" size={15} /> {t("loading")}
-						</>
-					) : (
-						t("createAdmin")
-					)}
+				<Button type="submit" variant="primary" className="w-full" loading={submitting} disabled={submitting}>
+					{submitting ? t("loading") : t("createAdmin")}
 				</Button>
 			</form>
 		</AuthShell>

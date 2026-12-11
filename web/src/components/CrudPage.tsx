@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { ApiError, type Resource } from "../api/client";
 import { useLocale, type Dict } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EntityForm, type FieldDef } from "./Form";
 import { Button, Input } from "./primitives";
 import { ConfirmDelete, EmptyState, ErrorState, PageHeader, Spinner } from "./ui";
@@ -131,31 +132,31 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 				}
 			/>
 			<div className="ppm-page-body">
-				<div className="card">
-					{state === "loading" ? (
-						<Spinner />
-					) : state === "error" ? (
-						<ErrorState onRetry={load} />
-					) : filtered.length === 0 ? (
-						<EmptyState description={t("emptyHint")} />
-					) : (
-				<div className="table-responsive">
-					<table className="table table-vcenter">
-						<thead>
-							<tr>
+				{state === "loading" ? (
+					<Spinner />
+				) : state === "error" ? (
+					<ErrorState onRetry={load} />
+				) : filtered.length === 0 ? (
+					<EmptyState description={t("emptyHint")} />
+				) : (
+					<Table variant="card">
+						<TableHeader>
+							<TableRow>
 								{columns.map((c) => (
-									<th key={c.label}>{t(c.label)}</th>
+									<TableHead key={c.label}>{t(c.label)}</TableHead>
 								))}
-								<th>{t("actions")}</th>
-							</tr>
-						</thead>
-						<tbody>
+								<TableHead>{t("actions")}</TableHead>
+							</TableRow>
+						</TableHeader>
+						<TableBody>
 							{filtered.map((row) => (
-								<tr key={row.id}>
+								<TableRow key={row.id}>
 									{columns.map((c) => (
-										<td key={c.label}>{c.render(row)}</td>
+										<TableCell key={c.label} className="leading-normal whitespace-normal">
+											{c.render(row)}
+										</TableCell>
 									))}
-									<td>
+									<TableCell>
 										<div className="ppm-row-actions">
 											{extraActions?.(row, load)}
 											{canToggle && (
@@ -170,14 +171,12 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 												<IconTrash size={18} />
 											</Button>
 										</div>
-									</td>
-								</tr>
+									</TableCell>
+								</TableRow>
 							))}
-						</tbody>
-					</table>
-					</div>
-					)}
-				</div>
+						</TableBody>
+					</Table>
+				)}
 			</div>
 			{(creating || editing) && (
 				<EntityForm

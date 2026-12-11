@@ -1,5 +1,6 @@
 import { IconCertificate, IconDownload, IconKey, IconRefresh, IconShieldCheck, IconWorldWww } from "@tabler/icons-react";
 import { useMemo, type ReactNode } from "react";
+import { Badge as CossBadge, type BadgeProps } from "@/components/ui/badge";
 import { ApiError, resource, type Resource } from "../api/client";
 import type { AccessList, Certificate, User } from "../api/types";
 import { CrudPage, type Column } from "../components/CrudPage";
@@ -17,21 +18,19 @@ const userRes = resource<User>("users");
 
 type PillTone = "success" | "warning" | "destructive" | "primary" | "muted";
 
-const pillTones: Record<PillTone, string> = {
-	success: "bg-success-bg text-success-text",
-	warning: "bg-warning-bg text-warning-text",
-	destructive: "bg-destructive-bg text-destructive-text",
-	primary: "bg-primary/10 text-primary-active",
-	muted: "bg-surface-muted text-muted-foreground",
+const pillTones: Record<PillTone, NonNullable<BadgeProps["variant"]>> = {
+	success: "success",
+	warning: "warning",
+	destructive: "error",
+	primary: "default",
+	muted: "secondary",
 };
 
 function Pill({ tone, children }: { tone: PillTone; children: ReactNode }) {
 	return (
-		<span
-			className={`inline-flex items-center gap-1.5 rounded-full px-[9px] py-[3px] text-[12px] font-medium leading-[1.45] whitespace-nowrap tabular-nums ${pillTones[tone]}`}
-		>
+		<CossBadge variant={pillTones[tone]} className="rounded-full tabular-nums">
 			{children}
-		</span>
+		</CossBadge>
 	);
 }
 

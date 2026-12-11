@@ -1,5 +1,8 @@
-import { IconAlertTriangle, IconInbox, IconLoader2, IconMoon, IconSun } from "@tabler/icons-react";
+import { IconAlertTriangle, IconInbox, IconMoon, IconSun } from "@tabler/icons-react";
 import { useState, type ReactNode } from "react";
+import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Spinner as CossSpinner } from "@/components/ui/spinner";
 import { useLocale } from "../context/LocaleContext";
 import { BadgePill, Button, ConfirmDialog, ModalDialog, Segmented } from "./primitives";
 
@@ -31,45 +34,29 @@ export function PageHeader({
 export function Spinner() {
 	const { t } = useLocale();
 	return (
-		<div className="ppm-state">
-			<div className="ppm-state-icon">
-				<IconLoader2 className="ppm-spin" size={18} stroke={1.5} />
-			</div>
-			<div className="ppm-state-desc">{t("loading")}</div>
-		</div>
-	);
-}
-
-export function EmptyArt() {
-	return (
-		<svg className="ppm-empty-art" width="72" height="72" viewBox="0 0 72 72" fill="none" aria-hidden="true">
-			<g fill="currentColor">
-				<circle cx="36" cy="27" r="10" />
-				<circle cx="25" cy="34" r="7" />
-				<circle cx="47" cy="34" r="7" />
-				<rect x="18" y="34" width="36" height="8" rx="4" />
-			</g>
-			<path
-				d="M24 54 H48 M29 49 L24 54 L29 59 M43 49 L48 54 L43 59"
-				stroke="#F6821F"
-				strokeWidth="3"
-				strokeLinecap="round"
-				strokeLinejoin="round"
-			/>
-		</svg>
+		<Empty className="px-[18px] py-9 md:py-9">
+			<EmptyHeader>
+				<EmptyMedia variant="icon">
+					<CossSpinner />
+				</EmptyMedia>
+				<EmptyDescription>{t("loading")}</EmptyDescription>
+			</EmptyHeader>
+		</Empty>
 	);
 }
 
 export function EmptyState({ text, description }: { text?: string; description?: string }) {
 	const { t } = useLocale();
 	return (
-		<div className="ppm-state">
-			<div className="ppm-state-icon">
-				<IconInbox size={18} stroke={1.5} />
-			</div>
-			<div className="ppm-state-title">{text ?? t("empty")}</div>
-			{description && <div className="ppm-state-desc">{description}</div>}
-		</div>
+		<Empty className="px-[18px] py-9 md:py-9">
+			<EmptyHeader>
+				<EmptyMedia variant="icon">
+					<IconInbox size={18} stroke={1.5} />
+				</EmptyMedia>
+				<EmptyTitle className="text-[15px] font-semibold">{text ?? t("empty")}</EmptyTitle>
+				{description && <EmptyDescription>{description}</EmptyDescription>}
+			</EmptyHeader>
+		</Empty>
 	);
 }
 
@@ -119,23 +106,25 @@ export function LangSwitch() {
 export function ErrorState({ onRetry }: { onRetry: () => void }) {
 	const { t } = useLocale();
 	return (
-		<div className="ppm-state">
-			<div className="ppm-state-icon ppm-state-icon-danger">
-				<IconAlertTriangle size={18} stroke={1.5} />
-			</div>
-			<div className="ppm-state-title">{t("errorLoad")}</div>
-			<div className="ppm-actions">
+		<Empty className="px-[18px] py-9 md:py-9">
+			<EmptyHeader>
+				<EmptyMedia variant="icon">
+					<IconAlertTriangle size={18} stroke={1.5} className="text-destructive" />
+				</EmptyMedia>
+				<EmptyTitle className="text-[15px] font-semibold">{t("errorLoad")}</EmptyTitle>
+			</EmptyHeader>
+			<EmptyContent>
 				<Button variant="outline-danger" size="sm" onClick={onRetry}>
 					{t("retry")}
 				</Button>
-			</div>
-		</div>
+			</EmptyContent>
+		</Empty>
 	);
 }
 
 /**
- * Dialog shell on Base UI (replaces the hand-rolled modal). With
- * `dirty`, a close attempt (X, backdrop, Escape) first asks for
+ * Dialog shell on the real coss Dialog (via the ModalDialog adapter).
+ * With `dirty`, a close attempt (X, backdrop, Escape) first asks for
  * confirmation inside the same dialog, exactly as before.
  */
 export function Modal({
@@ -162,15 +151,17 @@ export function Modal({
 	return (
 		<ModalDialog open onClose={tryClose} title={title} description={description} wide={wide} closeLabel={t("cancel")}>
 			{confirming ? (
-				<div className="card-body">
-					<p>{t("confirmCloseDirty")}</p>
-					<div className="ppm-actions">
+				<>
+					<DialogPanel>
+						<p className="text-[13.5px]">{t("confirmCloseDirty")}</p>
+					</DialogPanel>
+					<DialogFooter>
+						<Button onClick={() => setConfirming(false)}>{t("cancel")}</Button>
 						<Button variant="danger" onClick={onClose}>
 							{t("confirm")}
 						</Button>
-						<Button onClick={() => setConfirming(false)}>{t("cancel")}</Button>
-					</div>
-				</div>
+					</DialogFooter>
+				</>
 			) : (
 				children
 			)}

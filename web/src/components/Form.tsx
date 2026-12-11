@@ -1,5 +1,6 @@
-import { IconLoader2, IconPlus, IconTrash } from "@tabler/icons-react";
+import { IconPlus, IconTrash } from "@tabler/icons-react";
 import { useMemo, useState } from "react";
+import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
 import { ApiError } from "../api/client";
 import { useLocale, type Dict } from "../context/LocaleContext";
 import { Alert, Button, FieldError, FieldHelp, FieldLabel, Input, SelectField, Switch, Textarea } from "./primitives";
@@ -130,7 +131,7 @@ function FieldInput({
 			<div className="ppm-field ppm-field-wide">
 				<FieldLabel required={field.required}>{t(field.label)}</FieldLabel>
 				{rows.map((row, i) => (
-					<div key={i} className="mb-3 rounded-ppm-lg border border-border bg-surface-muted p-3">
+					<div key={i} className="mb-3 rounded-xl border bg-muted p-3">
 						<div className="flex items-center gap-1.5">
 							{cols.map((c) =>
 								c.type === "select" ? (
@@ -174,13 +175,9 @@ function FieldInput({
 						</div>
 					</div>
 				))}
-				<button
-					type="button"
-					onClick={() => onChange([...rows, blank])}
-					className="flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-ppm border border-dashed border-border-strong bg-transparent text-[13px] font-medium text-muted-foreground transition-colors duration-100 hover:border-primary hover:text-primary focus-visible:outline-none focus-visible:shadow-[0_0_0_3px_var(--ring)]"
-				>
+				<Button className="w-full border-dashed" onClick={() => onChange([...rows, blank])}>
 					<IconPlus size={15} /> {t("addRow")}
-				</button>
+				</Button>
 				{field.help && <FieldHelp>{t(field.help)}</FieldHelp>}
 				{invalid && <FieldError>{invalid}</FieldError>}
 			</div>
@@ -279,8 +276,8 @@ export function EntityForm({
 
 	return (
 		<Modal title={title} description={description} wide={wide} onClose={onClose} dirty={dirty && !submitting}>
-			<form onSubmit={submit} noValidate>
-				<div className="card-body ppm-form-grid">
+			<form onSubmit={submit} noValidate className="flex min-h-0 flex-col">
+				<DialogPanel className="ppm-form-grid">
 					{serverError && (
 						<div className="ppm-field-wide">
 							<Alert>
@@ -305,21 +302,15 @@ export function EntityForm({
 							}}
 						/>
 					))}
-				</div>
-				<div className="card-footer ppm-actions">
+				</DialogPanel>
+				<DialogFooter>
 					<Button onClick={onClose} disabled={submitting}>
 						{t("cancel")}
 					</Button>
-					<Button type="submit" variant="primary" disabled={submitting}>
-						{submitting ? (
-							<>
-								<IconLoader2 className="ppm-spin" size={15} /> {t("loading")}
-							</>
-						) : (
-							t("save")
-						)}
+					<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
+						{submitting ? t("loading") : t("save")}
 					</Button>
-				</div>
+				</DialogFooter>
 			</form>
 		</Modal>
 	);

@@ -12,6 +12,8 @@ import {
 } from "@tabler/icons-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { api, ApiError, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
 import { Button } from "./components/primitives";
@@ -140,9 +142,11 @@ function Layout({ children }: { children: ReactNode }) {
 					<LangSwitch />
 					<ThemeSwitch />
 					<div className="ppm-user-card">
-						<div className="ppm-avatar" aria-hidden="true">
-							{(me?.name ?? "—").trim().charAt(0).toUpperCase()}
-						</div>
+						<Avatar className="size-[30px]">
+							<AvatarFallback className="bg-[image:var(--brand-gradient)] font-bold text-primary-foreground">
+								{(me?.name ?? "—").trim().charAt(0).toUpperCase()}
+							</AvatarFallback>
+						</Avatar>
 						<div className="ppm-user-meta">
 							<span className="ppm-user-name">{me?.name ?? "—"}</span>
 							<span className="ppm-user-email" dir="ltr">
@@ -163,19 +167,21 @@ function Layout({ children }: { children: ReactNode }) {
 function NotFoundPage() {
 	const { t } = useLocale();
 	return (
-		<div className="ppm-state">
-			<img className="ppm-auth-logo" src="/logo.svg" alt="" width="36" height="36" />
-			<div className="ppm-notfound-code" dir="ltr">
-				404
-			</div>
-			<div className="ppm-state-title">{t("notFoundTitle")}</div>
-			<div className="ppm-state-desc">{t("notFoundBody")}</div>
-			<div className="ppm-actions">
+		<Empty>
+			<EmptyHeader>
+				<img className="ppm-auth-logo" src="/logo.svg" alt="" width="36" height="36" />
+				<div className="ppm-notfound-code" dir="ltr">
+					404
+				</div>
+				<EmptyTitle className="text-[15px] font-semibold">{t("notFoundTitle")}</EmptyTitle>
+				<EmptyDescription>{t("notFoundBody")}</EmptyDescription>
+			</EmptyHeader>
+			<EmptyContent>
 				<Button variant="primary" render={<Link to="/" />}>
 					{t("backHome")}
 				</Button>
-			</div>
-		</div>
+			</EmptyContent>
+		</Empty>
 	);
 }
 
