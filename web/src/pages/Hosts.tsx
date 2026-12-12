@@ -52,7 +52,7 @@ export function ProxyHostsPage() {
 			key: "certificate_id",
 			label: "certificate",
 			type: "select",
-			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.nice_name }))],
+			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.domain_names[0] ?? `#${c.id}` }))],
 		},
 		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc", half: true },
 		{ key: "http2_support", label: "http2", type: "checkbox", help: "http2Desc", half: true },
@@ -126,24 +126,24 @@ export function ProxyHostsPage() {
 export function RedirectionHostsPage() {
 	const { t } = useLocale();
 	const { certs } = useSelectOptions();
-	const res = useMemo(() => coerce(redirectRes, ["certificate_id"]), [certs]);
+	const res = useMemo(() => coerce(redirectRes, ["certificate_id", "status_code"]), [certs]);
 	const fields: FieldDef[] = [
 		{ key: "domain_names", label: "domains", type: "domains", required: true },
 		{ key: "forward_scheme", label: "scheme", type: "select", options: schemeOptions, row: "forward", width: 160 },
 		{
-			key: "forward_http_code",
+			key: "status_code",
 			label: "httpCode",
 			type: "select",
 			options: [301, 302, 307, 308].map((c) => ({ value: String(c), label: String(c) })),
 			row: "forward",
 			width: 120,
 		},
-		{ key: "forward_domain_name", label: "forwardDomain", type: "text", required: true },
+		{ key: "forward_domain", label: "forwardDomain", type: "text", required: true },
 		{
 			key: "certificate_id",
 			label: "certificate",
 			type: "select",
-			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.nice_name }))],
+			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.domain_names[0] ?? `#${c.id}` }))],
 		},
 		{ key: "preserve_path", label: "preservePath", type: "checkbox", help: "preservePathDesc", half: true },
 		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc", half: true },
@@ -154,8 +154,8 @@ export function RedirectionHostsPage() {
 	];
 	const columns: Column<RedirectionHost>[] = [
 		{ label: "domains", render: (r) => <span dir="ltr">{r.domain_names.join(", ")}</span> },
-		{ label: "destination", render: (r) => <span dir="ltr">{`${r.forward_scheme}://${r.forward_domain_name}`}</span> },
-		{ label: "httpCode", render: (r) => r.forward_http_code },
+		{ label: "destination", render: (r) => <span dir="ltr">{`${r.forward_scheme}://${r.forward_domain}`}</span> },
+		{ label: "httpCode", render: (r) => r.status_code },
 		{ label: "status", render: (r) => <Badge on={r.enabled} labelOn={t("enabled")} labelOff={t("disabled")} /> },
 	];
 	return (
@@ -166,13 +166,13 @@ export function RedirectionHostsPage() {
 			resource={res}
 			columns={columns}
 			fields={fields}
-			searchText={(r) => `${r.domain_names.join(" ")} ${r.forward_domain_name}`}
+			searchText={(r) => `${r.domain_names.join(" ")} ${r.forward_domain}`}
 			defaults={{
 				domain_names: [],
 				forward_scheme: "https",
-				forward_domain_name: "",
+				forward_domain: "",
 				preserve_path: true,
-				forward_http_code: 302,
+				status_code: 302,
 				certificate_id: null,
 				ssl_forced: false,
 				http2_support: false,
@@ -194,7 +194,7 @@ export function DeadHostsPage() {
 			key: "certificate_id",
 			label: "certificate",
 			type: "select",
-			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.nice_name }))],
+			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.domain_names[0] ?? `#${c.id}` }))],
 		},
 		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc", half: true },
 		{ key: "http2_support", label: "http2", type: "checkbox", help: "http2Desc", half: true },
@@ -226,32 +226,34 @@ export function DeadHostsPage() {
 export function StreamsPage() {
 	const { t } = useLocale();
 	const { certs } = useSelectOptions();
-	const res = useMemo(() => coerce(streamRes, ["certificate_id", "incoming_port", "forwarding_port"]), [certs]);
+	const res = useMemo(() => coerce(streamRes, ["certificate_id", "incoming_port", "forward_port"]), [certs]);
 	const fields: FieldDef[] = [
 		{ key: "incoming_port", label: "incomingPort", type: "number", required: true, validate: "port", half: true },
-		{ key: "forwarding_host", label: "forwardHost", type: "text", required: true, row: "forward" },
-		{ key: "forwarding_port", label: "forwardPort", type: "number", required: true, validate: "port", row: "forward", width: 120 },
-		{ key: "tcp_forwarding", label: "tcp", type: "checkbox", help: "tcpDesc", half: true },
-		{ key: "udp_forwarding", label: "udp", type: "checkbox", help: "udpDesc", half: true },
+		{ key: "forward_host", label: "forwardHost", type: "text", required: true, row: "forward" },
+		{ key: "forward_port", label: "forwardPort", type: "number", required: true, validate: "port", row: "forward", width: 120 },
+		{
+			key: "protocol",
+			label: "protocol",
+			type: "select",
+			options: [
+				{ value: "tcp", label: "TCP" },
+				{ value: "udp", label: "UDP" },
+			],
+			half: true,
+		},
 		{
 			key: "certificate_id",
 			label: "certificate",
 			type: "select",
-			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.nice_name }))],
+			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.domain_names[0] ?? `#${c.id}` }))],
 		},
-		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc", half: true },
+		{ key: "ssl_enabled", label: "ssl", type: "checkbox", half: true },
 		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc", half: true },
 	];
 	const columns: Column<Stream>[] = [
 		{ label: "incomingPort", render: (r) => r.incoming_port },
-		{ label: "destination", render: (r) => <span dir="ltr">{`${r.forwarding_host}:${r.forwarding_port}`}</span> },
-		{
-			label: "tcp",
-			render: (r) =>
-				[r.tcp_forwarding ? "TCP" : null, r.udp_forwarding ? "UDP" : null].filter(Boolean).join(" + ") || (
-					<span className="text-muted-foreground">—</span>
-				),
-		},
+		{ label: "destination", render: (r) => <span dir="ltr">{`${r.forward_host}:${r.forward_port}`}</span> },
+		{ label: "protocol", render: (r) => (r.protocol ? r.protocol.toUpperCase() : "TCP") },
 		{ label: "status", render: (r) => <Badge on={r.enabled} labelOn={t("enabled")} labelOff={t("disabled")} /> },
 	];
 	return (
@@ -262,15 +264,14 @@ export function StreamsPage() {
 			resource={res}
 			columns={columns}
 			fields={fields}
-			searchText={(r) => `${r.incoming_port} ${r.forwarding_host}`}
+			searchText={(r) => `${r.incoming_port} ${r.forward_host}`}
 			defaults={{
 				incoming_port: 0,
-				forwarding_host: "",
-				forwarding_port: 0,
-				tcp_forwarding: true,
-				udp_forwarding: false,
+				protocol: "tcp",
+				forward_host: "",
+				forward_port: 0,
 				certificate_id: null,
-				ssl_forced: false,
+				ssl_enabled: false,
 				enabled: true,
 			}}
 		/>

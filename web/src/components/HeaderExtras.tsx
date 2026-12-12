@@ -155,15 +155,15 @@ export function SearchPalette({ pages }: { pages: SearchPage[] }) {
 		});
 		hostGroup(t("redirectionHosts"), data.redirect, "redirect", "/hosts/redirection", <IconRoute size={16} />, (id) => {
 			const h = redirectById.get(id);
-			return h ? h.forward_domain_name : undefined;
+			return h ? h.forward_domain : undefined;
 		});
 		hostGroup(t("deadHosts"), data.dead, "dead", "/hosts/404", <IconFileText size={16} />);
 		const streamItems: SearchResult[] = data.streams
-			.filter((s) => hit(String(s.incoming_port)) || hit(s.forwarding_host))
+			.filter((s) => hit(String(s.incoming_port)) || hit(s.forward_host))
 			.map((s) => ({
 				key: `stream:${s.id}`,
 				label: `:${s.incoming_port}`,
-				hint: `${s.forwarding_host}:${s.forwarding_port}`,
+				hint: `${s.forward_host}:${s.forward_port}`,
 				ltr: true,
 				to: "/hosts/streams",
 				icon: <CfIcon name="transmission-lte" size={16} />,
@@ -176,7 +176,7 @@ export function SearchPalette({ pages }: { pages: SearchPage[] }) {
 					certItems.push({
 						key: `cert:${c.id}:${d}`,
 						label: d,
-						hint: c.nice_name !== d ? c.nice_name : undefined,
+						hint: c.provider === "letsencrypt" ? t("letsencrypt") : t("customCert"),
 						ltr: true,
 						to: "/certificates",
 						icon: <CfIcon name="product-ssl" size={16} />,
@@ -372,15 +372,15 @@ export function NotificationsBell() {
 		try {
 			const certs = await certRes.list();
 			for (const c of certs) {
-				if (!c.expires_on) continue;
-				const days = daysUntil(c.expires_on);
-				const domain = c.domain_names?.[0] ?? c.nice_name;
+				if (!c.expires_at) continue;
+				const days = daysUntil(c.expires_at);
+				const domain = c.domain_names?.[0] ?? "";
 				if (days < 0) {
 					out.push({
 						id: `cert-expired:${c.id}`,
 						severity: "danger",
 						title: t("certExpired"),
-						sig: `${c.id}:${c.expires_on}`,
+						sig: `${c.id}:${c.expires_at}`,
 						subtitle: domain,
 						to: "/certificates",
 						icon: <IconCertificate size={18} stroke={1.5} />,
@@ -390,7 +390,7 @@ export function NotificationsBell() {
 						id: `cert-expiring:${c.id}`,
 						severity: "warning",
 						title: t("certExpiringSoon"),
-						sig: `${c.id}:${c.expires_on}`,
+						sig: `${c.id}:${c.expires_at}`,
 						subtitle: `${domain} · ${days} ${t("daysLeft")}`,
 						to: "/certificates",
 						icon: <IconCertificate size={18} stroke={1.5} />,

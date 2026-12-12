@@ -11,6 +11,8 @@
 //! - The generic resources (proxy-hosts, redirection-hosts, dead-hosts,
 //!   streams, certificates, access-lists) share one server-side CRUD
 //!   router with list / get / create / update / delete / toggle.
+//!   Access lists and certificates are the exception: they have no
+//!   enabled flag, so neither offers a toggle subcommand.
 //! - Server-side PUT is a FULL replace (the body is deserialized on its
 //!   own), so `update` here first GETs the current document, applies
 //!   the flag overrides and the --data merge on top of it, then PUTs
@@ -28,31 +30,6 @@ use serde_json::{Value, json};
 
 /* ================= small helpers ================= */
 
-/// Format a unix-seconds timestamp as `YYYY-MM-DD HH:MM:SS` (UTC).
-/// Pure arithmetic (Howard Hinnant's civil-from-days) so the CLI
-/// needs no date crate. Non-positive values render as "—".
-fn fmt_ts(secs: i64) -> String {
-    if secs <= 0 {
-        return "—".to_string();
-    }
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (h, mi, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    if mo <= 2 {
-        y += 1;
-    }
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{sec:02}")
-}
-
 /// Percent-encode one query-string value (unreserved bytes pass).
 fn enc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -68,13 +45,13 @@ fn enc(s: &str) -> String {
 }
 
 /// Render one field for a detail (kv) view: timestamps become dates,
-/// string arrays join with ", ", anything structured falls back to
-/// compact JSON.
+/// string arrays join with ", ", anything structured renders as
+/// one-line readable JSON via `output::compact`.
 fn detail_value(field: &str, v: &Value) -> String {
     match field {
         "created_at" | "updated_at" => v
             .as_i64()
-            .map(fmt_ts)
+            .map(output::fmt_ts)
             .unwrap_or_else(|| output::s(v)),
         _ => match v {
             Value::Array(items) => {
@@ -85,10 +62,10 @@ fn detail_value(field: &str, v: &Value) -> String {
                         .collect::<Vec<_>>()
                         .join(", ")
                 } else {
-                    v.to_string()
+                    output::compact(v)
                 }
             }
-            Value::Object(_) => v.to_string(),
+            Value::Object(_) => output::compact(v),
             _ => output::s(v),
         },
     }
@@ -360,6 +337,11 @@ struct Spec {
     partial_update: bool,
     /// Extra client-side validation of the merged create payload.
     create_hook: Option<fn(&Value) -> Result<()>>,
+    /// Whether the resource supports enable/disable via
+    /// `POST /{id}/toggle`. Access lists have no enabled flag, so
+    /// they (and certificates, which are hand-rolled below) do not
+    /// offer a toggle subcommand at all.
+    toggle: bool,
 }
 
 fn resource_cmd(spec: &Spec) -> Command {
@@ -371,7 +353,7 @@ fn resource_cmd(spec: &Spec) -> Command {
     for a in (spec.field_args)() {
         update = update.arg(a);
     }
-    Command::new(spec.cmd)
+    let cmd = Command::new(spec.cmd)
         .about(spec.about)
         .subcommand(Command::new("list").about("List all entries"))
         .subcommand(
@@ -385,12 +367,16 @@ fn resource_cmd(spec: &Spec) -> Command {
             Command::new("delete")
                 .about("Delete an entry")
                 .arg(id_arg()),
-        )
-        .subcommand(
+        );
+    if spec.toggle {
+        cmd.subcommand(
             Command::new("toggle")
                 .about("Enable/disable an entry")
                 .arg(id_arg()),
         )
+    } else {
+        cmd
+    }
 }
 
 fn spec_dispatch(ctx: &Ctx, spec: &Spec, m: &ArgMatches) -> Result<()> {
@@ -428,7 +414,13 @@ fn spec_dispatch(ctx: &Ctx, spec: &Spec, m: &ArgMatches) -> Result<()> {
             Ok(())
         }
         Some(("delete", sm)) => delete_cmd(ctx, spec.path, sub_id(sm), spec.singular),
-        Some(("toggle", sm)) => toggle_cmd(ctx, spec.path, sub_id(sm)),
+        Some(("toggle", sm)) => {
+            if spec.toggle {
+                toggle_cmd(ctx, spec.path, sub_id(sm))
+            } else {
+                bail!("toggle is not supported for {}", spec.cmd)
+            }
+        }
         // Bare `ppm <resource>` (and explicit `list`) lists.
         _ => list_table(ctx, spec.path, spec.headers, spec.row),
     }
@@ -525,6 +517,7 @@ const PROXY_SPEC: Spec = Spec {
     apply: proxy_apply,
     partial_update: false,
     create_hook: Some(require_domains),
+    toggle: true,
 };
 
 /* ---------- redirection-hosts ---------- */
@@ -593,6 +586,7 @@ const REDIRECTION_SPEC: Spec = Spec {
     apply: redirection_apply,
     partial_update: false,
     create_hook: Some(require_domains),
+    toggle: true,
 };
 
 /* ---------- dead-hosts ---------- */
@@ -644,6 +638,7 @@ const DEAD_SPEC: Spec = Spec {
     apply: dead_apply,
     partial_update: false,
     create_hook: Some(require_domains),
+    toggle: true,
 };
 
 /* ---------- streams ---------- */
@@ -712,6 +707,7 @@ const STREAM_SPEC: Spec = Spec {
     apply: stream_apply,
     partial_update: false,
     create_hook: Some(require_stream_target),
+    toggle: true,
 };
 
 /* ---------- access-lists ---------- */
@@ -774,6 +770,7 @@ const ACCESS_SPEC: Spec = Spec {
     apply: access_apply,
     partial_update: false,
     create_hook: Some(require_name),
+    toggle: false,
 };
 
 /* ---------- users ---------- */
@@ -853,6 +850,7 @@ const USER_SPEC: Spec = Spec {
     apply: user_apply,
     partial_update: true,
     create_hook: Some(require_user_create),
+    toggle: true,
 };
 
 /* ================= certificates ================= */
@@ -936,7 +934,6 @@ fn cert_cmd() -> Command {
         .subcommand(create.arg(data_arg()))
         .subcommand(update.arg(data_arg()))
         .subcommand(Command::new("delete").about("Delete a certificate").arg(id_arg()))
-        .subcommand(Command::new("toggle").about("Enable/disable a certificate").arg(id_arg()))
         .subcommand(action("renew", "Queue an ACME renewal (letsencrypt only)"))
         .subcommand(action("validate", "Inspect the stored certificate file"))
         .subcommand(action("test-http", "Probe every domain of the certificate over plain HTTP"))
@@ -1066,7 +1063,7 @@ fn cert_dispatch(ctx: &Ctx, m: &ArgMatches) -> Result<()> {
         Some(("create", sm)) => cert_create(ctx, sm),
         Some(("update", sm)) => cert_update(ctx, sm),
         Some(("delete", sm)) => delete_cmd(ctx, CERT_PATH, sub_id(sm), "certificate"),
-        Some(("toggle", sm)) => toggle_cmd(ctx, CERT_PATH, sub_id(sm)),
+        Some(("toggle", _)) => bail!("toggle is not supported for certificates"),
         Some(("renew", sm)) => cert_action(ctx, sm, "renew"),
         Some(("validate", sm)) => cert_action(ctx, sm, "validate"),
         Some(("test-http", sm)) => cert_action(ctx, sm, "test-http"),
@@ -1151,7 +1148,7 @@ fn audit_list(ctx: &Ctx, sm: Option<&ArgMatches>) -> Result<()> {
             vec![
                 e["created_at"]
                     .as_i64()
-                    .map(fmt_ts)
+                    .map(output::fmt_ts)
                     .unwrap_or_else(|| output::s(&e["created_at"])),
                 output::s(&e["user_id"]),
                 output::s(&e["action"]),
@@ -1250,7 +1247,7 @@ fn logs_requests(ctx: &Ctx, sm: &ArgMatches) -> Result<()> {
             vec![
                 r["created_at"]
                     .as_i64()
-                    .map(fmt_ts)
+                    .map(output::fmt_ts)
                     .unwrap_or_else(|| output::s(&r["created_at"])),
                 output::s(&r["method"]),
                 output::s(&r["host"]),

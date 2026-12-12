@@ -33,6 +33,17 @@ impl Kind {
     pub fn name(self) -> &'static str {
         self.table()
     }
+
+    /// Whether this resource carries an `enabled` state the toggle
+    /// endpoint may flip. Access lists and certificates have no enabled
+    /// flag in their models; toggling them would write a bogus
+    /// `enabled` field into the stored document (found live, 2026-12-11).
+    pub fn toggleable(self) -> bool {
+        matches!(
+            self,
+            Kind::ProxyHosts | Kind::RedirectionHosts | Kind::DeadHosts | Kind::Streams
+        )
+    }
 }
 
 pub struct Store {

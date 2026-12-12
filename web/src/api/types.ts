@@ -31,9 +31,9 @@ export interface RedirectionHost {
 	id: number;
 	domain_names: string[];
 	forward_scheme: string;
-	forward_domain_name: string;
+	forward_domain: string;
 	preserve_path: boolean;
-	forward_http_code: number;
+	status_code: number;
 	certificate_id: number | null;
 	ssl_forced: boolean;
 	http2_support: boolean;
@@ -59,12 +59,12 @@ export interface DeadHost {
 export interface Stream {
 	id: number;
 	incoming_port: number;
-	forwarding_host: string;
-	forwarding_port: number;
-	tcp_forwarding: boolean;
-	udp_forwarding: boolean;
+	/** "tcp" | "udp" */
+	protocol: string;
+	forward_host: string;
+	forward_port: number;
 	certificate_id: number | null;
-	ssl_forced: boolean;
+	ssl_enabled: boolean;
 	enabled: boolean;
 	created_on?: string;
 	modified_on?: string;
@@ -72,13 +72,15 @@ export interface Stream {
 
 export interface Certificate {
 	id: number;
-	nice_name: string;
-	provider: string; // "letsencrypt" | "other"
+	provider: string; // "letsencrypt" | "custom"
 	domain_names: string[];
-	expires_on: string | null;
-	certificate?: string;
-	certificate_key?: string;
-	meta?: { dns_challenge?: boolean; email?: string };
+	expires_at: string | null;
+	/** Upload-only (create/update payload): accepted by the API, never
+	    returned by GET. The download action answers with different keys
+	    (`certificate` / `certificate_key`) — see Manage.tsx. */
+	cert_pem?: string;
+	key_pem?: string;
+	auto_renew?: boolean;
 	enabled?: boolean;
 	created_on?: string;
 	modified_on?: string;
@@ -110,10 +112,9 @@ export interface AccessList {
 export interface User {
 	id: number;
 	name: string;
-	nickname: string;
 	email: string;
 	roles: string[];
-	is_disabled: boolean;
+	enabled: boolean;
 	password?: string;
 	/** Present on GET /api/auth/me: whether TOTP two-factor is on. */
 	totp_enabled?: boolean;

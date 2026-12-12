@@ -349,10 +349,25 @@ fn prepare(
             serde_json::to_value(h).map_err(|e| e.to_string())
         }
         Kind::Certificates => {
-            let c: Certificate = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            let mut c: Certificate = serde_json::from_value(doc).map_err(|e| e.to_string())?;
             validate::domain_names(&c.domain_names)?;
             if !["letsencrypt", "custom"].contains(&c.provider.as_str()) {
                 return Err("provider: must be letsencrypt/custom".into());
+            }
+            // A custom upload's expiry is known the moment the PEM is
+            // parsed: populate expires_at at create/update time from the
+            // leaf's NotAfter, via the same inspection the validate
+            // endpoint uses, instead of leaving it null until someone
+            // runs validate. An unparseable PEM is ignored here —
+            // write_cert_files reports the precise error right after.
+            if c.provider == "custom" {
+                if let Some(pem) = c.cert_pem.as_deref().filter(|p| !p.is_empty()) {
+                    if let Ok(report) = inspect_certificate(pem, None) {
+                        if let Some(exp) = report["expires_at"].as_str() {
+                            c.expires_at = Some(exp.to_string());
+                        }
+                    }
+                }
             }
             // cert_pem/key_pem are stripped by serialization (skip_serializing).
             serde_json::to_value(c).map_err(|e| e.to_string())
@@ -571,6 +586,13 @@ async fn toggle_h(
     kind: Kind,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    // Per-resource guard: access lists and certificates have no enabled
+    // state; refuse instead of letting Store::toggle write a bogus
+    // `enabled` field into their stored documents (found live,
+    // 2026-12-11). Users toggle through user_toggle_h, not here.
+    if !kind.toggleable() {
+        return Err(bad("this resource cannot be toggled"));
+    }
     match st.store.toggle(kind, id).map_err(|e| bad(&e))? {
         Some(enabled) => {
             st.store.write_snapshot().map_err(|e| bad(&e))?;
@@ -2873,6 +2895,153 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "cert key mode was {mode:o}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn toggle_rejected_for_access_lists_and_certificates() {
+        // F2 fix (live find, 2026-12-11): access lists and certificates
+        // have no enabled state. The toggle endpoint must refuse with
+        // 400 and the stored documents must not gain a bogus `enabled`
+        // field; toggleable resources keep working.
+        use crate::fixtures::{CERT_A, KEY_A};
+        let (st, dir) = test_state("toggleguard");
+        let uid = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, uid);
+
+        // Access list.
+        let created = create_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::AccessLists,
+            Json(json!({
+                "id": 0, "name": "office", "satisfy_any": false,
+                "pass_auth": false, "clients": [], "auth_items": []
+            })),
+        )
+        .await
+        .unwrap();
+        let al_id = created.0["id"].as_i64().unwrap();
+        let (status, body) =
+            toggle_h(State(st.clone()), admin.clone(), Kind::AccessLists, Path(al_id))
+                .await
+                .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.0["error"], json!("this resource cannot be toggled"));
+        let stored = st.store.get(Kind::AccessLists, al_id).unwrap().unwrap();
+        assert!(
+            stored.get("enabled").is_none(),
+            "access list gained an enabled field: {stored}"
+        );
+
+        // Certificate.
+        let created = create_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::Certificates,
+            Json(json!({
+                "id": 0, "domain_names": ["a.example.com"], "provider": "custom",
+                "cert_pem": CERT_A, "key_pem": KEY_A, "expires_at": null,
+                "auto_renew": false
+            })),
+        )
+        .await
+        .unwrap();
+        let cert_id = created.0["id"].as_i64().unwrap();
+        let (status, _) = toggle_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::Certificates,
+            Path(cert_id),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let stored = st.store.get(Kind::Certificates, cert_id).unwrap().unwrap();
+        assert!(
+            stored.get("enabled").is_none(),
+            "certificate gained an enabled field: {stored}"
+        );
+
+        // Proxy host toggle still flips (doc inserted directly: the
+        // toggle operates on stored documents).
+        let doc = json!({
+            "id": 0, "domain_names": ["h.example.com"],
+            "forward_scheme": "http", "forward_host": "example.com",
+            "forward_port": 8080, "certificate_id": null,
+            "access_list_id": null, "enabled": true
+        });
+        let ph_id = st.store.insert(Kind::ProxyHosts, &doc, true).unwrap();
+        st.store.patch_id(Kind::ProxyHosts, ph_id).unwrap();
+        let r = toggle_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::ProxyHosts,
+            Path(ph_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.0["enabled"], json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_cert_expires_at_populated_at_create_and_update() {
+        // F2 fix: a custom upload's expires_at is the leaf's NotAfter,
+        // populated at create time (fixture A: 2036-12-08T06:52:42Z) —
+        // not null until a later validate. Same on update with a new PEM.
+        use crate::fixtures::{CERT_A, KEY_A};
+        let (st, dir) = test_state("certexpiry");
+        let uid = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, uid);
+
+        let created = create_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::Certificates,
+            Json(json!({
+                "id": 0, "domain_names": ["a.example.com"], "provider": "custom",
+                "cert_pem": CERT_A, "key_pem": KEY_A, "expires_at": null,
+                "auto_renew": false
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.0["expires_at"], json!("2036-12-08T06:52:42Z"));
+        let cert_id = created.0["id"].as_i64().unwrap();
+        let stored = st.store.get(Kind::Certificates, cert_id).unwrap().unwrap();
+        assert_eq!(stored["expires_at"], json!("2036-12-08T06:52:42Z"));
+
+        // Update path: a letsencrypt record (expires_at null) switched
+        // to a custom upload gains the expiry from the new PEM.
+        let le = create_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::Certificates,
+            Json(json!({
+                "id": 0, "domain_names": ["b.example.com"],
+                "provider": "letsencrypt", "expires_at": null,
+                "auto_renew": true
+            })),
+        )
+        .await
+        .unwrap();
+        let le_id = le.0["id"].as_i64().unwrap();
+        assert_eq!(le.0["expires_at"], Value::Null);
+        let updated = update_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::Certificates,
+            Path(le_id),
+            Json(json!({
+                "id": le_id, "domain_names": ["b.example.com"],
+                "provider": "custom", "cert_pem": CERT_A, "key_pem": KEY_A,
+                "expires_at": null, "auto_renew": false
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.0["expires_at"], json!("2036-12-08T06:52:42Z"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

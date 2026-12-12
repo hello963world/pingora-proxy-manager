@@ -97,6 +97,14 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    // Standard Unix CLI behavior: Rust's runtime ignores SIGPIPE, so
+    // writing to a closed pipe (e.g. `ppm logs text | head`) panics
+    // with a broken-pipe error and exit 101. Restoring the default
+    // disposition makes the process die quietly on SIGPIPE instead.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     if let Err(e) = run() {
         eprintln!("error: {e:#}");
         std::process::exit(1);

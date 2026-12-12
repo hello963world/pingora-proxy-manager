@@ -16,7 +16,6 @@ export const fa = {
 	setup: "راه‌اندازی اولیه",
 	setupPreamble: "ساخت اولین کاربر مدیر",
 	name: "نام",
-	nickname: "نام مستعار",
 	email: "ایمیل",
 	password: "رمز عبور",
 	newPassword: "رمز عبور جدید (خالی = بدون تغییر)",
@@ -74,11 +73,11 @@ export const fa = {
 	httpCode: "کد HTTP",
 	preservePath: "حفظ مسیر",
 	incomingPort: "پورت ورودی",
+	protocol: "پروتکل",
 	tcp: "TCP",
 	udp: "UDP",
 	provider: "صادرکننده",
 	expires: "انقضا",
-	niceName: "نام نمایشی",
 	letsencrypt: "Let's Encrypt",
 	customCert: "گواهی سفارشی",
 	certPem: "متن گواهی (PEM)",
@@ -318,6 +317,8 @@ export const fa = {
 	cfOn: 'روشن',
 	cfOff: 'خاموش',
 	cfSeconds: 'ثانیه',
+	cfErrInvalidToken: 'توکن کلودفلر نامعتبر است',
+	cfErrNotConnected: 'کلودفلر متصل نیست؛ ابتدا توکن را وصل کنید',
 };
 
 export type Dict = typeof fa;

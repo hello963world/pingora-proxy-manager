@@ -1,9 +1,11 @@
 //! MCP tools for the panel's REST resources — the MCP mirror of
 //! `cli/src/resources.rs`: proxy hosts, redirection hosts, dead
-//! hosts, streams, access lists, users and certificates get the full
-//! list / get / create / update / delete / toggle set, certificates
-//! get their action endpoints (renew, validate, test-http, download,
-//! ACME status), and the audit log, request log and text logs are
+//! hosts, streams, access lists, users and certificates get the
+//! list / get / create / update / delete set (plus toggle where the
+//! resource has an enabled flag — access lists and certificates do
+//! not, so they expose no toggle tool), certificates get their
+//! action endpoints (renew, validate, test-http, download, ACME
+//! status), and the audit log, request log and text logs are
 //! readable.
 //!
 //! Semantics mirror the CLI exactly (see resources.rs):
@@ -134,6 +136,25 @@ macro_rules! crud_handlers {
     };
 }
 
+/// The shared handlers for resources without an enabled flag
+/// (access lists, certificates): no toggle handler is generated.
+macro_rules! crud_handlers_no_toggle {
+    ($list:ident, $get:ident, $create:ident, $delete:ident, $path:expr) => {
+        fn $list(c: &Client, _args: &Value) -> Result<Value> {
+            c.get($path)
+        }
+        fn $get(c: &Client, args: &Value) -> Result<Value> {
+            get_at(c, $path, args)
+        }
+        fn $create(c: &Client, args: &Value) -> Result<Value> {
+            create_at(c, $path, args)
+        }
+        fn $delete(c: &Client, args: &Value) -> Result<Value> {
+            delete_at(c, $path, args)
+        }
+    };
+}
+
 macro_rules! merge_update_handler {
     ($name:ident, $path:expr) => {
         fn $name(c: &Client, args: &Value) -> Result<Value> {
@@ -162,13 +183,13 @@ merge_update_handler!(dead_hosts_update, "/api/dead-hosts");
 crud_handlers!(streams_list, streams_get, streams_create, streams_delete, streams_toggle, "/api/streams");
 merge_update_handler!(streams_update, "/api/streams");
 
-crud_handlers!(access_lists_list, access_lists_get, access_lists_create, access_lists_delete, access_lists_toggle, "/api/access-lists");
+crud_handlers_no_toggle!(access_lists_list, access_lists_get, access_lists_create, access_lists_delete, "/api/access-lists");
 merge_update_handler!(access_lists_update, "/api/access-lists");
 
 crud_handlers!(users_list, users_get, users_create, users_delete, users_toggle, "/api/users");
 partial_update_handler!(users_update, "/api/users");
 
-crud_handlers!(certificates_list, certificates_get, certificates_create, certificates_delete, certificates_toggle, "/api/certificates");
+crud_handlers_no_toggle!(certificates_list, certificates_get, certificates_create, certificates_delete, "/api/certificates");
 merge_update_handler!(certificates_update, "/api/certificates");
 
 /* ---------- certificate actions ---------- */
@@ -368,6 +389,40 @@ macro_rules! resource_toolset {
     }};
 }
 
+/// Push the five CRUD tools of a resource that has no enabled flag
+/// (access lists, certificates): the `resource_toolset` set minus
+/// the toggle tool.
+macro_rules! resource_toolset_no_toggle {
+    ($v:expr, $seg:literal, $plural:literal, $singular:literal, $data_desc:expr, $update_desc:literal,
+     $list:ident, $get:ident, $create:ident, $update:ident, $delete:ident) => {{
+        $v.push(tool(
+            concat!("ppm_", $seg, "_list"),
+            concat!("List all ", $plural, "."),
+            no_args_schema(),
+            $list,
+        ));
+        $v.push(tool(
+            concat!("ppm_", $seg, "_get"),
+            concat!("Get one ", $singular, " by its id."),
+            id_schema(),
+            $get,
+        ));
+        $v.push(tool(
+            concat!("ppm_", $seg, "_create"),
+            concat!("Create a new ", $singular, " from the fields in `data`."),
+            data_schema($data_desc),
+            $create,
+        ));
+        $v.push(tool(concat!("ppm_", $seg, "_update"), $update_desc, id_data_schema($data_desc), $update));
+        $v.push(tool(
+            concat!("ppm_", $seg, "_delete"),
+            concat!("Delete one ", $singular, " by its id."),
+            id_schema(),
+            $delete,
+        ));
+    }};
+}
+
 pub fn tools() -> Vec<ToolDef> {
     let mut v: Vec<ToolDef> = Vec::new();
 
@@ -391,10 +446,10 @@ pub fn tools() -> Vec<ToolDef> {
         "Update one stream: the fields in `data` are merged over the stored document, which is then saved in full.",
         streams_list, streams_get, streams_create, streams_update, streams_delete, streams_toggle
     );
-    resource_toolset!(
+    resource_toolset_no_toggle!(
         v, "access_lists", "access lists", "access list", ACCESS_LISTS_DATA,
         "Update one access list: the fields in `data` are merged over the stored document, which is then saved in full.",
-        access_lists_list, access_lists_get, access_lists_create, access_lists_update, access_lists_delete, access_lists_toggle
+        access_lists_list, access_lists_get, access_lists_create, access_lists_update, access_lists_delete
     );
     resource_toolset!(
         v, "users", "users", "user", USERS_CREATE_DATA,
@@ -406,10 +461,10 @@ pub fn tools() -> Vec<ToolDef> {
         t.schema = id_data_schema(USERS_UPDATE_DATA);
     }
 
-    resource_toolset!(
+    resource_toolset_no_toggle!(
         v, "certificates", "certificates", "certificate", CERTIFICATES_DATA,
         "Update one certificate: the fields in `data` are merged over the stored document, which is then saved in full; omitted PEM fields keep the stored files.",
-        certificates_list, certificates_get, certificates_create, certificates_update, certificates_delete, certificates_toggle
+        certificates_list, certificates_get, certificates_create, certificates_update, certificates_delete
     );
     v.push(tool(
         "ppm_certificates_renew",

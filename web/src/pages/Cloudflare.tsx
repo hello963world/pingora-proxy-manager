@@ -81,6 +81,20 @@ function RowTitle({ icon, label }: { icon: ReactNode; label: string }) {
 
 const rowIconProps = { size: 16, stroke: 1.5, className: "shrink-0 text-icon" } as const;
 
+/** Localized text for a Cloudflare API failure: the panel's
+    machine-readable codes (invalid_token, cloudflare_not_connected)
+    map to dictionary entries; anything else — e.g. a "cloudflare: …"
+    message relayed from the Cloudflare API itself — passes through
+    verbatim, and non-API failures degrade to the generic server error. */
+function cfErrorText(e: unknown, t: (key: keyof Dict) => string): string {
+	if (e instanceof ApiError) {
+		if (e.message === "invalid_token") return t("cfErrInvalidToken");
+		if (e.message === "cloudflare_not_connected") return t("cfErrNotConnected");
+		return e.message;
+	}
+	return t("serverError");
+}
+
 /* ================= Connect ================= */
 
 function ConnectFrame({ onConnected }: { onConnected: (s: CfStatus) => void }) {
@@ -100,7 +114,7 @@ function ConnectFrame({ onConnected }: { onConnected: (s: CfStatus) => void }) {
 		try {
 			onConnected(await api.cfSetToken(value));
 		} catch (e) {
-			setError(e instanceof ApiError ? e.message : t("serverError"));
+			setError(cfErrorText(e, t));
 			setSaving(false);
 		}
 	};
@@ -192,7 +206,7 @@ function DnsTab({ zoneId }: { zoneId: string }) {
 			await api.cfDnsDelete(zoneId, deleting.id);
 			toast.push("success", t("deleted"));
 		} catch (e) {
-			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+			toast.push("error", cfErrorText(e, t));
 		}
 		setDeleting(null);
 		await load();
@@ -429,7 +443,7 @@ function DnsRecordForm({
 			await onSaved();
 			onClose();
 		} catch (err) {
-			setServerError(err instanceof ApiError ? err.message : t("serverError"));
+			setServerError(cfErrorText(err, t));
 			setSubmitting(false);
 		}
 	};
@@ -697,7 +711,7 @@ function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 			toast.push("success", t("saved"));
 		} catch (e) {
 			setSettings(prev);
-			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+			toast.push("error", cfErrorText(e, t));
 		}
 	};
 
@@ -803,7 +817,7 @@ function CacheTab({ zoneId }: { zoneId: string }) {
 			await api.cfPurge(zoneId, { everything: true });
 			toast.push("success", t("cfPurged"));
 		} catch (e) {
-			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+			toast.push("error", cfErrorText(e, t));
 		}
 		setPurgingAll(false);
 	};
@@ -820,7 +834,7 @@ function CacheTab({ zoneId }: { zoneId: string }) {
 			setUrls("");
 			toast.push("success", t("cfPurged"));
 		} catch (e) {
-			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+			toast.push("error", cfErrorText(e, t));
 		}
 		setPurgingUrls(false);
 	};
@@ -833,7 +847,7 @@ function CacheTab({ zoneId }: { zoneId: string }) {
 			toast.push("success", t("saved"));
 		} catch (e) {
 			setCache(prev);
-			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+			toast.push("error", cfErrorText(e, t));
 		}
 	};
 
@@ -1026,7 +1040,7 @@ export function CloudflarePage() {
 			setZoneId("");
 			toast.push("success", t("saved"));
 		} catch (e) {
-			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+			toast.push("error", cfErrorText(e, t));
 		}
 	};
 

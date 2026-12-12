@@ -61,21 +61,20 @@ export function CertificatesPage() {
 	const { t } = useLocale();
 	const toast = useToast();
 	const fields: FieldDef[] = [
-		{ key: "nice_name", label: "niceName", type: "text", required: true },
 		{
 			key: "provider",
 			label: "provider",
 			type: "select",
 			options: [
 				{ value: "letsencrypt", label: t("letsencrypt") },
-				{ value: "other", label: t("customCert") },
+				{ value: "custom", label: t("customCert") },
 			],
 			row: "provider",
 			width: 200,
 		},
 		{ key: "domain_names", label: "domains", type: "domains", required: true },
-		{ key: "certificate", label: "certPem", type: "textarea" },
-		{ key: "certificate_key", label: "keyPem", type: "textarea" },
+		{ key: "cert_pem", label: "certPem", type: "textarea" },
+		{ key: "key_pem", label: "keyPem", type: "textarea" },
 	];
 	const run = (name: string) => async (row: Certificate) => {
 		try {
@@ -94,8 +93,8 @@ export function CertificatesPage() {
 		}
 	};
 	const expiryCell = (r: Certificate) => {
-		if (!r.expires_on) return <span className="text-muted-foreground">—</span>;
-		const days = daysUntil(r.expires_on);
+		if (!r.expires_at) return <span className="text-muted-foreground">—</span>;
+		const days = daysUntil(r.expires_at);
 		const pill =
 			days < 0 ? (
 				<Pill tone="destructive">{t("expired")}</Pill>
@@ -110,7 +109,7 @@ export function CertificatesPage() {
 			<div>
 				<div>{pill}</div>
 				<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums" dir="ltr">
-					{new Date(r.expires_on).toLocaleDateString()}
+					{new Date(r.expires_at).toLocaleDateString()}
 				</div>
 			</div>
 		);
@@ -130,7 +129,6 @@ export function CertificatesPage() {
 				/>
 			),
 		},
-		{ label: "niceName", render: (r) => r.nice_name },
 		{ label: "expires", render: expiryCell },
 	];
 	return (
@@ -141,8 +139,8 @@ export function CertificatesPage() {
 			resource={certRes}
 			columns={columns}
 			fields={fields}
-			searchText={(r) => `${r.nice_name} ${r.domain_names.join(" ")}`}
-			defaults={{ nice_name: "", provider: "letsencrypt", domain_names: [], certificate: "", certificate_key: "" }}
+			searchText={(r) => r.domain_names.join(" ")}
+			defaults={{ provider: "letsencrypt", domain_names: [], cert_pem: "", key_pem: "", auto_renew: true }}
 			canToggle={false}
 			extraActions={(row) => (
 				<>
@@ -230,7 +228,6 @@ export function UsersPage() {
 	}, []);
 	const fields: FieldDef[] = [
 		{ key: "name", label: "name", type: "text", required: true },
-		{ key: "nickname", label: "nickname", type: "text" },
 		{ key: "email", label: "email", type: "email", required: true, validate: "email" },
 		{ key: "password", label: "newPassword", type: "password", validate: "password" },
 		{
@@ -243,7 +240,6 @@ export function UsersPage() {
 			],
 			half: true,
 		},
-		{ key: "is_disabled", label: "disabled", type: "checkbox", half: true },
 	];
 	const rolePill = (role: string) => {
 		if (role === "admin") return <Pill tone="primary">{t("roleAdmin")}</Pill>;
@@ -271,7 +267,7 @@ export function UsersPage() {
 				</span>
 			),
 		},
-		{ label: "status", render: (r) => <Badge on={!r.is_disabled} labelOn={t("enabled")} labelOff={t("disabled")} /> },
+		{ label: "status", render: (r) => <Badge on={r.enabled} labelOn={t("enabled")} labelOff={t("disabled")} /> },
 	];
 	return (
 		<CrudPage<User>
@@ -282,7 +278,7 @@ export function UsersPage() {
 			columns={columns}
 			fields={fields}
 			searchText={(r) => `${r.name} ${r.email}`}
-			defaults={{ name: "", nickname: "", email: "", roles: "user" as unknown as string[], password: "", is_disabled: false }}
+			defaults={{ name: "", email: "", roles: "user" as unknown as string[], password: "", enabled: true }}
 		/>
 	);
 }

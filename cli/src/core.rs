@@ -48,7 +48,13 @@ fn user_kv(user: &Value) -> Vec<(&'static str, String)> {
         ("roles", roles),
         ("enabled", out::s(&user["enabled"])),
         ("totp_enabled", out::s(&user["totp_enabled"])),
-        ("created_at", out::s(&user["created_at"])),
+        (
+            "created_at",
+            user["created_at"]
+                .as_i64()
+                .map(out::fmt_ts)
+                .unwrap_or_else(|| out::s(&user["created_at"])),
+        ),
     ]
 }
 
@@ -391,6 +397,9 @@ fn version(ctx: &Ctx, _m: &clap::ArgMatches) -> Result<()> {
                 println!("ppm {cli}");
                 println!("server unreachable: {e}");
             }
+            // An unreachable server is a failure: scripts must be
+            // able to tell from the exit code alone.
+            std::process::exit(1);
         }
     }
     Ok(())

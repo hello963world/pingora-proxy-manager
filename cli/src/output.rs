@@ -59,14 +59,83 @@ pub fn kv<K: AsRef<str>>(pairs: Vec<(K, String)>) {
     }
 }
 
-/// Stringify a JSON scalar for table/kv cells ("—" for null/missing).
+/// Format a unix-seconds timestamp as `YYYY-MM-DD HH:MM:SS` (UTC).
+/// Pure arithmetic (Howard Hinnant's civil-from-days) so the CLI
+/// needs no date crate. Non-positive values render as "—".
+pub fn fmt_ts(secs: i64) -> String {
+    if secs <= 0 {
+        return "—".to_string();
+    }
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, mi, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    if mo <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{sec:02}")
+}
+
+/// Render a value as one-line JSON with readable separators
+/// (`{"a": 1, "b": [2, 3]}`) — the canonical kv/table rendering for
+/// nested objects and arrays, so a structured value never lands in a
+/// detail view as an unspaced multi-key dump.
+pub fn compact(v: &Value) -> String {
+    let mut out = String::new();
+    write_compact(v, &mut out);
+    out
+}
+
+fn write_compact(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(&b.to_string()),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")))
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_compact(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (k, val)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\"")));
+                out.push_str(": ");
+                write_compact(val, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Stringify a JSON value for table/kv cells ("—" for null/missing);
+/// nested objects/arrays render via `compact`.
 pub fn s(v: &Value) -> String {
     match v {
         Value::Null => "—".to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
-        other => other.to_string(),
+        other => compact(other),
     }
 }
 

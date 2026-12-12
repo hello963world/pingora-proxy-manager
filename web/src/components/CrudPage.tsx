@@ -53,7 +53,7 @@ function pageItems(current: number, total: number): (number | "ellipsis")[] {
 	return out;
 }
 
-export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?: boolean }>({
+export function CrudPage<T extends { id: number; enabled?: boolean }>({
 	title,
 	description,
 	icon,
@@ -132,7 +132,6 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 	const rowLabel = (row: T): string => {
 		const r = row as Record<string, unknown>;
 		if (typeof r.name === "string" && r.name) return r.name;
-		if (typeof r.nice_name === "string" && r.nice_name) return r.nice_name;
 		if (Array.isArray(r.domain_names) && r.domain_names.length) return r.domain_names.join(", ");
 		if (typeof r.incoming_port === "number") return `:${r.incoming_port}`;
 		return `#${row.id}`;
@@ -266,7 +265,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean; is_disabled?
 															<IconPower
 																size={18}
 																className={
-																	row.enabled ?? !row.is_disabled
+																	row.enabled
 																		? "text-success"
 																		: "text-muted-foreground"
 																}
