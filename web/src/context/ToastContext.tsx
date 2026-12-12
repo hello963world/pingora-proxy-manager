@@ -24,7 +24,7 @@ const ToastCtx = createContext<{ push: (kind: ToastKind, text: string) => void }
 export function ToastProvider({ children }: { children: ReactNode }) {
 	return (
 		<ToastCtx.Provider value={{ push: pushToast }}>
-			<CossToastProvider timeout={3600}>{children}</CossToastProvider>
+			<CossToastProvider timeout={3600} position="bottom-center">{children}</CossToastProvider>
 		</ToastCtx.Provider>
 	);
 }

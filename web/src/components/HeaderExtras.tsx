@@ -601,12 +601,16 @@ export function NotificationsBell() {
 /* ================= Clear panel cache ================= */
 
 /** Header control beside the bell: clears the server-side panel cache
-    (POST /api/cache/clear, admin) plus the client-side caches that are
-    safe to drop (notification read/dismissed state, remembered
-    Cloudflare zone). Language, theme and the auth token are NOT
-    touched. Admin-only: the header itself does not know roles, so the
-    button asks /api/auth/me once and stays hidden for non-admins
-    (the endpoint would 403 them anyway). */
+    (POST /api/cache/clear, admin), the browser's own HTTP cache for
+    this origin (the endpoint answers `Clear-Site-Data: "cache"`,
+    honored on secure contexts), Cache Storage, and the client-side
+    state that is safe to drop (notification read/dismissed state,
+    remembered Cloudflare zone) — then reloads so every asset is
+    refetched fresh. Language, theme and the auth token are NOT
+    touched. The success toast is shown after the reload via a
+    sessionStorage flag. Admin-only: the header itself does not know
+    roles, so the button asks /api/auth/me once and stays hidden for
+    non-admins (the endpoint would 403 them anyway). */
 function ClearCacheButton() {
 	const { t } = useLocale();
 	const toast = useToast();
@@ -614,6 +618,15 @@ function ClearCacheButton() {
 	const [busy, setBusy] = useState(false);
 
 	useEffect(() => {
+		/* Post-reload success toast for a cache clear that just ran. */
+		try {
+			if (sessionStorage.getItem("ppm-cache-cleared-toast")) {
+				sessionStorage.removeItem("ppm-cache-cleared-toast");
+				toast.push("success", t("cacheCleared"));
+			}
+		} catch {
+			/* storage unavailable */
+		}
 		let cancelled = false;
 		api
 			.me()
@@ -664,7 +677,16 @@ function ClearCacheButton() {
 				}
 			}
 			window.dispatchEvent(new Event("ppm:cache-cleared"));
-			toast.push("success", t("cacheCleared")); // toast path plays the success sound
+			/* The endpoint's Clear-Site-Data header wiped the browser
+			   HTTP cache; reload so all assets refetch fresh, and let
+			   the mount effect above show the success toast (with its
+			   sound) after the reload. */
+			try {
+				sessionStorage.setItem("ppm-cache-cleared-toast", "1");
+			} catch {
+				/* storage unavailable */
+			}
+			window.location.reload();
 		} catch {
 			toast.push("error", t("cacheClearFailed"));
 		} finally {

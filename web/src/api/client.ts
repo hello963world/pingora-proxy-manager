@@ -321,6 +321,16 @@ export const api = {
 			method: "PATCH",
 			body: JSON.stringify(body),
 		}),
+	cfOriginCertificates: (zid: string) =>
+		request<CfOriginCertificate[]>(`/cloudflare/zones/${encodeURIComponent(zid)}/origin-certificates`),
+	cfCreateOriginCertificate: (zid: string, body: CfOriginCertificateInput) =>
+		request<CfOriginCertificateCreated>(`/cloudflare/zones/${encodeURIComponent(zid)}/origin-certificates`, {
+			method: "POST",
+			body: JSON.stringify(body),
+		}),
+	cfRevokeOriginCertificate: async (id: string) => {
+		await request(`/cloudflare/origin-certificates/${encodeURIComponent(id)}`, { method: "DELETE" });
+	},
 	aiProviders: () => request<AiProvider[]>("/ai/providers"),
 	aiCreateProvider: (body: AiProviderInput) =>
 		request<AiProvider>("/ai/providers", { method: "POST", body: JSON.stringify(body) }),
@@ -384,6 +394,35 @@ export type CfZoneSettings = Record<string, string | number | boolean>;
 export interface CfCacheSettings {
 	tiered_cache: string | null;
 	cache_reserve: string | null;
+}
+
+/** Cloudflare Origin CA certificate as listed for a zone. */
+export interface CfOriginCertificate {
+	id: string;
+	hostnames: string[];
+	expires_on: string;
+	request_type: string;
+}
+
+export interface CfOriginCertificateInput {
+	hostnames: string[];
+	validity_days: number;
+	key_type: "rsa" | "ecc";
+	install: boolean;
+}
+
+/** Create result: with install=true the pair lands in the panel as a
+    custom certificate (certificate_id set, no PEMs returned); without
+    it the PEM pair comes back exactly once and is stored nowhere. */
+export interface CfOriginCertificateCreated {
+	id: string;
+	hostnames: string[];
+	expires_on: string;
+	request_type?: string;
+	installed: boolean;
+	certificate_id?: number | null;
+	cert_pem?: string;
+	key_pem?: string;
 }
 
 /* ---------- AI assistant ---------- */

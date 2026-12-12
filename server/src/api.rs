@@ -2212,6 +2212,11 @@ async fn panel_domain_delete_h(State(st): State<Arc<AppState>>, auth: AuthUser) 
 /// from the limiter types and stated in the check detail. Secrets are
 /// never included: the Cloudflare token is represented only by the
 /// existing masked form and the JWT secret only by its file mode.
+///
+/// One check (`security_headers`) additionally probes the operator's
+/// own certificated proxy hosts over HTTPS (HEAD, 3s timeout, at most
+/// 8 hosts, in parallel); probe failures degrade that check to
+/// info/warn and never fail the endpoint.
 pub(crate) mod security_checks {
     use super::*;
     use serde::de::DeserializeOwned;
@@ -2223,12 +2228,33 @@ pub(crate) mod security_checks {
         roles: Vec<String>,
         enabled: bool,
         totp_enabled: bool,
+        created_at: i64,
     }
 
     #[derive(Clone)]
     struct KeyFile {
         name: String,
         mode: Option<u32>,
+        error: Option<String>,
+    }
+
+    /// What the stored certificate file on disk actually contains:
+    /// chain length and leaf key algorithm/strength, parsed live.
+    #[derive(Clone)]
+    struct CertFileInfo {
+        label: String,
+        provider: String,
+        chain_len: Option<usize>,
+        key_kind: Option<String>,
+        key_bits: Option<u32>,
+        error: Option<String>,
+    }
+
+    /// One bounded HTTPS HEAD probe of a configured proxy host.
+    #[derive(Clone)]
+    struct HeaderProbe {
+        domain: String,
+        missing: Vec<&'static str>,
         error: Option<String>,
     }
 
@@ -2248,6 +2274,17 @@ pub(crate) mod security_checks {
         acme_state: Option<String>,
         acme_directory: Option<String>,
         cloudflare_token_masked: Option<String>,
+        cert_files: Vec<CertFileInfo>,
+        header_probes: Vec<HeaderProbe>,
+        disk_percent: f64,
+        disk_total_bytes: u64,
+        container_mem_percent: Option<f64>,
+        container_rss_bytes: u64,
+        container_mem_limit_bytes: Option<u64>,
+        requests_24h: i64,
+        errors_5xx_24h: i64,
+        failed_logins_24h: i64,
+        version: &'static str,
         now: i64,
     }
 
@@ -2345,7 +2382,155 @@ pub(crate) mod security_checks {
         files
     }
 
-    pub(crate) fn collect(st: &AppState) -> Result<Value, String> {
+    /// Parse every stored certificate file: chain length plus leaf
+    /// key algorithm and bit strength. A missing/unparseable file is
+    /// recorded as an error entry, never a hard failure.
+    fn cert_files(data_dir: &Path, certificates: &[Certificate]) -> Vec<CertFileInfo> {
+        use pingora::tls::{pkey::Id, x509::X509};
+        certificates
+            .iter()
+            .map(|cert| {
+                let mut info = CertFileInfo {
+                    label: cert_label(cert),
+                    provider: cert.provider.clone(),
+                    chain_len: None,
+                    key_kind: None,
+                    key_bits: None,
+                    error: None,
+                };
+                let path = data_dir.join(format!("certs/{}.crt", cert.id));
+                let pem = match std::fs::read(&path) {
+                    Ok(pem) => pem,
+                    Err(e) => {
+                        info.error = Some(format!("certificate file unreadable: {e}"));
+                        return info;
+                    }
+                };
+                match X509::stack_from_pem(&pem) {
+                    Ok(chain) if !chain.is_empty() => {
+                        info.chain_len = Some(chain.len());
+                        match chain[0].public_key() {
+                            Ok(pkey) => {
+                                info.key_kind = Some(
+                                    match pkey.id() {
+                                        Id::RSA | Id::RSAPSS => "RSA",
+                                        Id::EC => "EC",
+                                        Id::ED25519 => "Ed25519",
+                                        Id::ED448 => "Ed448",
+                                        Id::DSA => "DSA",
+                                        _ => "unknown",
+                                    }
+                                    .to_string(),
+                                );
+                                info.key_bits = Some(pkey.bits());
+                            }
+                            Err(_) => {
+                                info.error = Some("leaf public key unreadable".into());
+                            }
+                        }
+                    }
+                    Ok(_) => info.error = Some("certificate file holds an empty chain".into()),
+                    Err(_) => info.error = Some("certificate file is not valid PEM".into()),
+                }
+                info
+            })
+            .collect()
+    }
+
+    /// Bounded live probe of the operator's own certificated proxy
+    /// hosts: HEAD https://<first non-wildcard domain>/, at most 8
+    /// hosts, 3s timeout each, all in parallel. Any failure is
+    /// captured per host; this never errors the checks endpoint.
+    async fn probe_security_headers(proxy_hosts: &[ProxyHost]) -> Vec<HeaderProbe> {
+        let mut domains: Vec<String> = Vec::new();
+        for host in proxy_hosts
+            .iter()
+            .filter(|h| h.enabled && h.certificate_id.is_some())
+        {
+            if let Some(domain) = host
+                .domain_names
+                .iter()
+                .find(|d| !d.starts_with("*."))
+            {
+                let domain = domain.to_ascii_lowercase();
+                if !domains.contains(&domain) {
+                    domains.push(domain);
+                }
+            }
+            if domains.len() >= 8 {
+                break;
+            }
+        }
+        if domains.is_empty() {
+            return Vec::new();
+        }
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .user_agent("PingoraProxyManager security-check")
+            .build()
+        {
+            Ok(client) => client,
+            Err(e) => {
+                return domains
+                    .into_iter()
+                    .map(|domain| HeaderProbe {
+                        domain,
+                        missing: Vec::new(),
+                        error: Some(format!("probe client unavailable: {e}")),
+                    })
+                    .collect();
+            }
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for domain in domains {
+            let client = client.clone();
+            set.spawn(async move {
+                let url = format!("https://{domain}/");
+                match client.head(&url).send().await {
+                    Ok(resp) => {
+                        let headers = resp.headers();
+                        let mut missing = Vec::new();
+                        if !headers.contains_key("x-content-type-options") {
+                            missing.push("X-Content-Type-Options");
+                        }
+                        let frame_protected = headers.contains_key("x-frame-options")
+                            || headers
+                                .get("content-security-policy")
+                                .and_then(|v| v.to_str().ok())
+                                .map(|csp| csp.to_ascii_lowercase().contains("frame-ancestors"))
+                                .unwrap_or(false);
+                        if !frame_protected {
+                            missing.push("frame protection (X-Frame-Options or CSP frame-ancestors)");
+                        }
+                        if !headers.contains_key("referrer-policy") {
+                            missing.push("Referrer-Policy");
+                        }
+                        HeaderProbe {
+                            domain,
+                            missing,
+                            error: None,
+                        }
+                    }
+                    Err(e) => HeaderProbe {
+                        domain,
+                        missing: Vec::new(),
+                        error: Some(e.to_string()),
+                    },
+                }
+            });
+        }
+        let mut probes = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(probe) = joined {
+                probes.push(probe);
+            }
+        }
+        probes.sort_by(|a, b| a.domain.cmp(&b.domain));
+        probes
+    }
+
+    pub(crate) async fn collect(st: &AppState) -> Result<Value, String> {
         let users = st
             .store
             .list_users()?
@@ -2355,6 +2540,7 @@ pub(crate) mod security_checks {
                 roles: u.roles,
                 enabled: u.enabled,
                 totp_enabled: u.totp_enabled,
+                created_at: u.created_at,
             })
             .collect();
         let mut malformed_docs = 0;
@@ -2382,6 +2568,21 @@ pub(crate) mod security_checks {
         let cloudflare_token_masked = crate::cloudflare::stored_token(&st.store)
             .map(|token| crate::cloudflare::mask_token(&token));
 
+        let now = now_unix();
+        let cert_file_infos = cert_files(&st.store.data_dir, &certificates);
+        let header_probes = probe_security_headers(&proxy_hosts).await;
+        let system = sysstat::sample();
+        // Windowed counters degrade to zero rather than failing the
+        // whole report if the log tables are unreadable.
+        let (requests_24h, errors_5xx_24h) = st
+            .store
+            .request_logs_window_stats(now - 86400)
+            .unwrap_or((0, 0));
+        let failed_logins_24h = st
+            .store
+            .audit_action_count_since("login_2fa_failed", now - 86400)
+            .unwrap_or(0);
+
         Ok(evaluate(Inputs {
             users,
             settings: st.store.settings_get()?,
@@ -2400,7 +2601,18 @@ pub(crate) mod security_checks {
             acme_state: acme["state"].as_str().map(str::to_string),
             acme_directory: acme["directory"].as_str().map(str::to_string),
             cloudflare_token_masked,
-            now: now_unix(),
+            cert_files: cert_file_infos,
+            header_probes,
+            disk_percent: system.host.disk_percent,
+            disk_total_bytes: system.host.disk_total_bytes,
+            container_mem_percent: system.container.mem_percent,
+            container_rss_bytes: system.container.mem_rss_bytes,
+            container_mem_limit_bytes: system.container.mem_limit_bytes,
+            requests_24h,
+            errors_5xx_24h,
+            failed_logins_24h,
+            version: env!("CARGO_PKG_VERSION"),
+            now,
         }))
     }
 
@@ -3101,6 +3313,530 @@ pub(crate) mod security_checks {
             )
         });
 
+        // 18. Security response headers (bounded live probe of the
+        // operator's own certificated hosts; see probe_security_headers).
+        {
+            let probed: Vec<&HeaderProbe> =
+                input.header_probes.iter().filter(|p| p.error.is_none()).collect();
+            let failed: Vec<String> = input
+                .header_probes
+                .iter()
+                .filter(|p| p.error.is_some())
+                .map(|p| p.domain.clone())
+                .collect();
+            let incomplete: Vec<String> = probed
+                .iter()
+                .filter(|p| !p.missing.is_empty())
+                .map(|p| format!("{} (missing {})", p.domain, p.missing.join(", ")))
+                .collect();
+            let (status, detail, remediation) = if input.header_probes.is_empty() {
+                (
+                    "info",
+                    "No enabled proxy host with a certificate and a non-wildcard domain exists to probe.".into(),
+                    None,
+                )
+            } else if probed.is_empty() {
+                (
+                    "info",
+                    format!(
+                        "Security headers could not be probed: every HTTPS HEAD request failed ({}).",
+                        failed.join(", ")
+                    ),
+                    Some("Check that the listed domains resolve and answer HTTPS from this server, then re-run the checks.".into()),
+                )
+            } else if incomplete.is_empty() {
+                (
+                    "pass",
+                    format!(
+                        "All {} probed host(s) send X-Content-Type-Options, frame protection, and Referrer-Policy.{}",
+                        probed.len(),
+                        if failed.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {} host(s) could not be probed: {}.", failed.len(), failed.join(", "))
+                        }
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    "warn",
+                    format!(
+                        "{} of {} probed host(s) miss security headers: {}.{}",
+                        incomplete.len(),
+                        probed.len(),
+                        incomplete.join("; "),
+                        if failed.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {} host(s) could not be probed: {}.", failed.len(), failed.join(", "))
+                        }
+                    ),
+                    Some("Add the missing headers at the origin application (or a fronting CDN) for each listed host.".into()),
+                )
+            };
+            checks.push(check(
+                "security_headers",
+                status,
+                "Security response headers",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 19. Certificate key strength, parsed from the stored files.
+        {
+            let mut weak = Vec::new();
+            let mut baseline = Vec::new();
+            let mut unreadable = Vec::new();
+            let mut weakest: Option<String> = None;
+            let mut weakest_rank = u32::MAX;
+            for info in &input.cert_files {
+                match (&info.key_kind, info.key_bits) {
+                    (Some(kind), Some(bits)) => {
+                        // Rank RSA and EC on one rough scale so the
+                        // weakest stored key can be named.
+                        let rank = if kind == "EC" { bits * 8 } else { bits };
+                        if rank < weakest_rank {
+                            weakest_rank = rank;
+                            weakest = Some(format!("{} ({kind} {bits}-bit)", info.label));
+                        }
+                        if (kind == "RSA" && bits < 2048) || (kind == "EC" && bits < 224) {
+                            weak.push(format!("{} ({kind} {bits}-bit)", info.label));
+                        } else if kind == "RSA" && bits == 2048 {
+                            baseline.push(info.label.clone());
+                        }
+                    }
+                    _ => unreadable.push(format!(
+                        "{}{}",
+                        info.label,
+                        info.error
+                            .as_ref()
+                            .map(|e| format!(" ({e})"))
+                            .unwrap_or_default()
+                    )),
+                }
+            }
+            let (status, detail, remediation) = if !weak.is_empty() {
+                (
+                    "fail",
+                    format!(
+                        "{} certificate(s) use a weak key: {}.",
+                        weak.len(),
+                        weak.join("; ")
+                    ),
+                    Some("Replace weak-key certificates with RSA 3072-bit or EC P-256 (or stronger) keys.".into()),
+                )
+            } else if input.cert_files.is_empty() {
+                (
+                    "info",
+                    "No certificates are stored, so no key strength can be assessed.".into(),
+                    None,
+                )
+            } else if !unreadable.is_empty() {
+                (
+                    "warn",
+                    format!(
+                        "Key strength could not be verified for {} certificate(s): {}. Weakest verified key: {}.",
+                        unreadable.len(),
+                        unreadable.join("; "),
+                        weakest.unwrap_or_else(|| "none".into())
+                    ),
+                    Some("Restore or re-upload the listed certificate files so their keys can be verified.".into()),
+                )
+            } else if !baseline.is_empty() {
+                (
+                    "info",
+                    format!(
+                        "All {} certificate key(s) meet the minimum strength; {} use RSA 2048-bit ({}), which is acceptable but below current preference. Weakest key: {}.",
+                        input.cert_files.len(),
+                        baseline.len(),
+                        baseline.join("; "),
+                        weakest.unwrap_or_else(|| "none".into())
+                    ),
+                    Some("Prefer RSA 3072-bit or EC P-256 keys at the next renewal.".into()),
+                )
+            } else {
+                (
+                    "pass",
+                    format!(
+                        "All {} certificate key(s) are RSA 3072-bit or EC P-256 or stronger. Weakest key: {}.",
+                        input.cert_files.len(),
+                        weakest.unwrap_or_else(|| "none".into())
+                    ),
+                    None,
+                )
+            };
+            checks.push(check(
+                "cert_key_strength",
+                status,
+                "Certificate key strength",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 20. Wildcard certificates (broader blast radius if a key leaks).
+        {
+            let wildcards: Vec<String> = input
+                .certificates
+                .iter()
+                .filter(|c| c.domain_names.iter().any(|d| d.starts_with("*.")))
+                .map(cert_label)
+                .collect();
+            checks.push(if wildcards.is_empty() {
+                check(
+                    "wildcard_certs",
+                    "pass",
+                    "Wildcard certificates",
+                    "No wildcard certificates are stored.".into(),
+                    None,
+                )
+            } else {
+                check(
+                    "wildcard_certs",
+                    "info",
+                    "Wildcard certificates",
+                    format!(
+                        "{} wildcard certificate(s) are stored: {}. A leaked wildcard key impersonates every subdomain it covers.",
+                        wildcards.len(),
+                        wildcards.join("; ")
+                    ),
+                    Some("Keep wildcard keys restricted to this server and prefer per-host certificates where practical.".into()),
+                )
+            });
+        }
+
+        // 21. Custom certificate chain completeness. A single-cert PEM
+        // (leaf only, no intermediate) breaks clients that cannot
+        // fetch the chain themselves.
+        {
+            let mut leaf_only = Vec::new();
+            let mut unreadable = Vec::new();
+            let mut custom = 0usize;
+            for info in input.cert_files.iter().filter(|i| i.provider == "custom") {
+                custom += 1;
+                match info.chain_len {
+                    Some(1) => leaf_only.push(info.label.clone()),
+                    Some(_) => {}
+                    None => unreadable.push(format!(
+                        "{}{}",
+                        info.label,
+                        info.error
+                            .as_ref()
+                            .map(|e| format!(" ({e})"))
+                            .unwrap_or_default()
+                    )),
+                }
+            }
+            let (status, detail, remediation) = if custom == 0 {
+                (
+                    "pass",
+                    "No custom certificates are stored.".into(),
+                    None,
+                )
+            } else if !leaf_only.is_empty() || !unreadable.is_empty() {
+                (
+                    "warn",
+                    format!(
+                        "{} of {} custom certificate(s) ship a leaf-only PEM without intermediates: {}. {} custom certificate file(s) could not be parsed: {}.",
+                        leaf_only.len(),
+                        custom,
+                        if leaf_only.is_empty() { "none".into() } else { leaf_only.join("; ") },
+                        unreadable.len(),
+                        if unreadable.is_empty() { "none".into() } else { unreadable.join("; ") }
+                    ),
+                    Some("Re-upload each listed certificate as a full chain (leaf + intermediates) so all clients can build the trust path.".into()),
+                )
+            } else {
+                (
+                    "pass",
+                    format!(
+                        "All {custom} custom certificate(s) include an intermediate chain."
+                    ),
+                    None,
+                )
+            };
+            checks.push(check(
+                "cert_chain",
+                status,
+                "Custom certificate chain",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 22. Password age. The user model records no
+        // password_changed_at, so account creation is the proxy and
+        // the detail says so.
+        {
+            let threshold = input.now - 180 * 86400;
+            let stale: Vec<String> = input
+                .users
+                .iter()
+                .filter(|u| u.enabled && u.created_at > 0 && u.created_at < threshold)
+                .map(|u| {
+                    format!(
+                        "{} (account created {} days ago)",
+                        u.email,
+                        (input.now - u.created_at) / 86400
+                    )
+                })
+                .collect();
+            let unknown = input
+                .users
+                .iter()
+                .filter(|u| u.enabled && u.created_at <= 0)
+                .count();
+            let (status, detail, remediation) = if !stale.is_empty() {
+                (
+                    "warn",
+                    format!(
+                        "{} enabled account(s) are older than 180 days: {}. Password-change time is not tracked, so account creation is used as the proxy; an account whose password was rotated recently may be listed in error.",
+                        stale.len(),
+                        stale.join("; ")
+                    ),
+                    Some("Rotate passwords for the listed accounts, or confirm they were rotated within the last 180 days.".into()),
+                )
+            } else {
+                (
+                    "pass",
+                    format!(
+                        "No enabled account is older than 180 days (account creation is the proxy; password-change time is not tracked).{}",
+                        if unknown > 0 {
+                            format!(" {unknown} enabled account(s) have no recorded creation time.")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    None,
+                )
+            };
+            checks.push(check(
+                "password_age",
+                status,
+                "Password age",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 23. Disk usage of the root filesystem.
+        {
+            let (status, detail, remediation) = if input.disk_total_bytes == 0 {
+                (
+                    "info",
+                    "Disk usage could not be measured on this host.".into(),
+                    None,
+                )
+            } else if input.disk_percent > 95.0 {
+                (
+                    "fail",
+                    format!(
+                        "Root filesystem is {:.1}% full; certificate renewal, logs, and the database are at risk.",
+                        input.disk_percent
+                    ),
+                    Some("Free disk space immediately and review log retention settings.".into()),
+                )
+            } else if input.disk_percent > 85.0 {
+                (
+                    "warn",
+                    format!("Root filesystem is {:.1}% full.", input.disk_percent),
+                    Some("Free disk space and review log retention settings before the disk fills.".into()),
+                )
+            } else {
+                (
+                    "pass",
+                    format!("Root filesystem is {:.1}% full.", input.disk_percent),
+                    None,
+                )
+            };
+            checks.push(check("disk_usage", status, "Disk usage", detail, remediation));
+        }
+
+        // 24. Container memory pressure against its cgroup limit.
+        {
+            let rss_mb = input.container_rss_bytes as f64 / 1_048_576.0;
+            let (status, detail, remediation) = match input.container_mem_percent {
+                None => (
+                    "info",
+                    format!(
+                        "The panel process uses {rss_mb:.1} MiB RSS and has no container memory limit to measure against."
+                    ),
+                    None,
+                ),
+                Some(pct) if pct > 85.0 => (
+                    "warn",
+                    format!(
+                        "The panel process uses {rss_mb:.1} MiB RSS, {pct:.1}% of its {} MiB container memory limit; an OOM kill would take the panel and proxy down together.",
+                        input.container_mem_limit_bytes.unwrap_or(0) / 1_048_576
+                    ),
+                    Some("Raise the container memory limit or investigate memory growth.".into()),
+                ),
+                Some(pct) => (
+                    "pass",
+                    format!(
+                        "The panel process uses {rss_mb:.1} MiB RSS, {pct:.1}% of its container memory limit."
+                    ),
+                    None,
+                ),
+            };
+            checks.push(check(
+                "memory_pressure",
+                status,
+                "Memory pressure",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 25. Backup status. Honest warning: no backup mechanism
+        // exists in the panel yet.
+        checks.push(check(
+            "backup_status",
+            "warn",
+            "Configuration backup",
+            "The panel has no built-in backup mechanism; configuration, certificates, and keys exist only in the data directory on this server.".into(),
+            Some("Back up the data directory (database, certs/, jwt.secret, acme/) with your own tooling until a built-in backup exists.".into()),
+        ));
+
+        // 26. Upstream error rate over the last 24 hours.
+        {
+            let (status, detail, remediation) = if input.requests_24h == 0 {
+                (
+                    "info",
+                    "No requests were logged in the last 24 hours.".into(),
+                    None,
+                )
+            } else {
+                let share = input.errors_5xx_24h as f64 / input.requests_24h as f64 * 100.0;
+                if share > 20.0 {
+                    (
+                        "fail",
+                        format!(
+                            "{} of {} requests in the last 24 hours returned 5xx ({share:.1}%).",
+                            input.errors_5xx_24h, input.requests_24h
+                        ),
+                        Some("Inspect the request log and upstream health; most visitors are seeing errors.".into()),
+                    )
+                } else if share > 5.0 {
+                    (
+                        "warn",
+                        format!(
+                            "{} of {} requests in the last 24 hours returned 5xx ({share:.1}%).",
+                            input.errors_5xx_24h, input.requests_24h
+                        ),
+                        Some("Inspect the request log for the failing hosts and upstreams.".into()),
+                    )
+                } else {
+                    (
+                        "pass",
+                        format!(
+                            "{} of {} requests in the last 24 hours returned 5xx ({share:.1}%).",
+                            input.errors_5xx_24h, input.requests_24h
+                        ),
+                        None,
+                    )
+                }
+            };
+            checks.push(check(
+                "error_rate",
+                status,
+                "Upstream error rate (24h)",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 27. Failed 2FA login attempts in the last 24 hours.
+        {
+            let (status, detail, remediation) = if input.failed_logins_24h >= 10 {
+                (
+                    "warn",
+                    format!(
+                        "{} failed two-factor login attempts were recorded in the last 24 hours.",
+                        input.failed_logins_24h
+                    ),
+                    Some("Review the audit log; repeated 2FA failures can mean a stolen password is being tested against the second factor.".into()),
+                )
+            } else if input.failed_logins_24h > 0 {
+                (
+                    "info",
+                    format!(
+                        "{} failed two-factor login attempt(s) were recorded in the last 24 hours.",
+                        input.failed_logins_24h
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    "pass",
+                    "No failed two-factor login attempts in the last 24 hours.".into(),
+                    None,
+                )
+            };
+            checks.push(check(
+                "failed_logins",
+                status,
+                "Failed 2FA logins (24h)",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 28. Access-list coverage across enabled proxy hosts.
+        {
+            let uncovered: Vec<String> = enabled_hosts
+                .iter()
+                .filter(|h| h.access_list_id.is_none())
+                .map(|h| host_label(h))
+                .collect();
+            checks.push(if uncovered.is_empty() {
+                check(
+                    "access_list_coverage",
+                    "pass",
+                    "Access-list coverage",
+                    format!(
+                        "All {} enabled proxy host(s) have an access list assigned.",
+                        enabled_hosts.len()
+                    ),
+                    None,
+                )
+            } else {
+                check(
+                    "access_list_coverage",
+                    "info",
+                    "Access-list coverage",
+                    format!(
+                        "{} of {} enabled proxy host(s) have no access list and are reachable by anyone: {}.",
+                        uncovered.len(),
+                        enabled_hosts.len(),
+                        uncovered.join("; ")
+                    ),
+                    Some("Assign an access list to any listed host that is not intentionally public.".into()),
+                )
+            });
+        }
+
+        // 29. Direct admin-port exposure. Firewall state cannot be
+        // verified from inside the process, and the detail says so.
+        checks.push(check(
+            "panel_direct_port",
+            "info",
+            "Direct admin port exposure",
+            "The admin API listens on port 81 in addition to any panel domain. Whether port 81 is reachable from untrusted networks depends on the host firewall, which cannot be verified from inside the panel.".into(),
+            Some("Restrict port 81 to trusted networks at the firewall and use the HTTPS panel domain for administration.".into()),
+        ));
+
+        // 30. Panel version.
+        checks.push(check(
+            "version_info",
+            "info",
+            "Panel version",
+            format!("Pingora Proxy Manager version {}.", input.version),
+            None,
+        ));
+
         let mut summary = json!({ "pass": 0, "warn": 0, "fail": 0, "info": 0 });
         for item in &checks {
             if let Some(status) = item["status"].as_str() {
@@ -3160,6 +3896,7 @@ pub(crate) mod security_checks {
                     roles: vec!["admin".into()],
                     enabled: true,
                     totp_enabled: true,
+                    created_at: now - 10 * 86400,
                 }],
                 settings: json!({}),
                 panel: json!({
@@ -3184,6 +3921,28 @@ pub(crate) mod security_checks {
                 acme_state: Some("running".into()),
                 acme_directory: Some("https://acme-v02.api.letsencrypt.org/directory".into()),
                 cloudflare_token_masked: None,
+                cert_files: vec![CertFileInfo {
+                    label: "secure.example.com".into(),
+                    provider: "letsencrypt".into(),
+                    chain_len: Some(2),
+                    key_kind: Some("EC".into()),
+                    key_bits: Some(256),
+                    error: None,
+                }],
+                header_probes: vec![HeaderProbe {
+                    domain: "secure.example.com".into(),
+                    missing: Vec::new(),
+                    error: None,
+                }],
+                disk_percent: 40.0,
+                disk_total_bytes: 100_000_000_000,
+                container_mem_percent: Some(30.0),
+                container_rss_bytes: 150 * 1_048_576,
+                container_mem_limit_bytes: Some(512 * 1_048_576),
+                requests_24h: 1000,
+                errors_5xx_24h: 10,
+                failed_logins_24h: 0,
+                version: "0.1.0",
                 now,
             }
         }
@@ -3203,7 +3962,7 @@ pub(crate) mod security_checks {
         fn secure_baseline_shape_and_summary() {
             let report = evaluate(base_inputs());
             let checks = report["checks"].as_array().unwrap();
-            assert_eq!(checks.len(), 17);
+            assert_eq!(checks.len(), 30);
             for item in checks {
                 assert!(item["id"].is_string());
                 assert!(matches!(
@@ -3215,7 +3974,10 @@ pub(crate) mod security_checks {
                 assert!(item["remediation"].is_string() || item["remediation"].is_null());
             }
             assert_eq!(report["summary"]["fail"], json!(0));
-            assert_eq!(report["summary"]["warn"], json!(0));
+            // The one standing warning on an otherwise secure
+            // baseline: no built-in backup mechanism exists yet.
+            assert_eq!(report["summary"]["warn"], json!(1));
+            assert_eq!(status_of(&report, "backup_status"), "warn");
             let total: i64 = ["pass", "warn", "fail", "info"]
                 .iter()
                 .map(|k| report["summary"][*k].as_i64().unwrap())
@@ -3245,6 +4007,7 @@ pub(crate) mod security_checks {
                 roles: vec!["admin".into()],
                 enabled: true,
                 totp_enabled: false,
+                created_at: input.now - 10 * 86400,
             });
             input.panel = json!({
                 "domain": "ppm.example.com",
@@ -3309,12 +4072,115 @@ pub(crate) mod security_checks {
                 "warn"
             );
         }
+
+        #[test]
+        fn expanded_check_decisions() {
+            // Baseline passes for the new checks that can pass.
+            let report = evaluate(base_inputs());
+            for id in [
+                "security_headers",
+                "cert_key_strength",
+                "wildcard_certs",
+                "cert_chain",
+                "password_age",
+                "disk_usage",
+                "memory_pressure",
+                "error_rate",
+                "failed_logins",
+            ] {
+                assert_eq!(status_of(&report, id), "pass", "{id}");
+            }
+            // Baseline host has no access list: coverage is info.
+            assert_eq!(status_of(&report, "access_list_coverage"), "info");
+            assert_eq!(status_of(&report, "panel_direct_port"), "info");
+            assert_eq!(status_of(&report, "version_info"), "info");
+
+            // Headers: missing -> warn; all probes failed -> info;
+            // nothing to probe -> info.
+            let mut input = base_inputs();
+            input.header_probes[0].missing = vec!["Referrer-Policy"];
+            assert_eq!(status_of(&evaluate(input), "security_headers"), "warn");
+            let mut input = base_inputs();
+            input.header_probes[0].error = Some("connect failed".into());
+            assert_eq!(status_of(&evaluate(input), "security_headers"), "info");
+            let mut input = base_inputs();
+            input.header_probes.clear();
+            assert_eq!(status_of(&evaluate(input), "security_headers"), "info");
+
+            // Key strength: RSA 1024 fails, RSA 2048 is info,
+            // unreadable file warns.
+            let mut input = base_inputs();
+            input.cert_files[0].key_kind = Some("RSA".into());
+            input.cert_files[0].key_bits = Some(1024);
+            assert_eq!(status_of(&evaluate(input), "cert_key_strength"), "fail");
+            let mut input = base_inputs();
+            input.cert_files[0].key_kind = Some("RSA".into());
+            input.cert_files[0].key_bits = Some(2048);
+            assert_eq!(status_of(&evaluate(input), "cert_key_strength"), "info");
+            let mut input = base_inputs();
+            input.cert_files[0].key_kind = None;
+            input.cert_files[0].key_bits = None;
+            input.cert_files[0].error = Some("unreadable".into());
+            assert_eq!(status_of(&evaluate(input), "cert_key_strength"), "warn");
+
+            // Wildcard + leaf-only custom chain.
+            let mut input = base_inputs();
+            input.certificates[0].domain_names = vec!["*.example.com".into()];
+            input.cert_files[0].provider = "custom".into();
+            input.cert_files[0].chain_len = Some(1);
+            let report = evaluate(input);
+            assert_eq!(status_of(&report, "wildcard_certs"), "info");
+            assert_eq!(status_of(&report, "cert_chain"), "warn");
+
+            // Password age, disk, memory thresholds.
+            let mut input = base_inputs();
+            input.users[0].created_at = input.now - 200 * 86400;
+            input.disk_percent = 96.0;
+            input.container_mem_percent = Some(90.0);
+            let report = evaluate(input);
+            assert_eq!(status_of(&report, "password_age"), "warn");
+            assert_eq!(status_of(&report, "disk_usage"), "fail");
+            assert_eq!(status_of(&report, "memory_pressure"), "warn");
+
+            let mut input = base_inputs();
+            input.disk_percent = 90.0;
+            input.container_mem_percent = None;
+            let report = evaluate(input);
+            assert_eq!(status_of(&report, "disk_usage"), "warn");
+            assert_eq!(status_of(&report, "memory_pressure"), "info");
+
+            // Error rate bands and failed-login bands.
+            let mut input = base_inputs();
+            input.requests_24h = 100;
+            input.errors_5xx_24h = 30;
+            input.failed_logins_24h = 12;
+            let report = evaluate(input);
+            assert_eq!(status_of(&report, "error_rate"), "fail");
+            assert_eq!(status_of(&report, "failed_logins"), "warn");
+
+            let mut input = base_inputs();
+            input.requests_24h = 100;
+            input.errors_5xx_24h = 10;
+            input.failed_logins_24h = 3;
+            let report = evaluate(input);
+            assert_eq!(status_of(&report, "error_rate"), "warn");
+            assert_eq!(status_of(&report, "failed_logins"), "info");
+
+            let mut input = base_inputs();
+            input.requests_24h = 0;
+            input.errors_5xx_24h = 0;
+            assert_eq!(status_of(&evaluate(input), "error_rate"), "info");
+        }
     }
 }
 
 async fn security_checks_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
     require_admin(&auth)?;
-    Ok(Json(security_checks::collect(&st).map_err(|e| bad(&e))?))
+    Ok(Json(
+        security_checks::collect(&st)
+            .await
+            .map_err(|e| bad(&e))?,
+    ))
 }
 
 // ---------- router ----------
@@ -3457,6 +4323,15 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/cloudflare/zones/{zid}/cache-settings",
             get(crate::cloudflare::cache_settings_get_h)
                 .patch(crate::cloudflare::cache_settings_patch_h),
+        )
+        .route(
+            "/api/cloudflare/zones/{zid}/origin-certificates",
+            get(crate::cloudflare::origin_certs_list_h)
+                .post(crate::cloudflare::origin_certs_create_h),
+        )
+        .route(
+            "/api/cloudflare/origin-certificates/{id}",
+            axum::routing::delete(crate::cloudflare::origin_certs_delete_h),
         );
     r = resource(r, "/api/proxy-hosts", Kind::ProxyHosts);
     r = resource(r, "/api/redirection-hosts", Kind::RedirectionHosts);
@@ -3861,7 +4736,7 @@ mod tests {
 
         let report = security_checks_h(State(st.clone()), admin).await.unwrap();
         assert!(report.0["summary"].is_object());
-        assert_eq!(report.0["checks"].as_array().unwrap().len(), 17);
+        assert_eq!(report.0["checks"].as_array().unwrap().len(), 30);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

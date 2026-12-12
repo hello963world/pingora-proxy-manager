@@ -1,10 +1,13 @@
 import {
 	IconActivity,
+	IconAlertTriangle,
 	IconArrowsExchange,
 	IconBolt,
+	IconCertificate,
 	IconCheck,
 	IconClock,
 	IconCloudOff,
+	IconCopy,
 	IconDatabase,
 	IconEdit,
 	IconFlame,
@@ -31,6 +34,8 @@ import {
 	api,
 	type CfCacheSettings,
 	type CfDnsRecord,
+	type CfOriginCertificate,
+	type CfOriginCertificateCreated,
 	type CfStatus,
 	type CfZone,
 	type CfZoneSettings,
@@ -49,11 +54,12 @@ import {
 	Textarea,
 } from "../components/primitives";
 import { ConfirmDelete, EmptyState, ErrorState, Modal, PageHeader, Spinner } from "../components/ui";
-import { useLocale, type Dict } from "../context/LocaleContext";
+import { localeMeta, useLocale, type Dict } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
+import { sfx } from "../lib/sfx";
 
 type LoadState = "loading" | "error" | "ready";
-type Tab = "dns" | "settings" | "cache";
+type Tab = "dns" | "settings" | "cache" | "origin";
 
 /** coss settings row, same anatomy as the Settings page: title +
     muted description at the start, control at the end. */
@@ -565,11 +571,56 @@ interface SettingDef {
 	numeric?: boolean;
 }
 
+/** Zone settings whose change can leave stale content in the
+    Cloudflare cache; with auto-purge on, a successful change to one
+    of these purges the whole zone cache right after. */
+const CACHE_AFFECTING_SETTINGS = new Set([
+	"cache_level",
+	"browser_cache_ttl",
+	"development_mode",
+	"always_online",
+	"rocket_loader",
+	"ssl",
+	"always_use_https",
+	"automatic_https_rewrites",
+	"min_tls_version",
+	"tls_1_3",
+	"http3",
+	"websockets",
+]);
+
+const AUTO_PURGE_KEY = "ppm-cf-auto-purge";
+
+/** Cloudflare's own names for the SSL encryption modes; the API
+    value for "Full (strict)" is "strict". */
+const SSL_MODES: { value: string; label: string }[] = [
+	{ value: "off", label: "Off" },
+	{ value: "flexible", label: "Flexible" },
+	{ value: "full", label: "Full" },
+	{ value: "strict", label: "Full (strict)" },
+];
+
 function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 	const { t } = useLocale();
 	const toast = useToast();
 	const [settings, setSettings] = useState<CfZoneSettings | null>(null);
 	const [state, setState] = useState<LoadState>("loading");
+	const [autoPurge, setAutoPurge] = useState<boolean>(() => {
+		try {
+			return localStorage.getItem(AUTO_PURGE_KEY) === "1";
+		} catch {
+			return false;
+		}
+	});
+
+	const toggleAutoPurge = (on: boolean) => {
+		setAutoPurge(on);
+		try {
+			localStorage.setItem(AUTO_PURGE_KEY, on ? "1" : "0");
+		} catch {
+			// storage unavailable: the toggle just does not persist
+		}
+	};
 
 	const load = useCallback(async () => {
 		setState("loading");
@@ -702,16 +753,29 @@ function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 	);
 
 	/** Optimistic save: the control flips immediately, the PATCH
-	    follows; a failure reverts the value and toasts the server text. */
+	    follows; a failure reverts the value and toasts the server text.
+	    With auto-purge on, a cache-affecting change then purges the
+	    whole zone cache; a purge failure keeps the saved setting and
+	    reports itself separately. */
 	const patch = async (def: SettingDef, value: string | number | boolean) => {
 		const prev = settings;
 		setSettings((s) => (s ? { ...s, [def.key]: value } : s));
 		try {
 			await api.cfPatchSetting(zoneId, def.key, value);
-			toast.push("success", t("saved"));
 		} catch (e) {
 			setSettings(prev);
 			toast.push("error", cfErrorText(e, t));
+			return;
+		}
+		if (autoPurge && CACHE_AFFECTING_SETTINGS.has(def.key)) {
+			try {
+				await api.cfPurge(zoneId, { everything: true });
+				toast.push("success", t("cfAutoPurged"));
+			} catch (e) {
+				toast.push("error", `${t("cfAutoPurgeFailed")}: ${cfErrorText(e, t)}`);
+			}
+		} else {
+			toast.push("success", t("saved"));
 		}
 	};
 
@@ -729,17 +793,69 @@ function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 		.map((g) => ({ ...g, defs: g.defs.filter((d) => d.key in settings) }))
 		.filter((g) => g.defs.length > 0);
 
-	if (visibleGroups.length === 0)
-		return (
-			<Frame>
-				<FramePanel className="p-0">
-					<EmptyState />
-				</FramePanel>
-			</Frame>
-		);
+	const sslMode = typeof settings.ssl === "string" ? settings.ssl : null;
+	const sslModeLabel = SSL_MODES.find((m) => m.value === sslMode)?.label ?? sslMode;
 
 	return (
 		<div className="flex flex-col gap-[18px]">
+			{/* Per-domain SSL quick card + auto-purge toggle. The card
+			    always renders so the toggle stays reachable even on
+			    plans whose settings payload omits the ssl key. */}
+			<Frame>
+				<FrameHeader>
+					<FrameTitle className="flex items-center gap-2">
+						<CfIcon name="product-ssl" size={18} className="shrink-0 text-icon" />
+						{t("cfSslQuickTitle")}
+					</FrameTitle>
+				</FrameHeader>
+				<FramePanel>
+					<div className="flex flex-col gap-[12px]">
+						{sslMode != null && (
+							<div className="flex flex-wrap items-center justify-between gap-[18px]">
+								<div className="min-w-0">
+									<div dir="ltr" className="text-start text-2xl font-semibold leading-9">
+										{sslModeLabel}
+									</div>
+									<div className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">
+										{t("cfSslQuickDesc")}
+									</div>
+								</div>
+								<Segmented
+									value={sslMode}
+									onChange={(v) =>
+										void patch(
+											{ key: "ssl", label: "cfSslMode", icon: null, kind: "select" },
+											v,
+										)
+									}
+									ariaLabel={t("cfSslMode")}
+									options={SSL_MODES}
+								/>
+							</div>
+						)}
+						<div className="divide-y divide-border border-t border-border">
+							<SettingRow
+								title={
+									<RowTitle
+										icon={<CfIcon name="clock-refresh" size={16} className="shrink-0 text-icon" />}
+										label={t("cfAutoPurge")}
+									/>
+								}
+								desc={t("cfAutoPurgeDesc")}
+							>
+								<Switch checked={autoPurge} onChange={toggleAutoPurge} />
+							</SettingRow>
+						</div>
+					</div>
+				</FramePanel>
+			</Frame>
+			{visibleGroups.length === 0 && (
+				<Frame>
+					<FramePanel className="p-0">
+						<EmptyState />
+					</FramePanel>
+				</Frame>
+			)}
 			{visibleGroups.map((g) => (
 				<Frame key={g.title}>
 					<FrameHeader>
@@ -973,6 +1089,413 @@ function CacheTab({ zoneId }: { zoneId: string }) {
 	);
 }
 
+/* ================= Origin certificates ================= */
+
+const ORIGIN_VALIDITY_DAYS = [7, 30, 90, 365, 730, 1095, 5475];
+
+/** Clipboard with a fallback for non-secure contexts (same approach
+    as the Profile page copy button). */
+async function copyText(text: string): Promise<boolean> {
+	try {
+		await navigator.clipboard.writeText(text);
+		sfx.play("copy");
+		return true;
+	} catch {
+		try {
+			const ta = document.createElement("textarea");
+			ta.value = text;
+			ta.style.position = "fixed";
+			ta.style.opacity = "0";
+			document.body.appendChild(ta);
+			ta.select();
+			const ok = document.execCommand("copy");
+			ta.remove();
+			return ok;
+		} catch {
+			return false;
+		}
+	}
+}
+
+function CopyButton({ text, label }: { text: string; label: string }) {
+	const { t } = useLocale();
+	const [copied, setCopied] = useState(false);
+	useEffect(() => {
+		if (!copied) return;
+		const id = setTimeout(() => setCopied(false), 1800);
+		return () => clearTimeout(id);
+	}, [copied]);
+	return (
+		<Button
+			type="button"
+			size="sm"
+			className="shrink-0"
+			aria-label={label}
+			onClick={async () => {
+				if (await copyText(text)) setCopied(true);
+			}}
+		>
+			{copied ? <IconCheck size={16} stroke={1.5} /> : <IconCopy size={16} stroke={1.5} />}
+			{copied ? t("copied") : t("copy")}
+		</Button>
+	);
+}
+
+function OriginTab({ zoneId }: { zoneId: string }) {
+	const { lang, t } = useLocale();
+	const toast = useToast();
+	const [certs, setCerts] = useState<CfOriginCertificate[]>([]);
+	const [state, setState] = useState<LoadState>("loading");
+	const [creating, setCreating] = useState(false);
+	const [revoking, setRevoking] = useState<CfOriginCertificate | null>(null);
+	const [keyOnce, setKeyOnce] = useState<CfOriginCertificateCreated | null>(null);
+
+	const load = useCallback(async () => {
+		setState("loading");
+		try {
+			setCerts(await api.cfOriginCertificates(zoneId));
+			setState("ready");
+		} catch {
+			setState("error");
+		}
+	}, [zoneId]);
+	useEffect(() => {
+		void load();
+	}, [load]);
+
+	const doRevoke = async () => {
+		if (!revoking) return;
+		try {
+			await api.cfRevokeOriginCertificate(revoking.id);
+			toast.push("success", t("cfOriginRevoked"));
+		} catch (e) {
+			toast.push("error", cfErrorText(e, t));
+		}
+		setRevoking(null);
+		await load();
+	};
+
+	const formatExpiry = (raw: string) => {
+		const date = new Date(raw);
+		if (Number.isNaN(date.getTime())) return raw;
+		return new Intl.DateTimeFormat(localeMeta(lang)?.intl, { dateStyle: "medium" }).format(date);
+	};
+
+	const headerRow = (
+		<TableRow>
+			<TableHead>{t("cfOriginHostnames")}</TableHead>
+			<TableHead>{t("expires")}</TableHead>
+			<TableHead>{t("cfOriginKeyType")}</TableHead>
+			<TableHead>{t("actions")}</TableHead>
+		</TableRow>
+	);
+
+	return (
+		<div className="flex flex-col gap-[18px]">
+			<Frame>
+				<FrameHeader>
+					<FrameTitle className="flex items-center gap-2">
+						<CfIcon name="product-ssl" size={18} className="shrink-0 text-icon" />
+						{t("cfTabOrigin")}
+					</FrameTitle>
+				</FrameHeader>
+				<FramePanel>
+					<FrameDescription className="leading-relaxed">{t("cfOriginDesc")}</FrameDescription>
+				</FramePanel>
+			</Frame>
+			<div className="flex flex-wrap items-center gap-3">
+				<span className="flex items-center gap-2 text-[13px] text-muted-foreground tabular-nums">
+					<IconCertificate size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{state === "loading" ? <Skeleton className="h-4 w-9" /> : certs.length}
+				</span>
+				<span className="ms-auto">
+					<Button variant="primary" onClick={() => setCreating(true)}>
+						<IconPlus size={18} /> {t("cfOriginCreate")}
+					</Button>
+				</span>
+			</div>
+			<Frame className="w-full">
+				{state === "loading" ? (
+					<Table variant="card">
+						<TableHeader>{headerRow}</TableHeader>
+						<TableBody>
+							{Array.from({ length: 3 }, (_, r) => (
+								<TableRow key={r}>
+									{Array.from({ length: 4 }, (_, c) => (
+										<TableCell key={c}>
+											<Skeleton className={`h-4 ${["w-3/4", "w-1/3", "w-1/4", "w-1/4"][c % 4]}`} />
+										</TableCell>
+									))}
+								</TableRow>
+							))}
+						</TableBody>
+					</Table>
+				) : state === "error" ? (
+					<FramePanel className="p-0">
+						<ErrorState onRetry={load} />
+					</FramePanel>
+				) : certs.length === 0 ? (
+					<FramePanel className="p-0">
+						<EmptyState text={t("cfOriginEmpty")} />
+					</FramePanel>
+				) : (
+					<Table variant="card">
+						<TableHeader>{headerRow}</TableHeader>
+						<TableBody>
+							{certs.map((c) => (
+								<TableRow key={c.id}>
+									<TableCell>
+										<div className="flex flex-col gap-[3px]">
+											{c.hostnames.map((h) => (
+												<span key={h} dir="ltr" className="text-start font-mono text-[13px]">
+													{h}
+												</span>
+											))}
+										</div>
+									</TableCell>
+									<TableCell>
+										<span className="tabular-nums">{formatExpiry(c.expires_on)}</span>
+									</TableCell>
+									<TableCell>
+										<CossBadge variant="secondary" className="font-mono">
+											{c.request_type}
+										</CossBadge>
+									</TableCell>
+									<TableCell>
+										<Button
+											variant="ghost-danger"
+											iconOnly
+											title={t("cfOriginRevoke")}
+											aria-label={t("cfOriginRevoke")}
+											onClick={() => setRevoking(c)}
+										>
+											<IconTrash size={18} />
+										</Button>
+									</TableCell>
+								</TableRow>
+							))}
+						</TableBody>
+					</Table>
+				)}
+			</Frame>
+			{creating && (
+				<OriginCreateForm
+					zoneId={zoneId}
+					onClose={() => setCreating(false)}
+					onCreated={async (result) => {
+						setCreating(false);
+						if (result.installed) {
+							toast.push("success", t("cfOriginInstalled"));
+						} else if (result.cert_pem && result.key_pem) {
+							setKeyOnce(result);
+						} else {
+							toast.push("success", t("created"));
+						}
+						await load();
+					}}
+				/>
+			)}
+			{keyOnce && <OriginKeyDialog result={keyOnce} onClose={() => setKeyOnce(null)} />}
+			{revoking && (
+				<ConfirmDialog
+					open
+					onCancel={() => setRevoking(null)}
+					onConfirm={doRevoke}
+					title={t("cfOriginRevoke")}
+					body={`${revoking.hostnames.join(", ")} — ${t("cfOriginRevokeConfirm")}`}
+					confirmLabel={t("cfOriginRevoke")}
+					cancelLabel={t("cancel")}
+					icon={<IconTrash size={18} stroke={1.5} className="shrink-0 text-destructive" />}
+				/>
+			)}
+		</div>
+	);
+}
+
+function OriginCreateForm({
+	zoneId,
+	onClose,
+	onCreated,
+}: {
+	zoneId: string;
+	onClose: () => void;
+	onCreated: (result: CfOriginCertificateCreated) => Promise<void>;
+}) {
+	const { t } = useLocale();
+	const [hostnames, setHostnames] = useState("");
+	const [validity, setValidity] = useState("5475");
+	const [keyType, setKeyType] = useState<"rsa" | "ecc">("rsa");
+	const [install, setInstall] = useState(true);
+	const [error, setError] = useState("");
+	const [serverError, setServerError] = useState("");
+	const [submitting, setSubmitting] = useState(false);
+
+	const dirty = hostnames.trim() !== "" || validity !== "5475" || keyType !== "rsa" || !install;
+
+	const submit = async (e: React.FormEvent) => {
+		e.preventDefault();
+		const names = hostnames
+			.split("\n")
+			.map((s) => s.trim())
+			.filter(Boolean);
+		if (!names.length) {
+			setError(t("validationRequired"));
+			return;
+		}
+		setError("");
+		setSubmitting(true);
+		setServerError("");
+		try {
+			const result = await api.cfCreateOriginCertificate(zoneId, {
+				hostnames: names,
+				validity_days: Number(validity),
+				key_type: keyType,
+				install,
+			});
+			await onCreated(result);
+		} catch (err) {
+			setServerError(cfErrorText(err, t));
+			setSubmitting(false);
+		}
+	};
+
+	return (
+		<Modal
+			title={
+				<span className="flex items-center gap-2">
+					<IconCertificate size={18} stroke={1.5} className="shrink-0 text-icon" />
+					{t("cfOriginCreate")}
+				</span>
+			}
+			onClose={onClose}
+			dirty={dirty && !submitting}
+		>
+			<form onSubmit={submit} noValidate className="flex min-h-0 flex-col">
+				<DialogPanel className="flex flex-col gap-[18px]">
+					{serverError && (
+						<Alert>
+							{t("serverError")}: {serverError}
+						</Alert>
+					)}
+					<Field invalid={Boolean(error)}>
+						<FieldLabel>
+							{t("cfOriginHostnames")}
+							<RequiredMark />
+						</FieldLabel>
+						<Textarea
+							rows={4}
+							dir="ltr"
+							value={hostnames}
+							onChange={(e) => setHostnames(e.target.value)}
+						/>
+						<FieldDescription>{t("cfOriginHostnamesHint")}</FieldDescription>
+						{error && <DnsFormError>{error}</DnsFormError>}
+					</Field>
+					<div className="flex flex-wrap gap-3">
+						<div className="min-w-0" style={{ flex: "1 1 0" }}>
+							<Field>
+								<FieldLabel>{t("cfOriginValidity")}</FieldLabel>
+								<SelectField
+									value={validity}
+									onChange={setValidity}
+									ariaLabel={t("cfOriginValidity")}
+									options={ORIGIN_VALIDITY_DAYS.map((d) => ({
+										value: String(d),
+										label: `${d} ${t("cfOriginDays")}`,
+									}))}
+								/>
+							</Field>
+						</div>
+						<div className="min-w-0" style={{ flex: "1 1 0" }}>
+							<Field>
+								<FieldLabel>{t("cfOriginKeyType")}</FieldLabel>
+								<SelectField
+									value={keyType}
+									onChange={(v) => setKeyType(v === "ecc" ? "ecc" : "rsa")}
+									ariaLabel={t("cfOriginKeyType")}
+									options={[
+										{ value: "rsa", label: "RSA" },
+										{ value: "ecc", label: "ECC" },
+									]}
+								/>
+							</Field>
+						</div>
+					</div>
+					<Field>
+						<div className="flex w-full items-center justify-between gap-3 py-1.5">
+							<div className="min-w-0">
+								<FieldLabel>{t("cfOriginInstall")}</FieldLabel>
+								<FieldDescription>{t("cfOriginInstallDesc")}</FieldDescription>
+							</div>
+							<Switch checked={install} onChange={setInstall} />
+						</div>
+					</Field>
+				</DialogPanel>
+				<DialogFooter>
+					<Button onClick={onClose} disabled={submitting}>
+						{t("cancel")}
+					</Button>
+					<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
+						{submitting ? t("loading") : t("create")}
+					</Button>
+				</DialogFooter>
+			</form>
+		</Modal>
+	);
+}
+
+/** One-time PEM display for a certificate created without install:
+    the private key exists only in this response, so the dialog warns
+    before anything else and offers a copy button per block. */
+function OriginKeyDialog({ result, onClose }: { result: CfOriginCertificateCreated; onClose: () => void }) {
+	const { t } = useLocale();
+	return (
+		<Modal
+			wide
+			title={
+				<span className="flex items-center gap-2">
+					<IconCertificate size={18} stroke={1.5} className="shrink-0 text-icon" />
+					{t("cfOriginKeyOnceTitle")}
+				</span>
+			}
+			onClose={onClose}
+		>
+			<DialogPanel className="flex flex-col gap-[18px]">
+				<Alert>
+					<span className="flex items-start gap-2">
+						<IconAlertTriangle size={16} stroke={1.5} className="mt-0.5 shrink-0" />
+						{t("cfOriginKeyOnceWarning")}
+					</span>
+				</Alert>
+				{result.hostnames.length > 0 && (
+					<div dir="ltr" className="text-start font-mono text-[13px] text-muted-foreground">
+						{result.hostnames.join(", ")}
+					</div>
+				)}
+				<Field>
+					<div className="flex items-center justify-between gap-3">
+						<FieldLabel>{t("cfOriginCertPem")}</FieldLabel>
+						<CopyButton text={result.cert_pem ?? ""} label={t("cfOriginCertPem")} />
+					</div>
+					<Textarea rows={6} dir="ltr" readOnly value={result.cert_pem ?? ""} />
+				</Field>
+				<Field>
+					<div className="flex items-center justify-between gap-3">
+						<FieldLabel>{t("cfOriginKeyPem")}</FieldLabel>
+						<CopyButton text={result.key_pem ?? ""} label={t("cfOriginKeyPem")} />
+					</div>
+					<Textarea rows={6} dir="ltr" readOnly value={result.key_pem ?? ""} />
+				</Field>
+			</DialogPanel>
+			<DialogFooter>
+				<Button variant="primary" onClick={onClose}>
+					{t("cfOriginKeyOnceClose")}
+				</Button>
+			</DialogFooter>
+		</Modal>
+	);
+}
+
 /* ================= Page ================= */
 
 export function CloudflarePage() {
@@ -1138,6 +1661,15 @@ export function CloudflarePage() {
 												</span>
 											),
 										},
+										{
+											value: "origin",
+											label: (
+												<span className="flex items-center gap-1.5">
+													<CfIcon name="product-ssl" size={16} />
+													{t("cfTabOrigin")}
+												</span>
+											),
+										},
 									]}
 								/>
 							</span>
@@ -1145,6 +1677,7 @@ export function CloudflarePage() {
 						{zoneId && tab === "dns" && <DnsTab key={`dns-${zoneId}`} zoneId={zoneId} />}
 						{zoneId && tab === "settings" && <ZoneSettingsTab key={`set-${zoneId}`} zoneId={zoneId} />}
 						{zoneId && tab === "cache" && <CacheTab key={`cache-${zoneId}`} zoneId={zoneId} />}
+						{zoneId && tab === "origin" && <OriginTab key={`origin-${zoneId}`} zoneId={zoneId} />}
 					</>
 				)}
 			</div>

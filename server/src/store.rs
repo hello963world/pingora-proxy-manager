@@ -905,6 +905,40 @@ impl Store {
         Ok(out)
     }
 
+    /// Count audit entries with one action since a unix timestamp
+    /// (security checks: failed 2FA logins in the last 24h).
+    pub fn audit_action_count_since(&self, action: &str, since: i64) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = ?1 AND created_at >= ?2",
+            params![action, since],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// (total, 5xx) request-log counts since a unix timestamp
+    /// (security checks: 24h error rate).
+    pub fn request_logs_window_stats(&self, since: i64) -> Result<(i64, i64), String> {
+        let conn = self.conn.lock().unwrap();
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM request_logs WHERE created_at >= ?1",
+                params![since],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let s5xx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM request_logs
+                 WHERE created_at >= ?1 AND status >= 500 AND status <= 599",
+                params![since],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok((total, s5xx))
+    }
+
     // ---- request logs (data-plane traffic, see reqlog.rs) ----
 
     /// Batch-insert captured requests in one transaction. Called only

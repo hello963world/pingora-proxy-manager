@@ -482,22 +482,40 @@ pub async fn perf_runs_h(
     Ok(Json(json!(runs)))
 }
 
-/// Clear the panel's in-memory data caches. The certificate cache is
-/// intentionally absent: it lives in the Pingora TLS callback with no
-/// control-plane handle and self-invalidates on file mtime change.
-pub async fn cache_clear_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
+/// Clear the panel's in-memory data caches and instruct the caller's
+/// browser to drop its HTTP cache for this origin
+/// (`Clear-Site-Data: "cache"` — cache only, never storage/cookies,
+/// so language, theme and the auth token survive). Browsers honor
+/// the header on secure contexts (the HTTPS panel domain); on plain
+/// HTTP it is ignored and the client's reload still refetches the
+/// no-cache index. The certificate cache is intentionally absent:
+/// it lives in the Pingora TLS callback with no control-plane handle
+/// and self-invalidates on file mtime change.
+pub async fn cache_clear_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<(axum::http::HeaderMap, Json<Value>), (StatusCode, Json<Value>)> {
     require_admin(&auth)?;
     crate::cloudflare::clear_zones_cache();
     crate::errpage::clear_proxied_cache();
     crate::proxy::clear_dns_cache();
     st.store.audit(auth.id, "cache_clear", "cache", 0);
-    Ok(Json(json!({
-        "cleared": [
-            "cloudflare_zones",
-            "cloudflare_proxied_hostnames",
-            "upstream_dns",
-        ]
-    })))
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::HeaderName::from_static("clear-site-data"),
+        axum::http::HeaderValue::from_static("\"cache\""),
+    );
+    Ok((
+        headers,
+        Json(json!({
+            "cleared": [
+                "cloudflare_zones",
+                "cloudflare_proxied_hostnames",
+                "upstream_dns",
+                "browser_cache",
+            ]
+        })),
+    ))
 }
 
 #[cfg(test)]

@@ -12,8 +12,9 @@
 //!
 //! Every handler here is admin-only (see api.rs `require_admin`).
 
-use crate::api::{bad, err, require_admin, ApiResult, AuthUser};
-use crate::store::Store;
+use crate::api::{bad, err, prepare, require_admin, write_cert_files, ApiResult, AuthUser};
+use crate::store::{Kind, Store};
+use crate::validate;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -676,6 +677,223 @@ pub async fn cache_settings_patch_h(
     Ok(Json(cache_settings_json(&token, &zid).await))
 }
 
+// ---------- Origin CA certificates ----------
+//
+// Cloudflare Origin CA issues certificates that only Cloudflare's
+// edge trusts — exactly right for the origin leg behind the CDN.
+// The keypair and CSR are generated locally (rcgen); the private
+// key never leaves this server except in the one create response
+// when the operator chooses not to install it into the panel.
+// Token permission required: Zone -> SSL and Certificates -> Edit
+// (Read for listing). A permission rejection surfaces through the
+// usual 502 `cloudflare: <message>` mapping.
+
+const ORIGIN_VALIDITY_DAYS: [i64; 7] = [7, 30, 90, 365, 730, 1095, 5475];
+
+fn map_origin_cert(c: &Value) -> Value {
+    json!({
+        "id": c["id"].clone(),
+        "hostnames": c["hostnames"].clone(),
+        "expires_on": c["expires_on"].clone(),
+        "request_type": c["request_type"].clone(),
+    })
+}
+
+/// Generate a fresh keypair and a CSR covering `hostnames`.
+/// `key_type` is "rsa" (2048-bit) or "ecc" (P-256), matching
+/// Cloudflare's origin-rsa / origin-ecc request types.
+/// Returns (csr_pem, key_pem). The key is returned to the caller
+/// only; it is never logged or stored by this function.
+pub(crate) fn generate_csr(
+    hostnames: &[String],
+    key_type: &str,
+) -> Result<(String, String), String> {
+    let key_pair = match key_type {
+        "rsa" => rcgen::KeyPair::generate_rsa_for(
+            &rcgen::PKCS_RSA_SHA256,
+            rcgen::RsaKeySize::_2048,
+        ),
+        "ecc" => rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256),
+        _ => return Err("invalid_key_type".to_string()),
+    }
+    .map_err(|e| format!("key generation failed: {e}"))?;
+    let mut params = rcgen::CertificateParams::new(hostnames.to_vec())
+        .map_err(|e| format!("csr parameters rejected: {e}"))?;
+    if let Some(first) = hostnames.first() {
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, first.clone());
+    }
+    let csr = params
+        .serialize_request(&key_pair)
+        .map_err(|e| format!("csr signing failed: {e}"))?;
+    let csr_pem = csr.pem().map_err(|e| format!("csr encoding failed: {e}"))?;
+    Ok((csr_pem, key_pair.serialize_pem()))
+}
+
+pub async fn origin_certs_list_h(
+    State(st): State<Arc<crate::api::AppState>>,
+    auth: AuthUser,
+    Path(zid): Path<String>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let token = token_or_400(&st.store)?;
+    let result = cf_result(
+        &token,
+        reqwest::Method::GET,
+        &format!("/certificates?zone_id={zid}"),
+        None,
+    )
+    .await?;
+    let certs: Vec<Value> = result
+        .as_array()
+        .map(|items| items.iter().map(map_origin_cert).collect())
+        .unwrap_or_default();
+    Ok(Json(json!(certs)))
+}
+
+pub async fn origin_certs_create_h(
+    State(st): State<Arc<crate::api::AppState>>,
+    auth: AuthUser,
+    Path(zid): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let token = token_or_400(&st.store)?;
+
+    let hostnames: Vec<String> = body["hostnames"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|h| h.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if hostnames.is_empty() || hostnames.len() > 100 {
+        return Err(bad("hostnames_required"));
+    }
+    for hostname in &hostnames {
+        validate::domain_name(hostname).map_err(|_| bad("invalid_hostname"))?;
+    }
+    let validity_days = body["validity_days"].as_i64().unwrap_or(5475);
+    if !ORIGIN_VALIDITY_DAYS.contains(&validity_days) {
+        return Err(bad("invalid_validity_days"));
+    }
+    let key_type = body["key_type"].as_str().unwrap_or("rsa").to_string();
+    if !["rsa", "ecc"].contains(&key_type.as_str()) {
+        return Err(bad("invalid_key_type"));
+    }
+    let install = body["install"].as_bool().unwrap_or(false);
+    let request_type = if key_type == "ecc" {
+        "origin-ecc"
+    } else {
+        "origin-rsa"
+    };
+
+    // RSA key generation is CPU work; keep it off the async workers.
+    let csr_hostnames = hostnames.clone();
+    let csr_key_type = key_type.clone();
+    let (csr_pem, key_pem) =
+        tokio::task::spawn_blocking(move || generate_csr(&csr_hostnames, &csr_key_type))
+            .await
+            .map_err(|e| bad(&format!("key generation task failed: {e}")))?
+            .map_err(|e| bad(&e))?;
+
+    let created = cf_result(
+        &token,
+        reqwest::Method::POST,
+        "/certificates",
+        Some(json!({
+            "hostnames": hostnames,
+            "requested_validity": validity_days,
+            "request_type": request_type,
+            "csr": csr_pem,
+        })),
+    )
+    .await?;
+    let _ = zid; // hostnames scope the certificate; zone id is the panel's context
+    let cert_pem = created["certificate"].as_str().unwrap_or("").to_string();
+    let mut out = map_origin_cert(&created);
+    out["hostnames"] = json!(hostnames);
+
+    if install {
+        // Same validation path as a custom-certificate upload:
+        // prepare() validates domains/provider and derives
+        // expires_at from the PEM; write_cert_files() verifies the
+        // key matches the leaf and writes the key mode 0600.
+        let doc_body = json!({
+            "domain_names": hostnames,
+            "provider": "custom",
+            "cert_pem": cert_pem,
+            "key_pem": key_pem,
+            "auto_renew": false,
+        });
+        let installed = (|| -> Result<i64, String> {
+            let doc = prepare(Kind::Certificates, doc_body.clone(), None, false)?;
+            let enabled = doc["enabled"].as_bool().unwrap_or(true);
+            let id = st.store.insert(Kind::Certificates, &doc, enabled)?;
+            st.store.patch_id(Kind::Certificates, id)?;
+            write_cert_files(&st, id, &doc_body)?;
+            st.store.write_snapshot()?;
+            Ok(id)
+        })();
+        match installed {
+            Ok(certificate_id) => {
+                st.store.audit(
+                    auth.id,
+                    "cloudflare_origin_cert_create",
+                    "cloudflare",
+                    certificate_id,
+                );
+                st.store.audit(auth.id, "create", "certificates", certificate_id);
+                out["certificate_id"] = json!(certificate_id);
+                out["installed"] = json!(true);
+                return Ok(Json(out));
+            }
+            Err(e) => {
+                // The certificate exists at Cloudflare and this is
+                // the only copy of its key: hand both back instead
+                // of losing them to an install failure.
+                st.store
+                    .audit(auth.id, "cloudflare_origin_cert_create", "cloudflare", 0);
+                out["installed"] = json!(false);
+                out["install_error"] = json!(e);
+                out["cert_pem"] = json!(cert_pem);
+                out["key_pem"] = json!(key_pem);
+                return Ok(Json(out));
+            }
+        }
+    }
+
+    st.store
+        .audit(auth.id, "cloudflare_origin_cert_create", "cloudflare", 0);
+    out["installed"] = json!(false);
+    out["cert_pem"] = json!(cert_pem);
+    out["key_pem"] = json!(key_pem);
+    Ok(Json(out))
+}
+
+pub async fn origin_certs_delete_h(
+    State(st): State<Arc<crate::api::AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let token = token_or_400(&st.store)?;
+    cf_result(
+        &token,
+        reqwest::Method::DELETE,
+        &format!("/certificates/{id}"),
+        None,
+    )
+    .await?;
+    st.store
+        .audit(auth.id, "cloudflare_origin_cert_revoke", "cloudflare", 0);
+    Ok(Json(json!({ "ok": true })))
+}
+
 // ---------- tests ----------
 
 #[cfg(test)]
@@ -798,6 +1016,46 @@ mod tests {
     fn mask_shows_only_last_four() {
         assert_eq!(mask_token("cf-token-abcdef1234"), "••••1234");
         assert_eq!(mask_token("ab"), "••••ab");
+    }
+
+    #[test]
+    fn origin_csr_rsa_and_ecc_parse_with_hostnames() {
+        use pingora::tls::x509::X509Req;
+        let hostnames = vec![
+            "example.com".to_string(),
+            "*.example.com".to_string(),
+            "www.example.com".to_string(),
+        ];
+        for key_type in ["rsa", "ecc"] {
+            let (csr_pem, key_pem) = generate_csr(&hostnames, key_type).unwrap();
+            assert!(csr_pem.contains("BEGIN CERTIFICATE REQUEST"), "{key_type}");
+            assert!(key_pem.contains("PRIVATE KEY"), "{key_type}");
+            // Parseable by the same X.509 stack the data plane uses,
+            // self-signature verifies against the CSR's public key,
+            // and the key matches that public key.
+            let req = X509Req::from_pem(csr_pem.as_bytes()).unwrap();
+            let pubkey = req.public_key().unwrap();
+            assert_eq!(req.verify(&pubkey).unwrap(), true, "{key_type}");
+            let pkey =
+                pingora::tls::pkey::PKey::private_key_from_pem(key_pem.as_bytes()).unwrap();
+            assert_eq!(
+                pubkey.public_key_to_der().unwrap(),
+                pkey.public_key_to_der().unwrap(),
+                "{key_type}"
+            );
+            // SAN extension carries every requested hostname. The
+            // DER of the extension is checked as bytes: each DNS
+            // name appears verbatim in the CSR.
+            let der = req.to_der().unwrap();
+            for hostname in &hostnames {
+                assert!(
+                    der.windows(hostname.len())
+                        .any(|w| w == hostname.as_bytes()),
+                    "{key_type} CSR missing SAN {hostname}"
+                );
+            }
+        }
+        assert!(generate_csr(&hostnames, "dsa").is_err());
     }
 
     #[test]

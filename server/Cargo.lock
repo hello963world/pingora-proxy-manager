@@ -2464,6 +2464,7 @@ dependencies = [
  "log",
  "pingora",
  "qrcode",
+ "rcgen",
  "reqwest",
  "rusqlite",
  "rustls",
