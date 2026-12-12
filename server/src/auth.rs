@@ -13,6 +13,15 @@ pub struct Claims {
     pub sub: i64,
     pub email: String,
     pub exp: i64,
+    /// Issued-at (unix seconds). Defaulted so pre-hardening tokens
+    /// still parse; they are then judged by `ver` alone.
+    #[serde(default)]
+    pub iat: i64,
+    /// Per-user session-token version. Bumped on password
+    /// change/reset (see stepup::revoke_sessions); tokens carrying an
+    /// older version are rejected by the auth extractor.
+    #[serde(default)]
+    pub ver: i64,
 }
 
 pub fn hash_password(plain: &str) -> Result<String, String> {
@@ -30,11 +39,19 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn issue_token(secret: &str, user_id: i64, email: &str) -> Result<String, String> {
+pub fn issue_token(
+    secret: &str,
+    user_id: i64,
+    email: &str,
+    version: i64,
+) -> Result<String, String> {
+    let now = now_unix();
     let claims = Claims {
         sub: user_id,
         email: email.to_string(),
-        exp: now_unix() + TOKEN_TTL_SECS,
+        exp: now + TOKEN_TTL_SECS,
+        iat: now,
+        ver: version,
     };
     // jsonwebtoken 12: key constructors are fallible (return Result).
     let key = EncodingKey::from_secret(secret.as_bytes()).map_err(|e| e.to_string())?;
@@ -113,7 +130,7 @@ mod tests {
         assert_eq!(claims.purpose, CHALLENGE_PURPOSE);
         // A challenge is not a session token and vice versa.
         assert!(verify_token(secret, &ch).is_err());
-        let session = issue_token(secret, 7, "a@b.com").unwrap();
+        let session = issue_token(secret, 7, "a@b.com", 0).unwrap();
         assert!(verify_challenge(secret, &session).is_err());
         assert!(verify_challenge("other-secret", &ch).is_err());
         assert!(verify_challenge(secret, "not-a-token").is_err());
@@ -122,10 +139,12 @@ mod tests {
     #[test]
     fn jwt_roundtrip() {
         let secret = "test-secret-36-bytes-0123456789abcdef";
-        let tok = issue_token(secret, 3, "a@b.com").unwrap();
+        let tok = issue_token(secret, 3, "a@b.com", 2).unwrap();
         let claims = verify_token(secret, &tok).unwrap();
         assert_eq!(claims.sub, 3);
         assert_eq!(claims.email, "a@b.com");
+        assert_eq!(claims.ver, 2);
+        assert!(claims.iat > 0);
         assert!(verify_token("other-secret", &tok).is_err());
         assert!(verify_token(secret, "not-a-token").is_err());
     }

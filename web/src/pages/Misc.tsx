@@ -1,5 +1,6 @@
 import {
 	IconActivity,
+	IconBan,
 	IconAlertTriangle,
 	IconArrowsExchange,
 	IconCalendar,
@@ -7,11 +8,15 @@ import {
 	IconClock,
 	IconFileText,
 	IconFlame,
+	IconGauge,
 	IconHistory,
 	IconLanguage,
 	IconList,
+	IconKey,
 	IconLock,
 	IconNetwork,
+	IconPlus,
+	IconRefresh,
 	IconRoute,
 	IconSearch,
 	IconSettings,
@@ -22,6 +27,7 @@ import {
 } from "@tabler/icons-react";
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { Badge as CossBadge, type BadgeProps } from "@/components/ui/badge";
 import { Frame, FrameDescription, FrameFooter, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
 import {
@@ -33,7 +39,7 @@ import {
 } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { ApiError, api, resource } from "../api/client";
+import { ApiError, api, resource, type DdosStatus, type StepUpStatus } from "../api/client";
 import type {
 	AuditLogEntry,
 	PanelDomain,
@@ -41,6 +47,7 @@ import type {
 	RequestLogEntry,
 	RequestLogStats,
 	SettingsData,
+	User,
 } from "../api/types";
 import { CfIcon } from "../components/CfIcon";
 import { CRUD_PAGE_SIZE } from "../components/CrudPage";
@@ -1034,6 +1041,418 @@ function PanelDomainSection() {
 	);
 }
 
+
+/* ---------- DDoS protection settings ---------- */
+
+const DDOS_DEFAULTS = {
+	ddos_enabled: true,
+	ddos_rate_per_ip_per_minute: 600,
+	ddos_burst_per_ip: 120,
+	ddos_rate_per_host_per_minute: 6000,
+	ddos_max_connections_per_ip: 100,
+	ddos_ban_minutes: 15,
+	ddos_whitelist: ["3.15.4.254"],
+} as const;
+
+type DdosNumericKey =
+	| "ddos_rate_per_ip_per_minute"
+	| "ddos_burst_per_ip"
+	| "ddos_rate_per_host_per_minute"
+	| "ddos_max_connections_per_ip"
+	| "ddos_ban_minutes";
+
+function normalizeDdosSettings(data: SettingsData): SettingsData {
+	return {
+		...DDOS_DEFAULTS,
+		...data,
+		ddos_whitelist: Array.isArray(data.ddos_whitelist)
+			? data.ddos_whitelist.filter((item): item is string => typeof item === "string")
+			: [...DDOS_DEFAULTS.ddos_whitelist],
+	};
+}
+
+function validIpOrCidr(value: string): boolean {
+	const [address, prefix, ...rest] = value.trim().split("/");
+	if (!address || rest.length > 0) return false;
+	if (address.includes(":")) {
+		if (!/^[0-9a-fA-F:.]+$/.test(address)) return false;
+		return prefix === undefined || (/^\d+$/.test(prefix) && Number(prefix) >= 0 && Number(prefix) <= 128);
+	}
+	const octets = address.split(".");
+	if (
+		octets.length !== 4 ||
+		octets.some((octet) => !/^\d+$/.test(octet) || Number(octet) < 0 || Number(octet) > 255)
+	) {
+		return false;
+	}
+	return prefix === undefined || (/^\d+$/.test(prefix) && Number(prefix) >= 0 && Number(prefix) <= 32);
+}
+
+function cleanDdosSettings(data: SettingsData): SettingsData {
+	const whitelist = Array.isArray(data.ddos_whitelist) ? data.ddos_whitelist : [];
+	return {
+		...data,
+		ddos_enabled: Boolean(data.ddos_enabled),
+		ddos_rate_per_ip_per_minute: Number(data.ddos_rate_per_ip_per_minute),
+		ddos_burst_per_ip: Number(data.ddos_burst_per_ip),
+		ddos_rate_per_host_per_minute: Number(data.ddos_rate_per_host_per_minute),
+		ddos_max_connections_per_ip: Number(data.ddos_max_connections_per_ip),
+		ddos_ban_minutes: Number(data.ddos_ban_minutes),
+		ddos_whitelist: [...new Set(whitelist.map((item) => String(item).trim()).filter(Boolean))],
+	};
+}
+
+function validateDdosSettings(
+	data: SettingsData,
+	t: ReturnType<typeof useLocale>["t"],
+): string {
+	const numericKeys: DdosNumericKey[] = [
+		"ddos_rate_per_ip_per_minute",
+		"ddos_burst_per_ip",
+		"ddos_rate_per_host_per_minute",
+		"ddos_max_connections_per_ip",
+		"ddos_ban_minutes",
+	];
+	if (numericKeys.some((key) => !Number.isInteger(Number(data[key])) || Number(data[key]) < 1)) {
+		return t("ddosNumericInvalid");
+	}
+	const whitelist = Array.isArray(data.ddos_whitelist) ? data.ddos_whitelist : [];
+	if (whitelist.some((item) => String(item).trim() && !validIpOrCidr(String(item)))) {
+		return t("ddosWhitelistInvalid");
+	}
+	return "";
+}
+
+function formatDdosTime(value: number | string, lang: Lang): string {
+	const date =
+		typeof value === "number"
+			? new Date(value > 10_000_000_000 ? value : value * 1000)
+			: new Date(value);
+	if (Number.isNaN(date.getTime())) return String(value);
+	return new Intl.DateTimeFormat(localeMeta(lang)?.intl ?? "en-US", {
+		dateStyle: "medium",
+		timeStyle: "short",
+	}).format(date);
+}
+
+function DdosSettingsSection({
+	data,
+	setData,
+	submitting,
+}: {
+	data: SettingsData;
+	setData: React.Dispatch<React.SetStateAction<SettingsData>>;
+	submitting: boolean;
+}) {
+	const { t, lang } = useLocale();
+	const toast = useToast();
+	const [status, setStatus] = useState<DdosStatus | null>(null);
+	const [statusState, setStatusState] = useState<"loading" | "error" | "ready">("loading");
+	const [unbanning, setUnbanning] = useState<string | null>(null);
+	const whitelist = Array.isArray(data.ddos_whitelist)
+		? data.ddos_whitelist.filter((item): item is string => typeof item === "string")
+		: [];
+
+	const loadStatus = useCallback(async () => {
+		setStatusState("loading");
+		try {
+			setStatus(await api.ddosStatus());
+			setStatusState("ready");
+		} catch {
+			setStatusState("error");
+		}
+	}, []);
+
+	useEffect(() => {
+		void loadStatus();
+	}, [loadStatus]);
+
+	const setNumeric = (key: DdosNumericKey, value: string) => {
+		setData((prev) => ({ ...prev, [key]: value === "" ? "" : Number(value) }));
+	};
+
+	const numericRow = (
+		key: DdosNumericKey,
+		title: string,
+		desc: string,
+		icon: ReactNode,
+	) => (
+		<SettingRow
+			title={
+				<span className="flex items-center gap-2">
+					{icon}
+					{title}
+				</span>
+			}
+			desc={desc}
+		>
+			<Input
+				className="w-[132px] tabular-nums"
+				dir="ltr"
+				type="number"
+				min={1}
+				step={1}
+				value={typeof data[key] === "number" || typeof data[key] === "string" ? data[key] : ""}
+				onChange={(event) => setNumeric(key, event.target.value)}
+				aria-label={title}
+			/>
+		</SettingRow>
+	);
+
+	const unban = async (ip: string) => {
+		if (unbanning) return;
+		setUnbanning(ip);
+		try {
+			await api.ddosUnban(ip);
+			toast.push("success", t("ddosUnbanned"));
+			await loadStatus();
+		} catch {
+			toast.push("error", t("serverError"));
+		} finally {
+			setUnbanning(null);
+		}
+	};
+
+	return (
+		<Frame className="xl:col-span-2">
+			<FrameHeader className="flex-row flex-wrap items-center justify-between gap-3">
+				<div>
+					<FrameTitle className="flex items-center gap-2">
+						<IconShieldLock size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("ddosProtection")}
+					</FrameTitle>
+					<FrameDescription>{t("ddosProtectionDesc")}</FrameDescription>
+				</div>
+				<CossBadge variant={data.ddos_enabled ? "success" : "secondary"} className="rounded-full">
+					<span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+					{data.ddos_enabled ? t("enabled") : t("disabled")}
+				</CossBadge>
+			</FrameHeader>
+			<FramePanel>
+				<div className="divide-y divide-border">
+					<SettingRow
+						title={
+							<span className="flex items-center gap-2">
+								<IconShieldLock size={16} stroke={1.5} className="shrink-0 text-icon" />
+								{t("ddosEnabled")}
+							</span>
+						}
+						desc={t("ddosEnabledDesc")}
+					>
+						<Switch
+							checked={Boolean(data.ddos_enabled)}
+							onChange={(checked) => setData((prev) => ({ ...prev, ddos_enabled: checked }))}
+						/>
+					</SettingRow>
+					{numericRow(
+						"ddos_rate_per_ip_per_minute",
+						t("ddosRatePerIp"),
+						t("ddosRatePerIpDesc"),
+						<IconGauge size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					{numericRow(
+						"ddos_burst_per_ip",
+						t("ddosBurstPerIp"),
+						t("ddosBurstPerIpDesc"),
+						<IconActivity size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					{numericRow(
+						"ddos_rate_per_host_per_minute",
+						t("ddosRatePerHost"),
+						t("ddosRatePerHostDesc"),
+						<IconRoute size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					{numericRow(
+						"ddos_max_connections_per_ip",
+						t("ddosMaxConnections"),
+						t("ddosMaxConnectionsDesc"),
+						<IconNetwork size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					{numericRow(
+						"ddos_ban_minutes",
+						t("ddosBanMinutes"),
+						t("ddosBanMinutesDesc"),
+						<IconClock size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					<div className="py-[12px]">
+						<div className="flex items-center gap-2 text-[13.5px] font-medium">
+							<IconCheck size={16} stroke={1.5} className="shrink-0 text-icon" />
+							{t("ddosWhitelist")}
+						</div>
+						<div className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">
+							{t("ddosWhitelistDesc")}
+						</div>
+						<div className="mt-[9px] space-y-[9px]">
+							{whitelist.map((entry, index) => (
+								<div key={index} className="flex items-center gap-[9px]">
+									<Input
+										className="flex-1 tabular-nums"
+										dir="ltr"
+										value={entry}
+										placeholder="203.0.113.10/32"
+										invalid={Boolean(entry.trim()) && !validIpOrCidr(entry)}
+										onChange={(event) =>
+											setData((prev) => ({
+												...prev,
+												ddos_whitelist: whitelist.map((item, i) =>
+													i === index ? event.target.value : item,
+												),
+											}))
+										}
+										aria-label={`${t("ddosWhitelist")} ${index + 1}`}
+									/>
+									<Button
+										type="button"
+										variant="ghost-danger"
+										iconOnly
+										title={t("ddosWhitelistRemove")}
+										aria-label={t("ddosWhitelistRemove")}
+										onClick={() =>
+											setData((prev) => ({
+												...prev,
+												ddos_whitelist: whitelist.filter((_, i) => i !== index),
+											}))
+										}
+									>
+										<IconTrash size={16} stroke={1.5} />
+									</Button>
+								</div>
+							))}
+							<Button
+								type="button"
+								size="sm"
+								onClick={() =>
+									setData((prev) => ({ ...prev, ddos_whitelist: [...whitelist, ""] }))
+								}
+							>
+								<IconPlus size={15} stroke={1.5} />
+								{t("ddosWhitelistAdd")}
+							</Button>
+						</div>
+					</div>
+				</div>
+
+				<div className="mt-[18px] rounded-[9px] border border-border bg-muted/35 p-[12px]">
+					<div className="flex flex-wrap items-center justify-between gap-3">
+						<div className="flex items-center gap-2 text-[13.5px] font-semibold">
+							<IconBan size={16} stroke={1.5} className="shrink-0 text-icon" />
+							{t("ddosActiveBans")}
+						</div>
+						<Button type="button" size="sm" onClick={() => void loadStatus()}>
+							<IconRefresh size={15} stroke={1.5} className={statusState === "loading" ? "animate-spin" : undefined} />
+							{t("ddosRefresh")}
+						</Button>
+					</div>
+					{statusState === "loading" ? (
+						<div className="py-[12px] text-[13px] text-muted-foreground">{t("loading")}</div>
+					) : statusState === "error" || !status ? (
+						<div className="py-[12px] text-[13px] text-muted-foreground">{t("ddosStatusUnavailable")}</div>
+					) : (
+						<div className="mt-[12px] space-y-[18px]">
+							<div className="grid grid-cols-1 gap-[9px] sm:grid-cols-2">
+								<div className="rounded-[9px] border border-border bg-card px-[12px] py-[9px]">
+									<div className="text-[11.5px] text-muted-foreground">{t("ddosRateLimited1h")}</div>
+									<div className="mt-[3px] text-[18px] font-semibold tabular-nums" dir="ltr">
+										{status.counters?.rate_limited_1h ?? 0}
+									</div>
+								</div>
+								<div className="rounded-[9px] border border-border bg-card px-[12px] py-[9px]">
+									<div className="text-[11.5px] text-muted-foreground">{t("ddosBanned1h")}</div>
+									<div className="mt-[3px] text-[18px] font-semibold tabular-nums" dir="ltr">
+										{status.counters?.banned_1h ?? 0}
+									</div>
+								</div>
+							</div>
+
+							{status.active_bans.length === 0 ? (
+								<p className="text-[13px] text-muted-foreground">{t("ddosNoActiveBans")}</p>
+							) : (
+								<div className="overflow-x-auto" data-lenis-prevent>
+									<Table className="table-fixed text-[12.5px]">
+										<colgroup>
+											<col className="w-[24%]" />
+											<col className="w-[27%]" />
+											<col className="w-[31%]" />
+											<col className="w-[18%]" />
+										</colgroup>
+										<TableHeader>
+											<TableRow>
+												<TableHead className="whitespace-normal">{t("clientIp")}</TableHead>
+												<TableHead className="whitespace-normal">{t("ddosBanUntil")}</TableHead>
+												<TableHead className="whitespace-normal">{t("ddosBanReason")}</TableHead>
+												<TableHead className="whitespace-normal">{t("actions")}</TableHead>
+											</TableRow>
+										</TableHeader>
+										<TableBody>
+											{status.active_bans.map((ban) => (
+												<TableRow key={`${ban.ip}-${ban.until}`}>
+													<TableCell className="leading-normal whitespace-normal break-all tabular-nums" dir="ltr">{ban.ip}</TableCell>
+													<TableCell className="leading-normal whitespace-normal tabular-nums">{formatDdosTime(ban.until, lang)}</TableCell>
+													<TableCell className="leading-normal whitespace-normal break-words">{ban.reason}</TableCell>
+													<TableCell>
+														<Button
+															type="button"
+															size="sm"
+															disabled={unbanning === ban.ip}
+															onClick={() => void unban(ban.ip)}
+														>
+															{unbanning === ban.ip ? t("loading") : t("ddosUnban")}
+														</Button>
+													</TableCell>
+												</TableRow>
+											))}
+										</TableBody>
+									</Table>
+								</div>
+							)}
+
+							<div>
+								<div className="mb-[9px] flex items-center gap-2 text-[13.5px] font-semibold">
+									<IconActivity size={16} stroke={1.5} className="shrink-0 text-icon" />
+									{t("ddosRecentEvents")}
+								</div>
+								{status.events.length === 0 ? (
+									<p className="text-[13px] text-muted-foreground">{t("ddosNoEvents")}</p>
+								) : (
+									<div className="overflow-x-auto" data-lenis-prevent>
+										<Table>
+											<TableHeader>
+												<TableRow>
+													<TableHead className="whitespace-normal">{t("time")}</TableHead>
+													<TableHead className="whitespace-normal">{t("clientIp")}</TableHead>
+													<TableHead className="whitespace-normal">{t("domains")}</TableHead>
+													<TableHead className="whitespace-normal">{t("ddosEventKind")}</TableHead>
+													<TableHead className="whitespace-normal">{t("ddosEventCount")}</TableHead>
+												</TableRow>
+											</TableHeader>
+											<TableBody>
+												{status.events.slice(0, 10).map((event, index) => (
+													<TableRow key={`${event.time}-${event.ip}-${event.host}-${index}`}>
+														<TableCell className="leading-normal whitespace-normal tabular-nums">{formatDdosTime(event.time, lang)}</TableCell>
+														<TableCell className="leading-normal whitespace-normal break-all tabular-nums" dir="ltr">{event.ip}</TableCell>
+														<TableCell className="leading-normal whitespace-normal break-all" dir="ltr">{event.host}</TableCell>
+														<TableCell className="leading-normal whitespace-normal break-all" dir="ltr">{event.kind}</TableCell>
+														<TableCell className="leading-normal whitespace-normal tabular-nums" dir="ltr">{event.count}</TableCell>
+													</TableRow>
+												))}
+											</TableBody>
+										</Table>
+									</div>
+								)}
+							</div>
+						</div>
+					)}
+				</div>
+			</FramePanel>
+			<FrameFooter className="flex justify-end">
+				<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
+					{submitting ? t("loading") : t("save")}
+				</Button>
+			</FrameFooter>
+		</Frame>
+	);
+}
+
 export function SettingsPage() {
 	const { t, lang, setLang } = useLocale();
 	const toast = useToast();
@@ -1049,24 +1468,36 @@ export function SettingsPage() {
 	const [state, setState] = useState<"loading" | "error" | "ready">("loading");
 	const [serverError, setServerError] = useState("");
 	const [submitting, setSubmitting] = useState(false);
+	const [me, setMe] = useState<User | null>(null);
+	const [stepUp, setStepUp] = useState<StepUpStatus | null>(null);
 	const load = useCallback(async () => {
 		setState("loading");
 		try {
-			setData(await api.settings());
+			setData(normalizeDdosSettings(await api.settings()));
 			setState("ready");
 		} catch {
 			setState("error");
 		}
+		const [meResult, stepUpResult] = await Promise.allSettled([api.me(), api.stepUpStatus()]);
+		if (meResult.status === "fulfilled") setMe(meResult.value);
+		if (stepUpResult.status === "fulfilled") setStepUp(stepUpResult.value);
 	}, []);
 	useEffect(() => {
 		load();
 	}, [load]);
 	const submit = async (e: React.FormEvent) => {
 		e.preventDefault();
+		const validationError = validateDdosSettings(data, t);
+		if (validationError) {
+			setServerError(validationError);
+			return;
+		}
+		const payload = cleanDdosSettings(data);
+		setData(payload);
 		setSubmitting(true);
 		setServerError("");
 		try {
-			await api.updateSettings(data);
+			setData(normalizeDdosSettings(await api.updateSettings(payload)));
 			toast.push("success", t("saved"));
 		} catch {
 			setServerError(t("serverError"));
@@ -1276,6 +1707,32 @@ export function SettingsPage() {
 											onChange={(e) => setData((p) => ({ ...p, session_timeout_minutes: Number(e.target.value) }))}
 										/>
 									</SettingRow>
+									<SettingRow
+										title={
+											<span className="flex items-center gap-2">
+												<IconKey size={16} stroke={1.5} className="shrink-0 text-icon" />
+												{t("stepUpTitle")}
+											</span>
+										}
+										desc={
+											me && !me.totp_enabled
+												? t("stepUpHintNo2fa")
+												: stepUp?.required
+													? t("stepUpActive")
+													: t("stepUpRequiredHint")
+										}
+									>
+										{me && !me.totp_enabled ? (
+											<Button type="button" size="sm" render={<Link to="/profile" />}>
+												{t("stepUpEnable2fa")}
+											</Button>
+										) : (
+											<CossBadge variant={me?.totp_enabled || stepUp?.required ? "success" : "secondary"} className="rounded-full">
+												<span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+												{me?.totp_enabled || stepUp?.required ? t("enabled") : t("disabled")}
+											</CossBadge>
+										)}
+									</SettingRow>
 								</div>
 							</FramePanel>
 							<FrameFooter className="flex justify-end">
@@ -1284,6 +1741,7 @@ export function SettingsPage() {
 								</Button>
 							</FrameFooter>
 						</Frame>
+						<DdosSettingsSection data={data} setData={setData} submitting={submitting} />
 					</form>
 					{/* Local preferences: kept outside the server-backed form
 					    above — this frame never submits to /api/settings. */}

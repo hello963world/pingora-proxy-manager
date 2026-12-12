@@ -10,6 +10,7 @@ import {
 	IconSettings,
 	IconShieldLock,
 	IconUsers,
+	IconWorld,
 } from "@tabler/icons-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
@@ -45,6 +46,7 @@ import { AppBackground } from "./components/AppBackground";
 import { CfIcon } from "./components/CfIcon";
 import { Button } from "./components/primitives";
 import { NotificationsBell, SearchPalette } from "./components/HeaderExtras";
+import { StepUpModal } from "./components/StepUpModal";
 import { FullPageSpinner, GitHubButton, LangSwitch, PageSpinner, ThemeSwitch } from "./components/ui";
 import { localeMeta, useLocale } from "./context/LocaleContext";
 import { LoginPage, SetupPage } from "./pages/Auth";
@@ -68,6 +70,7 @@ const CloudflarePage = lazy(() => import("./pages/Cloudflare").then((m) => ({ de
 const SecurityPage = lazy(() => import("./pages/Security").then((m) => ({ default: m.SecurityPage })));
 const PerformancePage = lazy(() => import("./pages/Performance").then((m) => ({ default: m.PerformancePage })));
 const AssistantPage = lazy(() => import("./pages/Assistant").then((m) => ({ default: m.AssistantPage })));
+const GeodnsPage = lazy(() => import("./pages/Geodns").then((m) => ({ default: m.GeodnsPage })));
 const AssistantWidget = lazy(() =>
 	import("./components/AssistantWidget").then((m) => ({ default: m.AssistantWidget })),
 );
@@ -158,6 +161,7 @@ function Layout({ children }: { children: ReactNode }) {
 					{children}
 				</Shell>
 			</SidebarProvider>
+			<StepUpModal />
 			<Suspense fallback={null}>
 				<AssistantWidget isAdmin={me?.roles?.includes("admin") ?? false} />
 			</Suspense>
@@ -211,6 +215,11 @@ function Shell({
 				{ to: "/hosts/redirection", icon: <IconArrowsExchange size={16} />, label: t("redirectionHosts") },
 				{ to: "/hosts/404", icon: <IconFileText size={16} />, label: t("deadHosts") },
 				{ to: "/hosts/streams", icon: <CfIcon name="transmission-lte" size={16} />, label: t("streams") },
+				{
+					to: "/geodns",
+					icon: <IconWorld size={16} stroke={1.5} className="text-icon" />,
+					label: t("geoDns"),
+				},
 			],
 		},
 		{
@@ -400,6 +409,7 @@ export default function App() {
 					<Route path="/performance" element={<PerformancePage />} />
 					<Route path="/cloudflare" element={<CloudflarePage />} />
 					<Route path="/assistant" element={<AssistantPage />} />
+					<Route path="/geodns" element={<GeodnsPage />} />
 					<Route path="/profile" element={<ProfilePage />} />
 					<Route path="*" element={<NotFoundPage />} />
 				</Routes>

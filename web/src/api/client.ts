@@ -7,6 +7,7 @@ export const setToken = (t: string | null) => {
 	else localStorage.removeItem(TOKEN_KEY);
 	// The gate in App re-checks the setup/auth state only on this explicit
 	// auth change (login / setup / logout / 401) — never on navigation.
+	if (!t) resolveStepUp(false);
 	if (prev !== t) window.dispatchEvent(new Event("ppm:auth-changed"));
 };
 
@@ -20,7 +21,51 @@ export class ApiError extends Error {
 	}
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+/* ---------- OTP step-up gate ----------
+   Sensitive calls can answer 403 { error: "step_up_required" } when
+   the admin has TOTP enabled and no fresh step-up window is active.
+   The first such call opens the global StepUpModal; concurrent calls
+   queue behind the same promise instead of stacking modals. A
+   successful verification retries each original request exactly once;
+   cancelling surfaces the original 403 to every queued caller. */
+type StepUpListener = (open: boolean) => void;
+const stepUpListeners = new Set<StepUpListener>();
+let stepUpOpen = false;
+let stepUpPromise: Promise<boolean> | null = null;
+let stepUpResolve: ((ok: boolean) => void) | null = null;
+
+function setStepUpOpen(open: boolean) {
+	stepUpOpen = open;
+	for (const listener of stepUpListeners) listener(open);
+}
+
+export function subscribeStepUp(listener: StepUpListener): () => void {
+	stepUpListeners.add(listener);
+	listener(stepUpOpen);
+	return () => {
+		stepUpListeners.delete(listener);
+	};
+}
+
+export function resolveStepUp(ok: boolean) {
+	const resolve = stepUpResolve;
+	stepUpResolve = null;
+	stepUpPromise = null;
+	setStepUpOpen(false);
+	resolve?.(ok);
+}
+
+function requestStepUp(): Promise<boolean> {
+	if (!stepUpPromise) {
+		stepUpPromise = new Promise<boolean>((resolve) => {
+			stepUpResolve = resolve;
+		});
+		setStepUpOpen(true);
+	}
+	return stepUpPromise;
+}
+
+async function requestOnce<T>(path: string, options: RequestInit = {}): Promise<T> {
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
 		...((options.headers as Record<string, string>) || {}),
@@ -56,6 +101,23 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 		throw new ApiError(res.status, msg, data);
 	}
 	return data as T;
+}
+
+async function request<T>(path: string, options: RequestInit = {}, retried = false): Promise<T> {
+	try {
+		return await requestOnce<T>(path, options);
+	} catch (err) {
+		const needsStepUp =
+			err instanceof ApiError &&
+			err.status === 403 &&
+			err.message === "step_up_required" &&
+			path !== "/auth/step-up" &&
+			!retried;
+		if (!needsStepUp) throw err;
+		const verified = await requestStepUp();
+		if (!verified) throw err;
+		return request<T>(path, options, true);
+	}
 }
 
 export interface Resource<T> {
@@ -234,21 +296,41 @@ export const api = {
 	me: () => request<import("./types").User>("/auth/me"),
 	updateProfile: (body: { name: string; email: string }) =>
 		request<import("./types").User>("/auth/profile", { method: "PUT", body: JSON.stringify(body) }),
-	changePassword: (current_password: string, new_password: string) =>
-		request<unknown>("/auth/password", {
+	/* Password/2FA changes revoke all previous sessions server-side and
+	   return a fresh token for this one — adopt it or we log ourselves out. */
+	changePassword: async (current_password: string, new_password: string) => {
+		const r = await request<{ token?: string }>("/auth/password", {
 			method: "PUT",
 			body: JSON.stringify({ current_password, new_password }),
-		}),
+		});
+		if (r?.token) setToken(r.token);
+		return r;
+	},
 	setup2fa: () => request<TwoFactorSetup>("/auth/2fa/setup", { method: "POST" }),
-	enable2fa: (code: string) =>
-		request<{ recovery_codes: string[] }>("/auth/2fa/enable", { method: "POST", body: JSON.stringify({ code }) }),
-	disable2fa: (code: string) =>
-		request<unknown>("/auth/2fa/disable", { method: "POST", body: JSON.stringify({ code }) }),
-	regenerateRecoveryCodes: (code: string) =>
-		request<{ recovery_codes: string[] }>("/auth/2fa/recovery/regenerate", {
+	enable2fa: async (code: string) => {
+		const r = await request<{ recovery_codes: string[]; token?: string }>("/auth/2fa/enable", {
 			method: "POST",
 			body: JSON.stringify({ code }),
-		}),
+		});
+		if (r?.token) setToken(r.token);
+		return r;
+	},
+	disable2fa: async (code: string) => {
+		const r = await request<{ token?: string }>("/auth/2fa/disable", {
+			method: "POST",
+			body: JSON.stringify({ code }),
+		});
+		if (r?.token) setToken(r.token);
+		return r;
+	},
+	regenerateRecoveryCodes: async (code: string) => {
+		const r = await request<{ recovery_codes: string[]; token?: string }>("/auth/2fa/recovery/regenerate", {
+			method: "POST",
+			body: JSON.stringify({ code }),
+		});
+		if (r?.token) setToken(r.token);
+		return r;
+	},
 	dashboard: () => request<import("./types").DashboardData>("/dashboard"),
 	getSystem: () => request<import("./types").SystemInfo>("/system"),
 	getSystemHistory: async (minutes: number): Promise<import("./types").SystemHistory> => {
@@ -259,6 +341,12 @@ export const api = {
 		normalizeSecurityChecks(await request<unknown>("/security/checks")),
 	geoipStatus: () => request<GeoIpStatus>("/geoip/status"),
 	geoipUpdate: () => request<GeoIpStatus>("/geoip/update", { method: "POST" }),
+	ddosStatus: () => request<DdosStatus>("/ddos/status"),
+	ddosUnban: (ip: string) =>
+		request<{ ok: boolean }>("/ddos/unban", { method: "POST", body: JSON.stringify({ ip }) }),
+	stepUpStatus: () => request<StepUpStatus>("/auth/step-up"),
+	stepUp: (code: string) =>
+		request<StepUpResult>("/auth/step-up", { method: "POST", body: JSON.stringify({ code }) }),
 	perfTest: (body: PerfTestInput) =>
 		request<PerfTestResult>("/perf/test", { method: "POST", body: JSON.stringify(body) }),
 	perfRuns: (limit = 20) => request<PerfRun[]>(`/perf/runs?limit=${limit}`),
@@ -522,6 +610,42 @@ export interface AiChatReply {
 	reply: string;
 	pending_actions: AiPendingAction[];
 	navigate_to?: string;
+}
+
+/* ---------- DDoS protection + OTP step-up ---------- */
+
+export interface DdosBan {
+	ip: string;
+	until: number | string;
+	reason: string;
+}
+
+export interface DdosEvent {
+	time: number | string;
+	ip: string;
+	host: string;
+	kind: string;
+	count: number;
+}
+
+export interface DdosStatus {
+	enabled: boolean;
+	active_bans: DdosBan[];
+	events: DdosEvent[];
+	counters: {
+		rate_limited_1h: number;
+		banned_1h: number;
+	};
+}
+
+export interface StepUpStatus {
+	required: boolean;
+	active_until: number | string | null;
+}
+
+export interface StepUpResult {
+	ok: boolean;
+	expires_at: number | string;
 }
 
 /* ---------- GeoIP database ---------- */

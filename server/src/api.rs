@@ -12,31 +12,43 @@ use crate::store::{write_file_0600, Kind, Store};
 use crate::totp;
 use crate::validate;
 use axum::{
-    extract::{ConnectInfo, FromRequestParts, Path, Query, State},
-    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode, Uri},
+    body::{to_bytes, Body},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State},
+    http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub struct AppState {
     pub store: Arc<Store>,
     pub jwt_secret: String,
     pub login_limiter: LoginLimiter,
     pub totp_limiter: TotpLimiter,
+    pub step_up: crate::stepup::StepUpState,
 }
 
 // ---------- login rate limiting (SECURITY-REVIEW #8) ----------
 
-/// In-memory failed-login limiter, keyed by client IP + email.
-/// Policy (3-6-9 numbers): failures are counted in a 6-minute window;
-/// the 9th failure locks the key for 9 minutes (HTTP 429).
+/// In-memory failed-login limiter, keyed by client IP + email, plus a
+/// coarser per-IP counter across accounts (credential stuffing rotates
+/// emails, so the per-account key alone never trips).
+/// Policy (3-6-9 numbers): per account, failures are counted in a
+/// 6-minute window and the 9th locks the key for 9 minutes (HTTP
+/// 429); per IP, 27 failures across accounts in 9 minutes ban the IP
+/// from the login endpoint for 27 minutes. Loopback, the owner's IP
+/// and DDoS-whitelisted IPs are never IP-banned (the per-account lock
+/// still applies to them). Failed attempts also earn a progressive
+/// response delay (see `failure_delay`).
 pub struct LoginLimiter {
     attempts: Mutex<HashMap<String, LoginAttempt>>,
+    ip_attempts: Mutex<HashMap<String, LoginAttempt>>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,10 +62,14 @@ impl LoginLimiter {
     const MAX_FAILURES: u32 = 9;
     const WINDOW_SECS: i64 = 6 * 60;
     const LOCK_SECS: i64 = 9 * 60;
+    const IP_MAX_FAILURES: u32 = 27;
+    const IP_WINDOW_SECS: i64 = 9 * 60;
+    const IP_BAN_SECS: i64 = 27 * 60;
 
     pub fn new() -> Self {
         LoginLimiter {
             attempts: Mutex::new(HashMap::new()),
+            ip_attempts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -66,30 +82,122 @@ impl LoginLimiter {
             .unwrap_or(false)
     }
 
-    pub fn record_failure(&self, key: &str, now: i64) {
-        let mut map = self.attempts.lock().unwrap();
+    /// Record one failure; returns the in-window failure count (the
+    /// caller turns it into a progressive response delay).
+    pub fn record_failure(&self, key: &str, now: i64) -> u32 {
+        Self::bump(
+            &self.attempts,
+            key,
+            now,
+            Self::WINDOW_SECS,
+            Self::MAX_FAILURES,
+            Self::LOCK_SECS,
+        )
+    }
+
+    pub fn record_success(&self, key: &str) {
+        self.attempts.lock().unwrap().remove(key);
+    }
+
+    /// Per-IP ban across accounts. `exempt` (loopback / owner /
+    /// whitelisted) IPs are never banned and never counted.
+    pub fn is_ip_banned(&self, ip: IpAddr, exempt: bool, now: i64) -> bool {
+        if exempt {
+            return false;
+        }
+        self.ip_attempts
+            .lock()
+            .unwrap()
+            .get(&ip.to_string())
+            .map(|a| a.locked_until > now)
+            .unwrap_or(false)
+    }
+
+    pub fn record_ip_failure(&self, ip: IpAddr, exempt: bool, now: i64) {
+        if exempt {
+            return;
+        }
+        Self::bump(
+            &self.ip_attempts,
+            &ip.to_string(),
+            now,
+            Self::IP_WINDOW_SECS,
+            Self::IP_MAX_FAILURES,
+            Self::IP_BAN_SECS,
+        );
+    }
+
+    fn bump(
+        map: &Mutex<HashMap<String, LoginAttempt>>,
+        key: &str,
+        now: i64,
+        window_secs: i64,
+        max_failures: u32,
+        lock_secs: i64,
+    ) -> u32 {
+        let mut map = map.lock().unwrap();
+        // Bound memory: stale unlocked entries are pruned when the
+        // map grows past a generous ceiling.
+        if map.len() > 8192 {
+            map.retain(|_, a| a.locked_until > now || now - a.window_start <= window_secs);
+        }
         let entry = map.entry(key.to_string()).or_insert(LoginAttempt {
             count: 0,
             window_start: now,
             locked_until: 0,
         });
         if entry.locked_until > now {
-            return; // already locked; do not extend on every probe
+            return entry.count; // already locked; do not extend on every probe
         }
-        if now - entry.window_start > Self::WINDOW_SECS {
+        if now - entry.window_start > window_secs {
             entry.count = 0;
             entry.window_start = now;
             entry.locked_until = 0;
         }
         entry.count += 1;
-        if entry.count >= Self::MAX_FAILURES {
-            entry.locked_until = now + Self::LOCK_SECS;
+        if entry.count >= max_failures {
+            entry.locked_until = now + lock_secs;
+        }
+        entry.count
+    }
+}
+
+/// Progressive delay after a failed login: 100ms per in-window
+/// failure, capped at 2s. Slows online guessing without punishing a
+/// single typo (bcrypt already costs ~250ms).
+pub fn login_failure_delay(failures: u32) -> Duration {
+    Duration::from_millis((u64::from(failures) * 100).min(2_000))
+}
+
+/// Real client IP for the admin API. Behind the panel domain the
+/// data plane proxies to 127.0.0.1:81 and overwrites
+/// X-Forwarded-For with the real peer (client-supplied forwarding
+/// headers are stripped in proxy.rs), so the header is trusted ONLY
+/// when the direct peer is loopback. Direct :81 access uses the
+/// socket peer and cannot spoof it.
+pub fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    if peer.ip().is_loopback() {
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .and_then(|v| v.parse::<IpAddr>().ok())
+        {
+            return ip;
         }
     }
+    peer.ip()
+}
 
-    pub fn record_success(&self, key: &str) {
-        self.attempts.lock().unwrap().remove(key);
+/// IPs that must never be login-banned: loopback, the owner's IP,
+/// and anything on the DDoS whitelist.
+fn login_ban_exempt(st: &AppState, ip: IpAddr) -> bool {
+    if ip.is_loopback() || ip.to_string() == crate::ddos::OWNER_IP {
+        return true;
     }
+    let doc = st.store.settings_get().unwrap_or_else(|_| json!({}));
+    crate::ddos::DdosConfig::from_settings(&doc).is_whitelisted(ip)
 }
 
 impl Default for LoginLimiter {
@@ -231,6 +339,12 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
             .flatten()
             .filter(|u| u.enabled)
             .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user gone or disabled"))?;
+        // Session revocation: a password change/reset bumps the
+        // user's token version; older tokens die here even though
+        // their JWT signature and expiry are still fine.
+        if claims.ver != crate::stepup::session_version(&state.store, user.id) {
+            return Err(err(StatusCode::UNAUTHORIZED, "session revoked"));
+        }
         Ok(AuthUser {
             id: user.id,
             email: user.email,
@@ -354,6 +468,15 @@ pub(crate) fn prepare(
                 && !(100..=599).contains(&h.health_check.expected_status)
             {
                 return Err("health_check.expected_status: must be 0 or 100-599".into());
+            }
+            // Per-host DDoS rate override (Wave I): 0/absent = the
+            // global per-host rate; clamp absurd values.
+            if let Some(rate) = h.ddos_rate_per_minute {
+                h.ddos_rate_per_minute = if rate == 0 {
+                    None
+                } else {
+                    Some(rate.min(100_000_000))
+                };
             }
             if h.geo_rules.len() > 32 {
                 return Err("geo_rules: at most 32 rules".into());
@@ -731,7 +854,7 @@ async fn setup_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Ap
         .map_err(|e| bad(&e))?
         .ok_or_else(|| err(StatusCode::CONFLICT, "already set up"))?;
     st.store.audit(id, "setup", "users", id);
-    let token = issue_token(&st.jwt_secret, id, email).map_err(|e| bad(&e))?;
+    let token = issue_token(&st.jwt_secret, id, email, 0).map_err(|e| bad(&e))?;
     let user = st.store.user_by_id(id).map_err(|e| bad(&e))?;
     Ok(Json(json!({ "token": token, "user": user.map(|u| u.to_json()) })))
 }
@@ -739,13 +862,20 @@ async fn setup_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Ap
 async fn login_h(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
     let email = body["email"].as_str().unwrap_or("");
     let password = body["password"].as_str().unwrap_or("");
-    // Rate limit (SECURITY-REVIEW #8): per client IP + account.
-    let limit_key = format!("{}|{}", addr.ip(), email.to_lowercase());
-    if st.login_limiter.is_locked(&limit_key, now_unix()) {
+    // Rate limit (SECURITY-REVIEW #8): per client IP + account, plus
+    // a per-IP ban across accounts. The client IP is the real peer
+    // (via the data plane's X-Forwarded-For when proxied locally).
+    let ip = client_ip(addr, &headers);
+    let exempt = login_ban_exempt(&st, ip);
+    let limit_key = format!("{}|{}", ip, email.to_lowercase());
+    if st.login_limiter.is_ip_banned(ip, exempt, now_unix())
+        || st.login_limiter.is_locked(&limit_key, now_unix())
+    {
         return Err(err(
             StatusCode::TOO_MANY_REQUESTS,
             "too many failed login attempts; try again later",
@@ -761,7 +891,11 @@ async fn login_h(
         }
     };
     if !ok {
-        st.login_limiter.record_failure(&limit_key, now_unix());
+        let failures = st.login_limiter.record_failure(&limit_key, now_unix());
+        st.login_limiter.record_ip_failure(ip, exempt, now_unix());
+        // Progressive delay: online guessing gets slower with every
+        // failure; a single typo costs 100ms on top of bcrypt.
+        tokio::time::sleep(login_failure_delay(failures)).await;
         return Err(err(StatusCode::UNAUTHORIZED, "invalid credentials"));
     }
     st.login_limiter.record_success(&limit_key);
@@ -773,7 +907,8 @@ async fn login_h(
         let challenge = issue_challenge(&st.jwt_secret, user.id).map_err(|e| bad(&e))?;
         return Ok(Json(json!({ "requires_2fa": true, "challenge": challenge })));
     }
-    let token = issue_token(&st.jwt_secret, user.id, &user.email).map_err(|e| bad(&e))?;
+    let version = crate::stepup::session_version(&st.store, user.id);
+    let token = issue_token(&st.jwt_secret, user.id, &user.email, version).map_err(|e| bad(&e))?;
     Ok(Json(json!({ "token": token, "user": user.to_json() })))
 }
 
@@ -815,7 +950,8 @@ async fn login_2fa_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
     }
     st.totp_limiter.record_success(user_id);
     st.store.audit(user_id, "login", "users", user_id);
-    let token = issue_token(&st.jwt_secret, user.id, &user.email).map_err(|e| bad(&e))?;
+    let version = crate::stepup::session_version(&st.store, user.id);
+    let token = issue_token(&st.jwt_secret, user.id, &user.email, version).map_err(|e| bad(&e))?;
     Ok(Json(json!({ "token": token, "user": user.to_json() })))
 }
 
@@ -839,6 +975,63 @@ fn verify_second_factor(st: &AppState, user: &crate::store::UserRow, code: &str)
         return Ok(true);
     }
     Ok(false)
+}
+
+/// GET /api/auth/step-up — whether this account must step up for
+/// sensitive operations (TOTP enabled) and until when the current
+/// step-up window runs.
+async fn step_up_status_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
+    let user = st
+        .store
+        .user_by_id(auth.id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user gone or disabled"))?;
+    let active_until = st.step_up.active_until(auth.id, now_unix());
+    Ok(Json(json!({
+        "required": user.totp_enabled,
+        "active_until": active_until,
+    })))
+}
+
+/// POST /api/auth/step-up — prove the second factor (TOTP or an
+/// unused recovery code, consumed) to unlock sensitive operations
+/// for five minutes. Rate-limited exactly like the 2FA login step;
+/// success and failure are audited.
+async fn step_up_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let code = body["code"].as_str().unwrap_or("");
+    let user = st
+        .store
+        .user_by_id(auth.id)
+        .map_err(|e| bad(&e))?
+        .filter(|u| u.enabled)
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user gone or disabled"))?;
+    if !user.totp_enabled {
+        return Err(bad("two-factor authentication is not enabled"));
+    }
+    if st.totp_limiter.is_locked(auth.id, now_unix()) {
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed 2fa attempts; try again later",
+        ));
+    }
+    if !verify_second_factor(&st, &user, code)? {
+        st.totp_limiter.record_failure(auth.id, now_unix());
+        st.store.audit(auth.id, "step_up_failed", "users", auth.id);
+        return Err(err(StatusCode::UNAUTHORIZED, "invalid_code"));
+    }
+    st.totp_limiter.record_success(auth.id);
+    let until = st.step_up.mark(auth.id, now_unix());
+    st.store.audit(auth.id, "step_up", "users", auth.id);
+    Ok(Json(json!({
+        "ok": true,
+        "required": true,
+        "expires_at": until,
+        "active_until": until,
+    })))
 }
 
 async fn me_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
@@ -885,6 +1078,14 @@ async fn profile_update_h(
     Ok(Json(user.map(|u| u.to_json()).unwrap_or(Value::Null)))
 }
 
+/// Revoke all existing sessions for a user and mint a fresh token
+/// for the current one (password / 2FA changes).
+fn revoke_and_reissue(st: &AppState, user: &crate::store::UserRow) -> Result<String, (StatusCode, Json<Value>)> {
+    let version = crate::stepup::revoke_sessions(&st.store, user.id).map_err(|e| bad(&e))?;
+    st.step_up.clear(user.id);
+    issue_token(&st.jwt_secret, user.id, &user.email, version).map_err(|e| bad(&e))
+}
+
 /// PUT /api/auth/password — change own password, proving the current one.
 async fn password_change_h(
     State(st): State<Arc<AppState>>,
@@ -908,8 +1109,13 @@ async fn password_change_h(
     st.store
         .update_password_hash(auth.id, &hash)
         .map_err(|e| bad(&e))?;
+    // Revoke every previously issued session token (a stolen token
+    // must not survive the password change that was meant to kill
+    // it) and any live step-up window. A fresh token at the new
+    // version is returned so the current session can continue.
+    let token = revoke_and_reissue(&st, &user)?;
     st.store.audit(auth.id, "user.password_change", "users", auth.id);
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "token": token })))
 }
 
 /// POST /api/auth/2fa/setup — start enrollment: a fresh secret is stored
@@ -968,8 +1174,10 @@ async fn twofa_enable_h(
         .user_enable_totp(auth.id, &serde_json::to_string(&hashes).unwrap())
         .map_err(|e| bad(&e))?;
     st.store.audit(auth.id, "user.2fa_enable", "users", auth.id);
+    // Sessions minted before 2FA existed must not bypass it.
+    let token = revoke_and_reissue(&st, &user)?;
     // The only place plaintext recovery codes ever leave the server.
-    Ok(Json(json!({ "recovery_codes": codes })))
+    Ok(Json(json!({ "recovery_codes": codes, "token": token })))
 }
 
 /// POST /api/auth/2fa/disable — proof required (TOTP or a recovery code);
@@ -993,7 +1201,8 @@ async fn twofa_disable_h(
     }
     st.store.user_disable_totp(auth.id).map_err(|e| bad(&e))?;
     st.store.audit(auth.id, "user.2fa_disable", "users", auth.id);
-    Ok(Json(json!({ "ok": true })))
+    let token = revoke_and_reissue(&st, &user)?;
+    Ok(Json(json!({ "ok": true, "token": token })))
 }
 
 /// POST /api/auth/2fa/recovery/regenerate — replace all recovery codes.
@@ -1026,7 +1235,8 @@ async fn twofa_recovery_regenerate_h(
         .map_err(|e| bad(&e))?;
     st.store
         .audit(auth.id, "user.2fa_recovery_regenerate", "users", auth.id);
-    Ok(Json(json!({ "recovery_codes": codes })))
+    let token = revoke_and_reissue(&st, &user)?;
+    Ok(Json(json!({ "recovery_codes": codes, "token": token })))
 }
 
 async fn health_h(State(st): State<Arc<AppState>>) -> ApiResult {
@@ -1616,9 +1826,16 @@ async fn user_update_h(
         }
         _ => None,
     };
+    let password_reset = hash.is_some();
     st.store
         .update_user(id, name, &roles, hash.as_deref())
         .map_err(|e| bad(&e))?;
+    if password_reset {
+        // An admin password reset revokes the target's sessions and
+        // any live step-up window.
+        crate::stepup::revoke_sessions(&st.store, id).map_err(|e| bad(&e))?;
+        st.step_up.clear(id);
+    }
     st.store.audit(auth.id, "update", "users", id);
     let u = st.store.user_by_id(id).map_err(|e| bad(&e))?;
     Ok(Json(u.map(|u| u.to_json()).unwrap_or(Value::Null)))
@@ -2152,6 +2369,8 @@ async fn settings_get_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiR
     // via the dedicated /api/cloudflare/token endpoint.
     if let Some(obj) = doc.as_object_mut() {
         obj.remove(crate::cloudflare::TOKEN_KEY);
+        // Internal session-revocation state is not a user setting.
+        obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
     }
     Ok(Json(doc))
 }
@@ -2179,6 +2398,15 @@ async fn settings_put_h(
     obj.remove(crate::cloudflare::TOKEN_KEY);
     if let Some(token) = existing {
         obj.insert(crate::cloudflare::TOKEN_KEY.to_string(), json!(token));
+    }
+    // Session-token versions are server-owned: ignore any submitted
+    // value and preserve the stored one across settings saves.
+    obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
+    if let Some(versions) = existing_doc.get(crate::stepup::SESSION_VERSIONS_KEY) {
+        obj.insert(
+            crate::stepup::SESSION_VERSIONS_KEY.to_string(),
+            versions.clone(),
+        );
     }
     // Log-retention keys survive a PUT that does not mention them
     // (merge semantics for these two keys, like the token above): a
@@ -2215,11 +2443,20 @@ async fn settings_put_h(
             },
         }
     }
+    // DDoS keys (Wave I): same merge semantics — omitted keeps the
+    // stored value, explicit null resets to the default, explicit
+    // values validated/clamped (whitelist entries must be IP/CIDR).
+    crate::ddos::normalize_settings_keys(obj, &existing_doc).map_err(|e| bad(&e))?;
     st.store.settings_put(&body).map_err(|e| bad(&e))?;
+    // Apply to the data plane immediately (it also re-reads the
+    // settings document behind a 5s gate for out-of-band changes).
+    crate::ddos::apply_settings(&body);
     st.store.audit(auth.id, "update", "settings", 0);
-    // Return the document as the client sees it: without the token.
+    // Return the document as the client sees it: without the token
+    // or internal session-revocation state.
     if let Some(obj) = body.as_object_mut() {
         obj.remove(crate::cloudflare::TOKEN_KEY);
+        obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
     }
     Ok(Json(body))
 }
@@ -3104,10 +3341,13 @@ pub(crate) mod security_checks {
             "pass",
             "Login rate limiting",
             format!(
-                "Failed password logins are limited per client IP and email: {} failures in {} minutes lock the key for {} minutes. Failed 2FA attempts are limited per user: {} failures in {} minutes lock the 2FA step for {} minutes.",
+                "Failed password logins are limited per client IP and email: {} failures in {} minutes lock the key for {} minutes, with a progressive response delay. Across accounts, {} failures from one IP in {} minutes ban that IP from login for {} minutes (loopback, owner and whitelisted IPs exempt). Failed 2FA and step-up attempts are limited per user: {} failures in {} minutes lock the 2FA step for {} minutes. Sensitive operations additionally require a TOTP step-up for 2FA-enabled accounts.",
                 LoginLimiter::MAX_FAILURES,
                 LoginLimiter::WINDOW_SECS / 60,
                 LoginLimiter::LOCK_SECS / 60,
+                LoginLimiter::IP_MAX_FAILURES,
+                LoginLimiter::IP_WINDOW_SECS / 60,
+                LoginLimiter::IP_BAN_SECS / 60,
                 TotpLimiter::MAX_FAILURES,
                 TotpLimiter::WINDOW_SECS / 60,
                 TotpLimiter::LOCK_SECS / 60,
@@ -3930,6 +4170,8 @@ pub(crate) mod security_checks {
                 lb_algorithm: "round_robin".into(),
                 health_check: Default::default(),
                 geo_rules: Vec::new(),
+            ddos_protection: true,
+            ddos_rate_per_minute: None,
                 enabled: true,
                 created_at: 0,
                 updated_at: 0,
@@ -4245,6 +4487,276 @@ async fn security_checks_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> A
     ))
 }
 
+// ---------- hardening middleware ----------
+
+/// Admin-API request-body ceiling. The largest legitimate body is a
+/// custom certificate PEM pair in JSON; 2 MiB is generous for that
+/// and stops memory-exhaustion uploads cold.
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Content-Security-Policy for the panel. Scripts are same-origin
+/// plus the exact SHA-256 of the inline boot script in
+/// web/index.html (theme/lang pre-paint; verified identical in the
+/// built dist/index.html). Styles need 'unsafe-inline': the boot
+/// <style> is rewritten by the CSS build (hash unstable) and React
+/// components use inline style attributes throughout. Everything
+/// else is same-origin; framing and plugins are denied outright.
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
+    base-uri 'self'; object-src 'none'; frame-ancestors 'none'; \
+    form-action 'self'; \
+    script-src 'self' 'sha256-qcBXAr4i7+KVX3NrBOZ5XvW4roEzotTmlNnUBA0Itw4='; \
+    style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data: blob:; font-src 'self' data:; \
+    connect-src 'self'; media-src 'self' data: blob:; \
+    worker-src 'self' blob:; manifest-src 'self'";
+
+fn add_security_headers(resp: &mut Response, is_api: bool, https: bool) {
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        "permissions-policy",
+        HeaderValue::from_static(
+            "accelerometer=(), camera=(), geolocation=(), gyroscope=(), \
+             magnetometer=(), microphone=(), payment=(), usb=(), \
+             interest-cohort=()",
+        ),
+    );
+    h.insert(
+        "cross-origin-opener-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        "x-permitted-cross-domain-policies",
+        HeaderValue::from_static("none"),
+    );
+    if https {
+        h.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    if is_api {
+        // API payloads carry account/config data: never store them
+        // in a browser or intermediary cache.
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+}
+
+/// Same-origin check for API mutations. There is deliberately no
+/// CORS layer (no Access-Control-Allow-Origin is ever emitted, so
+/// browsers cannot read cross-origin responses); this additionally
+/// rejects cross-origin mutation attempts outright, closing the
+/// simple-request/CSRF shape even though auth is a Bearer token,
+/// not a cookie. Non-browser clients send no Origin and pass.
+fn origin_allowed(req: &Request) -> bool {
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return true;
+    }
+    let Some(origin) = req.headers().get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let Some(authority) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false; // includes the opaque "null" origin
+    };
+    let authority = authority.trim_end_matches('/');
+    match req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+        Some(host) => authority.eq_ignore_ascii_case(host),
+        None => false,
+    }
+}
+
+/// Per-route request timeout. Long-running legitimate work (AI chat
+/// tool rounds, perf bursts, GeoIP download, Cloudflare calls) gets
+/// a sized budget; everything else is 30s.
+fn request_timeout(path: &str) -> Duration {
+    match path {
+        "/api/ai/chat" | "/api/ai/chat/confirm" => Duration::from_secs(600),
+        "/api/perf/test" => Duration::from_secs(45),
+        "/api/geoip/update" => Duration::from_secs(120),
+        _ if path.starts_with("/api/cloudflare/") => Duration::from_secs(60),
+        _ if path.ends_with("/test-http") => Duration::from_secs(60),
+        _ => Duration::from_secs(30),
+    }
+}
+
+/// Internal-detail markers that must never reach a client in an
+/// error body (SQLite/OS/path leakage from `bad(&e)` call sites).
+fn error_leaks_internal(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    msg.len() > 500
+        || [
+            "sqlite",
+            "rusqlite",
+            "no such table",
+            "database is locked",
+            "readonly database",
+            "unique constraint",
+            "foreign key constraint",
+            "os error",
+            "permission denied",
+            "panicked",
+            "stack backtrace",
+            "/data/",
+            "database.sqlite",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Replace an error body that leaks internal detail with a generic
+/// 500. Validation errors (short, user-facing) pass through.
+async fn sanitize_error_response(resp: Response) -> Response {
+    if resp.status().is_success() || resp.status().is_redirection() {
+        return resp;
+    }
+    if resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        // Normalize the body-limit extractor's plain-text rejection
+        // to the API's JSON error shape.
+        return err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+        )
+        .into_response();
+    }
+    let (parts, body) = resp.into_parts();
+    let Ok(bytes) = to_bytes(body, 64 * 1024).await else {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal error",
+        )
+        .into_response();
+    };
+    let leaks = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(error_leaks_internal))
+        .unwrap_or(false);
+    if leaks {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+    }
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+/// Step-up gate: for sensitive routes, a TOTP-enabled user without a
+/// live step-up window gets 403 step_up_required before the handler
+/// runs. Invalid/absent tokens pass through so the handler's own
+/// 401 stays authoritative; users without TOTP are never gated
+/// (they cannot be locked out — the security check flags them).
+async fn step_up_gate(
+    st: &Arc<AppState>,
+    req: Request,
+) -> Result<Request, Response> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let ai_confirm = crate::stepup::is_ai_confirm_route(&method, &path);
+    if !ai_confirm && !crate::stepup::is_gated_route(&method, &path) {
+        return Ok(req);
+    }
+    // AI confirm is gated only on approve; peek at the (bounded)
+    // body and reconstruct the request either way.
+    let req = if ai_confirm {
+        let (parts, body) = req.into_parts();
+        let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(_) => {
+                return Err(err(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large",
+                )
+                .into_response())
+            }
+        };
+        if !crate::stepup::ai_confirm_approves(&bytes) {
+            return Ok(Request::from_parts(parts, Body::from(bytes)));
+        }
+        Request::from_parts(parts, Body::from(bytes))
+    } else {
+        req
+    };
+    let Some(user_id) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|t| verify_token(&st.jwt_secret, t).ok())
+        .filter(|claims| {
+            claims.ver == crate::stepup::session_version(&st.store, claims.sub)
+        })
+        .map(|claims| claims.sub)
+    else {
+        return Ok(req); // handler will 401
+    };
+    let totp_enabled = st
+        .store
+        .user_by_id(user_id)
+        .ok()
+        .flatten()
+        .filter(|u| u.enabled)
+        .map(|u| u.totp_enabled)
+        .unwrap_or(false);
+    if totp_enabled && !st.step_up.is_active(user_id, now_unix()) {
+        return Err(err(StatusCode::FORBIDDEN, "step_up_required").into_response());
+    }
+    Ok(req)
+}
+
+/// One middleware for the whole admin surface: cross-origin
+/// mutation rejection, step-up gate, per-route timeout, internal
+/// error sanitization, and security headers on every response
+/// (including errors and timeouts).
+async fn security_middleware(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let is_api = path.starts_with("/api/");
+    let https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    let mut resp = if is_api && !origin_allowed(&req) {
+        err(StatusCode::FORBIDDEN, "cross-origin request refused").into_response()
+    } else {
+        match step_up_gate(&st, req).await {
+            Err(resp) => resp,
+            Ok(req) => {
+                match tokio::time::timeout(request_timeout(&path), next.run(req)).await {
+                    Ok(resp) => sanitize_error_response(resp).await,
+                    Err(_) => {
+                        err(StatusCode::GATEWAY_TIMEOUT, "request timed out").into_response()
+                    }
+                }
+            }
+        }
+    };
+    add_security_headers(&mut resp, is_api, https);
+    resp
+}
+
 // ---------- router ----------
 
 fn resource(router: Router<Arc<AppState>>, base: &str, kind: Kind) -> Router<Arc<AppState>> {
@@ -4290,6 +4802,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/setup", get(setup_status_h).post(setup_h))
         .route("/api/auth/login", post(login_h))
         .route("/api/auth/login/2fa", post(login_2fa_h))
+        .route(
+            "/api/auth/step-up",
+            get(step_up_status_h).post(step_up_h),
+        )
         .route("/api/auth/me", get(me_h))
         .route("/api/auth/profile", put(profile_update_h))
         .route("/api/auth/password", put(password_change_h))
@@ -4316,6 +4832,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/cache/clear", post(crate::perf::cache_clear_h))
         .route("/api/geoip/status", get(crate::geoip::status_h))
         .route("/api/geoip/update", post(crate::geoip::update_h))
+        .route("/api/ddos/status", get(crate::ddos::status_h))
+        .route("/api/ddos/unban", post(crate::ddos::unban_h))
         .route(
             "/api/ai/providers",
             get(crate::ai::providers_list_h).post(crate::ai::providers_create_h),
@@ -4403,7 +4921,13 @@ pub fn router(state: Arc<AppState>) -> Router {
     r = resource(r, "/api/streams", Kind::Streams);
     r = resource(r, "/api/certificates", Kind::Certificates);
     r = resource(r, "/api/access-lists", Kind::AccessLists);
-    r.fallback(static_fallback).with_state(state)
+    r.fallback(static_fallback)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
+        .with_state(state)
 }
 
 /// Extensions whose payloads compress well and may have precompressed
@@ -4499,11 +5023,32 @@ async fn static_fallback(uri: Uri, headers: HeaderMap) -> Response {
     let root = std::path::Path::new(&web_dir);
     let rel = path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
-    if rel.split('/').any(|seg| seg == "..") {
+    // Traversal defense in depth: reject dot segments and backslash
+    // tricks textually, then canonicalize and require the resolved
+    // file to stay under the web root (symlink escape included).
+    let lower = rel.to_ascii_lowercase();
+    if rel.split('/').any(|seg| seg == ".." || seg == ".")
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
         return err(StatusCode::NOT_FOUND, "not found").into_response();
     }
+    let Ok(root_canon) = root.canonicalize() else {
+        return err(StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let within_root = |p: &std::path::Path| {
+        p.canonicalize()
+            .map(|c| c.starts_with(&root_canon))
+            .unwrap_or(false)
+    };
     let file = root.join(rel);
     let target = if file.is_file() {
+        if !within_root(&file) {
+            return err(StatusCode::NOT_FOUND, "not found").into_response();
+        }
         file
     } else {
         root.join("index.html")
@@ -4539,6 +5084,12 @@ async fn static_fallback(uri: Uri, headers: HeaderMap) -> Response {
             content_encoding = Some(enc);
             served = if enc == "br" { br } else { gz };
         }
+    }
+    // A precompressed sibling that resolves outside the web root
+    // (symlink) is never served; fall back to the plain file.
+    if served != target && !within_root(&served) {
+        served = target.clone();
+        content_encoding = None;
     }
     // A variant that vanishes between the existence check and the read
     // falls back to the plain file rather than failing the request.
@@ -4711,6 +5262,7 @@ mod tests {
                 jwt_secret: "test-secret-for-unit-tests-only".to_string(),
                 login_limiter: LoginLimiter::new(),
                 totp_limiter: TotpLimiter::new(),
+                step_up: crate::stepup::StepUpState::new(),
             }),
             dir,
         )
@@ -4909,7 +5461,7 @@ mod tests {
         // SECURITY-REVIEW #3: the extractor re-checks the DB row.
         let (st, dir) = test_state("revocation");
         let uid = make_user(&st, "u@x.com", &["user"]);
-        let token = issue_token(&st.jwt_secret, uid, "u@x.com").unwrap();
+        let token = issue_token(&st.jwt_secret, uid, "u@x.com", 0).unwrap();
         assert!(extract(&st, &token).await.is_ok());
 
         st.store.toggle_user(uid).unwrap(); // disable
@@ -5366,6 +5918,7 @@ mod tests {
         let login = login_h(
             State(st.clone()),
             ConnectInfo(addr),
+            HeaderMap::new(),
             Json(json!({"email": "otp@x.com", "password": "password-9-chars"})),
         )
         .await
@@ -5399,6 +5952,7 @@ mod tests {
         let login = login_h(
             State(st.clone()),
             ConnectInfo(addr),
+            HeaderMap::new(),
             Json(json!({"email": "otp@x.com", "password": "password-9-chars"})),
         )
         .await
@@ -5408,7 +5962,7 @@ mod tests {
         let challenge = login.0["challenge"].as_str().unwrap().to_string();
 
         // A session token is not a challenge and vice versa.
-        let session = issue_token(&st.jwt_secret, id, "otp@x.com").unwrap();
+        let session = issue_token(&st.jwt_secret, id, "otp@x.com", 0).unwrap();
         assert!(login_2fa_h(
             State(st.clone()),
             Json(json!({"challenge": session, "code": current_totp(&secret)})),
@@ -5497,11 +6051,269 @@ mod tests {
         let login = login_h(
             State(st.clone()),
             ConnectInfo(addr),
+            HeaderMap::new(),
             Json(json!({"email": "otp@x.com", "password": "password-9-chars"})),
         )
         .await
         .unwrap();
         assert!(login.0.get("token").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_ip_ban_across_accounts_and_exemptions() {
+        let lim = LoginLimiter::new();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let t0 = 2_000_000;
+        for i in 0..26 {
+            lim.record_ip_failure(ip, false, t0 + i);
+            assert!(!lim.is_ip_banned(ip, false, t0 + i));
+        }
+        lim.record_ip_failure(ip, false, t0 + 27);
+        assert!(lim.is_ip_banned(ip, false, t0 + 27));
+        assert!(lim.is_ip_banned(ip, false, t0 + 27 + 27 * 60 - 1));
+        assert!(!lim.is_ip_banned(ip, false, t0 + 27 + 27 * 60 + 1));
+        // Exempt IPs are never counted or banned.
+        let owner: IpAddr = crate::ddos::OWNER_IP.parse().unwrap();
+        for i in 0..40 {
+            lim.record_ip_failure(owner, true, t0 + i);
+        }
+        assert!(!lim.is_ip_banned(owner, true, t0 + 40));
+        // Progressive delay: 100ms per failure, capped at 2s.
+        assert_eq!(login_failure_delay(1), Duration::from_millis(100));
+        assert_eq!(login_failure_delay(9), Duration::from_millis(900));
+        assert_eq!(login_failure_delay(99), Duration::from_millis(2_000));
+    }
+
+    #[test]
+    fn client_ip_trusts_forwarded_for_only_from_loopback() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        let loopback: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let direct: SocketAddr = "198.51.100.4:5000".parse().unwrap();
+        assert_eq!(
+            client_ip(loopback, &headers).to_string(),
+            "203.0.113.7",
+            "panel-domain proxy hop: real peer from XFF"
+        );
+        assert_eq!(
+            client_ip(direct, &headers).to_string(),
+            "198.51.100.4",
+            "direct access cannot spoof XFF"
+        );
+    }
+
+    #[test]
+    fn origin_check_and_error_sanitization_and_headers() {
+        let req = |method: Method, origin: Option<&str>| {
+            let mut b = axum::http::Request::builder()
+                .method(method)
+                .uri("/api/settings")
+                .header(header::HOST, "ppm.example.com");
+            if let Some(o) = origin {
+                b = b.header(header::ORIGIN, o);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+        assert!(origin_allowed(&req(Method::PUT, None)), "CLI: no Origin");
+        assert!(origin_allowed(&req(
+            Method::PUT,
+            Some("https://ppm.example.com")
+        )));
+        assert!(!origin_allowed(&req(
+            Method::PUT,
+            Some("https://evil.example.com")
+        )));
+        assert!(!origin_allowed(&req(Method::PUT, Some("null"))));
+        assert!(origin_allowed(&req(
+            Method::GET,
+            Some("https://evil.example.com")
+        )));
+
+        assert!(error_leaks_internal("database is locked"));
+        assert!(error_leaks_internal("UNIQUE constraint failed: users.email"));
+        assert!(error_leaks_internal("open /data/database.sqlite: os error 13"));
+        assert!(!error_leaks_internal("email already in use"));
+        assert!(!error_leaks_internal("step_up_required"));
+
+        let mut resp = err(StatusCode::FORBIDDEN, "step_up_required").into_response();
+        add_security_headers(&mut resp, true, true);
+        let h = resp.headers();
+        assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
+        assert!(h[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'"));
+        assert!(h.contains_key(header::STRICT_TRANSPORT_SECURITY));
+        assert_eq!(h[header::CACHE_CONTROL], "no-store");
+        assert!(!h.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
+    async fn gate_status(
+        st: &Arc<AppState>,
+        method: Method,
+        path: &str,
+        token: &str,
+        body: Body,
+    ) -> Result<(), StatusCode> {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(body)
+            .unwrap();
+        step_up_gate(st, req).await.map(|_| ()).map_err(|r| r.status())
+    }
+
+    #[tokio::test]
+    async fn step_up_gate_matrix_and_session_revocation() {
+        let (st, dir) = test_state("stepup");
+        let admin_id = make_user(&st, "gate@x.com", &["admin"]);
+        let admin = auth_of(&st, admin_id);
+        let plain_id = make_user(&st, "plain@x.com", &["admin"]);
+
+        // No TOTP: never gated (cannot lock out).
+        let plain_token = issue_token(&st.jwt_secret, plain_id, "plain@x.com", 0).unwrap();
+        assert!(gate_status(
+            &st,
+            Method::DELETE,
+            "/api/proxy-hosts/1",
+            &plain_token,
+            Body::empty()
+        )
+        .await
+        .is_ok());
+
+        // Enable TOTP for the admin (revokes pre-2FA sessions; the
+        // enable response carries the fresh token).
+        let setup = twofa_setup_h(State(st.clone()), admin.clone()).await.unwrap();
+        let secret = setup.0["secret"].as_str().unwrap().to_string();
+        let enabled = twofa_enable_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({ "code": current_totp(&secret) })),
+        )
+        .await
+        .unwrap();
+        let token = enabled.0["token"].as_str().unwrap().to_string();
+        assert!(extract(&st, &token).await.is_ok());
+
+        // Status: required, no live window yet.
+        let status = step_up_status_h(State(st.clone()), admin.clone())
+            .await
+            .unwrap();
+        assert_eq!(status.0["required"], json!(true));
+        assert_eq!(status.0["active_until"], Value::Null);
+
+        // Gated delete refused; reads and AI reject pass; AI approve gated.
+        assert_eq!(
+            gate_status(&st, Method::DELETE, "/api/proxy-hosts/1", &token, Body::empty())
+                .await,
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert!(gate_status(&st, Method::GET, "/api/proxy-hosts", &token, Body::empty())
+            .await
+            .is_ok());
+        assert!(gate_status(
+            &st,
+            Method::POST,
+            "/api/ai/chat/confirm",
+            &token,
+            Body::from(r#"{"approve":false}"#)
+        )
+        .await
+        .is_ok());
+        assert_eq!(
+            gate_status(
+                &st,
+                Method::POST,
+                "/api/ai/chat/confirm",
+                &token,
+                Body::from(r#"{"approve":true}"#)
+            )
+            .await,
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        // Wrong code: 401 + audit; right code opens the window.
+        let e = step_up_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({ "code": "000000" })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::UNAUTHORIZED);
+        let ok = step_up_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({ "code": current_totp(&secret) })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.0["ok"], json!(true));
+        assert!(ok.0["active_until"].as_i64().unwrap() > now_unix());
+        assert!(gate_status(
+            &st,
+            Method::DELETE,
+            "/api/proxy-hosts/1",
+            &token,
+            Body::empty()
+        )
+        .await
+        .is_ok());
+        let actions: Vec<String> = st
+            .store
+            .audit_list(20)
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["action"].as_str().map(str::to_string))
+            .collect();
+        assert!(actions.iter().any(|a| a == "step_up"));
+        assert!(actions.iter().any(|a| a == "step_up_failed"));
+
+        // Expired window gates again.
+        st.step_up.mark(admin_id, now_unix() - crate::stepup::STEP_UP_TTL_SECS - 1);
+        assert_eq!(
+            gate_status(&st, Method::DELETE, "/api/proxy-hosts/1", &token, Body::empty())
+                .await,
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        // Password change revokes the old token; fresh token works;
+        // session versions never leak through settings and cannot be
+        // forged via a settings PUT.
+        let changed = password_change_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({
+                "current_password": "password-9-chars",
+                "new_password": "brand-new-9"
+            })),
+        )
+        .await
+        .unwrap();
+        let fresh = changed.0["token"].as_str().unwrap().to_string();
+        assert_eq!(extract(&st, &token).await.unwrap_err(), StatusCode::UNAUTHORIZED);
+        assert!(extract(&st, &fresh).await.is_ok());
+        let settings = settings_get_h(State(st.clone()), admin.clone()).await.unwrap();
+        assert!(settings.0.get(crate::stepup::SESSION_VERSIONS_KEY).is_none());
+        let version_before = crate::stepup::session_version(&st.store, admin_id);
+        let _ = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({ crate::stepup::SESSION_VERSIONS_KEY: { admin_id.to_string(): 0 } })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::stepup::session_version(&st.store, admin_id),
+            version_before,
+            "settings PUT must not forge session versions"
+        );
+        assert!(extract(&st, &fresh).await.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

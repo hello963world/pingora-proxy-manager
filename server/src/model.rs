@@ -123,6 +123,15 @@ pub struct ProxyHost {
     /// GeoIP country routing rules (Wave G); empty = no geo routing.
     #[serde(default)]
     pub geo_rules: Vec<GeoRule>,
+    /// DDoS protection for this host (Wave I, see ddos.rs). Default
+    /// on; the panel-managed host is exempt regardless.
+    #[serde(default = "default_true")]
+    pub ddos_protection: bool,
+    /// Optional per-host total rate override (requests/minute),
+    /// replacing the global ddos_rate_per_host_per_minute for this
+    /// host. None/0 = global value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ddos_rate_per_minute: Option<u32>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]

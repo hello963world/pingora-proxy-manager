@@ -20,6 +20,7 @@ mod api;
 mod fixtures;
 mod auth;
 mod cloudflare;
+mod ddos;
 mod errpage;
 mod geoip;
 mod model;
@@ -27,6 +28,7 @@ mod panel;
 mod perf;
 mod proxy;
 mod reqlog;
+mod stepup;
 mod store;
 mod streams;
 mod totp;
@@ -69,6 +71,11 @@ fn main() {
     // a database is loaded.
     geoip::init(&data_dir);
 
+    // DDoS protection (Wave I): load ddos_* settings; the data
+    // plane re-reads them behind a 5s gate, the settings endpoint
+    // applies changes immediately.
+    ddos::init(&data_dir);
+
     // Snapshot poller: the API rewrites snapshot.json after every mutation;
     // swap it in when its content changes (poll interval: 5 seconds).
     // The same cadence drives the load-balancer health-probe
@@ -83,6 +90,7 @@ fn main() {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 proxy::health_supervisor_tick(&snapshot);
+                ddos::maintenance_tick();
                 geoip::maybe_maintain(&data_dir, false);
                 if let Ok(body) = std::fs::read_to_string(&path) {
                     if body != last {
@@ -104,6 +112,7 @@ fn main() {
             jwt_secret,
             login_limiter: api::LoginLimiter::new(),
             totp_limiter: api::TotpLimiter::new(),
+            step_up: stepup::StepUpState::new(),
         });
         let admin_addr = admin_addr.clone();
         std::thread::spawn(move || {

@@ -105,6 +105,14 @@ impl Client {
                     text.trim().to_string()
                 }
             });
+        if msg == "step_up_required" {
+            // Sensitive operation on a 2FA-enabled account: tell the
+            // operator exactly how to unlock it. MCP tool errors
+            // surface this same text through the client.
+            return Err(anyhow!(
+                "step_up_required: this operation needs a fresh TOTP step-up; run `ppm step-up` and retry (HTTP {status})"
+            ));
+        }
         Err(anyhow!("{msg} (HTTP {status})"))
     }
 

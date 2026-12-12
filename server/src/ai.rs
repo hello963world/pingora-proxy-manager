@@ -545,6 +545,7 @@ pub const NAVIGATE_ROUTES: &[&str] = &[
     "/security",
     "/performance",
     "/cloudflare",
+    "/geodns",
     "/assistant",
     "/profile",
 ];
@@ -1329,6 +1330,7 @@ fn settings_public(st: &AppState) -> Result<Value, String> {
     let mut doc = st.store.settings_get()?;
     if let Some(obj) = doc.as_object_mut() {
         obj.remove(crate::cloudflare::TOKEN_KEY);
+        obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
     }
     Ok(doc)
 }
@@ -1342,6 +1344,9 @@ fn settings_set(st: &AppState, auth_id: i64, args: &Value) -> Result<Value, Stri
         return Err(
             "the Cloudflare token is managed only via the Cloudflare page".to_string(),
         );
+    }
+    if key == crate::stepup::SESSION_VERSIONS_KEY {
+        return Err("that key is internal and cannot be set".to_string());
     }
     if args.get("value").is_none() {
         return Err("value is required".to_string());
@@ -2778,7 +2783,7 @@ mod tests {
 
     #[test]
     fn navigate_whitelist_matches_panel_routes() {
-        assert_eq!(NAVIGATE_ROUTES.len(), 17);
+        assert_eq!(NAVIGATE_ROUTES.len(), 18);
         for route in NAVIGATE_ROUTES {
             assert_eq!(
                 validated_navigate_route(&json!({ "route": route })).unwrap(),

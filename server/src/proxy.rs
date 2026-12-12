@@ -239,6 +239,9 @@ pub struct Ctx {
     error_override: Option<u16>,
     /// Status actually answered by fail_to_proxy, for the request log.
     final_status: Option<u16>,
+    /// Client IP charged with a DDoS in-flight connection slot
+    /// (ddos.rs); released exactly once in the logging phase.
+    ddos_conn_ip: Option<IpAddr>,
 }
 
 /// Client-supplied forwarding/identity headers are spoofable and must
@@ -877,6 +880,7 @@ impl ProxyHttp for ManagerProxy {
             error_pages: true,
             error_override: None,
             final_status: None,
+            ddos_conn_ip: None,
             start: std::time::Instant::now(),
         }
     }
@@ -946,6 +950,45 @@ impl ProxyHttp for ManagerProxy {
             }
         };
         ctx.error_pages = entry.error_pages;
+
+        // DDoS protection (Wave I, ddos.rs): per-IP/per-host rate
+        // limits, connection cap, violation ladder to bans. Runs
+        // before the SSL redirect and access list so floods are
+        // counted and shed before any expensive work. Exemptions:
+        // per-host opt-out and the panel-managed host (fully exempt
+        // — the owner must never be locked out of the panel by his
+        // own limiter; whitelist/global-enable live in ddos.rs).
+        if entry.ddos_protection && snap.panel_proxy_host_id != Some(entry.id) {
+            if let Some(ip) = client_ip(session) {
+                let (decision, charged) =
+                    crate::ddos::check(ip, entry.id, &host, entry.ddos_rate_per_minute);
+                match decision {
+                    crate::ddos::Decision::Allow => {
+                        if charged {
+                            ctx.ddos_conn_ip = Some(ip);
+                        }
+                    }
+                    crate::ddos::Decision::RateLimited { retry_after_secs } => {
+                        return respond_branded(
+                            session,
+                            429,
+                            entry.error_pages,
+                            &[("Retry-After", retry_after_secs.to_string())],
+                        )
+                        .await;
+                    }
+                    crate::ddos::Decision::Banned { retry_after_secs } => {
+                        return respond_branded(
+                            session,
+                            403,
+                            entry.error_pages,
+                            &[("Retry-After", retry_after_secs.to_string())],
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
 
         // Plain-HTTP instance: force SSL (or any certificated host) upgrades
         // to HTTPS; other hosts are proxied in the clear.
@@ -1226,6 +1269,10 @@ impl ProxyHttp for ManagerProxy {
         if let Some(member) = ctx.lb_member.take() {
             member.inflight.fetch_sub(1, Ordering::Relaxed);
         }
+        // Same for the DDoS in-flight connection slot (ddos.rs).
+        if let Some(ip) = ctx.ddos_conn_ip.take() {
+            crate::ddos::release(ip);
+        }
         let host = request_host(session);
         let method = session.req_header().method.to_string();
         let uri = session.req_header().uri.to_string();
@@ -1449,6 +1496,8 @@ mod tests {
             lb_algorithm: "round_robin".into(),
             health_check: Default::default(),
             geo_rules: Vec::new(),
+            ddos_protection: true,
+            ddos_rate_per_minute: None,
             enabled: true,
             created_at: 0,
             updated_at: 0,

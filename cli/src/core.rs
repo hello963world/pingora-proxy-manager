@@ -101,6 +101,30 @@ fn login(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
     Ok(())
 }
 
+/// `ppm step-up [--code CODE]` — prove the second factor to unlock
+/// sensitive operations for five minutes (server-side window).
+fn step_up(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
+    let code = match m.get_one::<String>("code") {
+        Some(c) => c.clone(),
+        None => prompt("2FA code: ")?,
+    };
+    let v = ctx
+        .client
+        .post("/api/auth/step-up", json!({ "code": code }))?;
+    if ctx.json {
+        out::print_json(&v);
+    } else {
+        println!(
+            "Step-up active until {} (sensitive operations unlocked for 5 minutes).",
+            v["active_until"]
+                .as_i64()
+                .map(out::fmt_ts)
+                .unwrap_or_else(|| out::s(&v["active_until"]))
+        );
+    }
+    Ok(())
+}
+
 fn logout(ctx: &Ctx, _m: &clap::ArgMatches) -> Result<()> {
     config::clear_token()?;
     if ctx.json {
@@ -362,6 +386,13 @@ fn profile(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
                 "/api/auth/password",
                 json!({ "current_password": current, "new_password": new }),
             )?;
+            // Password change revokes all sessions; the server
+            // returns a fresh token for this one — persist it.
+            if let Some(token) = v["token"].as_str() {
+                let mut cfg = config::load();
+                cfg.token = Some(token.to_string());
+                config::save(&cfg)?;
+            }
             if ctx.json {
                 out::print_json(&v);
             } else {
@@ -423,6 +454,16 @@ pub fn register(app: Command) -> Command {
                     .long("password")
                     .value_name("PASSWORD")
                     .help("Account password (prompted when omitted)"),
+            ),
+    )
+    .subcommand(
+        Command::new("step-up")
+            .about("Prove the 2FA code to unlock sensitive operations for 5 minutes")
+            .arg(
+                Arg::new("code")
+                    .long("code")
+                    .value_name("CODE")
+                    .help("TOTP or recovery code (prompted when omitted)"),
             ),
     )
     .subcommand(Command::new("logout").about("Clear the stored session token"))
@@ -488,6 +529,7 @@ pub fn register(app: Command) -> Command {
 pub fn dispatch(ctx: &Ctx, name: &str, m: &clap::ArgMatches) -> Option<Result<()>> {
     let r = match name {
         "login" => login(ctx, m),
+        "step-up" => step_up(ctx, m),
         "logout" => logout(ctx, m),
         "whoami" => whoami(ctx, m),
         "dashboard" => dashboard(ctx, m),

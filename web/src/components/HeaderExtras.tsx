@@ -1,5 +1,6 @@
 import {
 	IconAlertTriangle,
+	IconBan,
 	IconCheck,
 	IconCertificate,
 	IconEraser,
@@ -324,6 +325,10 @@ export function NotificationsBell() {
 	   separate state so the generic alert/notice sound logic never
 	   double-plays for them — health problems have their own sound. */
 	const [healthItems, setHealthItems] = useState<Notif[]>([]);
+	/* DDoS ban alerts have their own state/sound path for the same
+	   reason as health items: the generic notification sound logic
+	   must not double-play for them. */
+	const [ddosItems, setDdosItems] = useState<Notif[]>([]);
 	const loadMap = (key: string): Record<string, string> => {
 		try {
 			return JSON.parse(localStorage.getItem(key) ?? "{}") as Record<string, string>;
@@ -340,7 +345,7 @@ export function NotificationsBell() {
 			/* storage unavailable */
 		}
 	};
-	const allItems = [...healthItems, ...items];
+	const allItems = [...healthItems, ...ddosItems, ...items];
 	const visible = allItems.filter((n) => dismissedMap[n.id] !== n.sig);
 	const unreadCount = visible.filter((n) => readMap[n.id] !== n.sig).length;
 	const markRead = (n: Notif) => {
@@ -458,6 +463,84 @@ export function NotificationsBell() {
 		return () => clearInterval(id);
 	}, [refresh]);
 
+	const readMapRef = useRef(readMap);
+	readMapRef.current = readMap;
+	const dismissedMapRef = useRef(dismissedMap);
+	dismissedMapRef.current = dismissedMap;
+	/* DDoS ban alerts: admin-only poll of /api/ddos/status every 60s.
+	   The first successful poll is a silent baseline (recent bans are
+	   shown in the bell, but opening the panel never sirens for an old
+	   event). A genuinely new ban event after that adds a danger item
+	   and plays the distinct healthAlert sound; the same event never
+	   repeats, and read/dismissed events stay silent. Errors (including
+	   the endpoint not being deployed yet) are skipped silently.
+	   Test hook: ?ppm-ddos-interval-ms=NNN (>=1000). */
+	const ddosSeenRef = useRef<Set<string> | null>(null);
+	const ddosAdminRef = useRef(false);
+	const refreshDdos = useCallback(async () => {
+		if (!ddosAdminRef.current) return;
+		try {
+			const status = await api.ddosStatus();
+			const banEvents = (status.events ?? [])
+				.filter((event) => /(^|[_-])ban($|[_-])|banned/.test(event.kind.toLowerCase()))
+				.sort((a, b) => {
+					const at = typeof a.time === "number" ? a.time : Date.parse(String(a.time)) / 1000;
+					const bt = typeof b.time === "number" ? b.time : Date.parse(String(b.time)) / 1000;
+					return (Number.isFinite(bt) ? bt : 0) - (Number.isFinite(at) ? at : 0);
+				})
+				.slice(0, 5);
+			const next: Notif[] = banEvents.map((event) => ({
+				id: `ddos-ban:${event.ip}:${event.time}:${event.host}`,
+				severity: "danger",
+				title: t("ddosBanAlert"),
+				subtitle: `${event.ip} · ${event.host}`,
+				badge: event.count > 1 ? String(event.count) : undefined,
+				sig: `${event.kind}:${event.count}`,
+				to: "/settings",
+				icon: <IconBan size={18} stroke={1.5} />,
+			}));
+			const keys = new Set(next.map((n) => `${n.id}:${n.sig}`));
+			const prev = ddosSeenRef.current;
+			ddosSeenRef.current = keys;
+			setDdosItems(next);
+			if (prev === null) return;
+			const fresh = next.filter(
+				(n) =>
+					!prev.has(`${n.id}:${n.sig}`) &&
+					readMapRef.current[n.id] !== n.sig &&
+					dismissedMapRef.current[n.id] !== n.sig,
+			);
+			if (fresh.length > 0) sfx.play("healthAlert");
+		} catch {
+			/* admin-only endpoint unavailable/transient: skip silently */
+		}
+	}, [t]);
+
+	useEffect(() => {
+		let cancelled = false;
+		let timer: number | undefined;
+		const param = Number(new URLSearchParams(window.location.search).get("ppm-ddos-interval-ms"));
+		const intervalMs = Number.isFinite(param) && param >= 1000 ? param : 60_000;
+		api
+			.me()
+			.then((me) => {
+				if (cancelled) return;
+				ddosAdminRef.current = me.roles?.includes("admin") ?? false;
+				if (!ddosAdminRef.current) return;
+				void refreshDdos();
+				timer = window.setInterval(() => {
+					if (!document.hidden) void refreshDdos();
+				}, intervalMs);
+			})
+			.catch(() => {
+				/* stay silent for non-admin/unknown sessions */
+			});
+		return () => {
+			cancelled = true;
+			if (timer !== undefined) window.clearInterval(timer);
+		};
+	}, [refreshDdos]);
+
 	/* Panel health check every 5 minutes (first run 30s after mount):
 	   GET /api/health (status + ACME failed-request count),
 	   GET /api/security/checks fail count (admin-only; a 403 for
@@ -478,10 +561,6 @@ export function NotificationsBell() {
 	   hidden; on return, an overdue check runs immediately.
 	   Test hook: ?ppm-health-interval-ms=NNN (>=1000) shortens the
 	   interval (and the first delay) for headless verification. */
-	const readMapRef = useRef(readMap);
-	readMapRef.current = readMap;
-	const dismissedMapRef = useRef(dismissedMap);
-	dismissedMapRef.current = dismissedMap;
 	useEffect(() => {
 		const param = Number(new URLSearchParams(window.location.search).get("ppm-health-interval-ms"));
 		const intervalMs = Number.isFinite(param) && param >= 1000 ? param : 5 * 60_000;
@@ -675,7 +754,10 @@ export function NotificationsBell() {
 		<>
 		<Menu
 			onOpenChange={(next) => {
-				if (next) void refresh();
+				if (next) {
+					void refresh();
+					void refreshDdos();
+				}
 			}}
 		>
 			<MenuTrigger
