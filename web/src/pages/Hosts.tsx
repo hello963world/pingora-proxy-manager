@@ -95,6 +95,8 @@ export function ProxyHostsPage() {
 		{ key: "hsts_subdomains", label: "hstsSubdomains", type: "checkbox", help: "hstsSubdomainsDesc", half: true },
 		{ key: "block_exploits", label: "blockExploits", type: "checkbox", help: "blockExploitsDesc", half: true },
 		{ key: "websocket_support", label: "websocket", type: "checkbox", help: "websocketDesc", half: true },
+		{ key: "error_pages", label: "errorPages", type: "checkbox", help: "errorPagesDesc", half: true },
+		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc", half: true },
 		{
 			key: "access_list_id",
 			label: "accessList",
@@ -103,7 +105,6 @@ export function ProxyHostsPage() {
 		},
 		{ key: "locations", label: "locations", type: "locations" },
 		{ key: "advanced_config", label: "advancedConfig", type: "textarea" },
-		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc" },
 	];
 	const columns: Column<ProxyHost>[] = [
 		{ label: "domains", render: (r) => <DomainLinks domains={r.domain_names} /> },
@@ -149,6 +150,7 @@ export function ProxyHostsPage() {
 				hsts_subdomains: false,
 				block_exploits: true,
 				websocket_support: false,
+				error_pages: true,
 				access_list_id: null,
 				locations: [],
 				advanced_config: "",

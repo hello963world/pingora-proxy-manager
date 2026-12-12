@@ -8,17 +8,18 @@ use base64::Engine;
 use pingora::http::{RequestHeader, ResponseHeader, StatusCode};
 use pingora::listeners::TlsAccept;
 use pingora::prelude::*;
-use pingora::proxy::{ProxyHttp, Session};
+use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use pingora::tls::ext;
 use pingora::tls::pkey::{PKey, Private};
 use pingora::tls::ssl::SslRef;
 use pingora::tls::x509::X509;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::access;
+use crate::errpage;
 use crate::model::{ProxyHost, Snapshot};
 
 pub type SharedSnapshot = Arc<RwLock<Snapshot>>;
@@ -156,6 +157,49 @@ async fn respond_text(
     Ok(true)
 }
 
+fn accept_language(session: &Session) -> Option<String> {
+    session
+        .get_header(http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+/// Answer with the branded error page for `status` (errpage.rs),
+/// unless the host opted out (`error_pages = false`) or the hostname
+/// is proxied by Cloudflare — then the previous plain response is
+/// served. Extra headers (e.g. WWW-Authenticate on 401) are preserved
+/// in both branches.
+async fn respond_branded(
+    session: &mut Session,
+    status: u16,
+    error_pages_enabled: bool,
+    extra_headers: &[(&'static str, String)],
+) -> Result<bool> {
+    let host = request_host(session);
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if !errpage::brand_decision(error_pages_enabled, &host) {
+        return respond(session, code, extra_headers).await;
+    }
+    let body = errpage::render(
+        status,
+        &host,
+        client_ip(session),
+        accept_language(session).as_deref(),
+    );
+    let mut resp = ResponseHeader::build(code, Some(3 + extra_headers.len()))?;
+    resp.insert_header("Content-Type", "text/html; charset=utf-8")?;
+    resp.insert_header("Content-Length", body.len().to_string())?;
+    resp.insert_header("Cache-Control", "no-store")?;
+    for (k, v) in extra_headers {
+        resp.insert_header(*k, v.clone())?;
+    }
+    session.write_response_header(Box::new(resp), false).await?;
+    session
+        .write_response_body(Some(bytes::Bytes::from(body)), true)
+        .await?;
+    Ok(true)
+}
+
 async fn redirect_to_https(session: &mut Session, host: &str) -> Result<bool> {
     let uri = session.req_header().uri.to_string();
     respond(
@@ -177,6 +221,14 @@ pub struct Ctx {
     /// snapshot's panel_proxy_host_id at routing time). Only this host
     /// may reach a loopback upstream at connect time.
     panel_managed: bool,
+    /// Per-host branded-error-pages opt-out (ProxyHost.error_pages),
+    /// captured at routing time for fail_to_proxy.
+    error_pages: bool,
+    /// Status forced by upstream_peer (523 DNS failure, 503 SSRF
+    /// refusal) where Pingora's error type cannot express it.
+    error_override: Option<u16>,
+    /// Status actually answered by fail_to_proxy, for the request log.
+    final_status: Option<u16>,
 }
 
 /// Client-supplied forwarding/identity headers are spoofable and must
@@ -256,6 +308,51 @@ fn write_access_log(data_dir: &std::path::Path, line: &str) {
     }
 }
 
+/// Short-TTL upstream DNS cache: hostname -> resolved IP (None =
+/// resolution failed). Successes cache 60s, failures 10s, so a dead
+/// origin does not hammer the resolver on every request.
+fn dns_cache(
+) -> &'static Mutex<HashMap<String, (std::time::Instant, Option<IpAddr>)>> {
+    static CACHE: std::sync::OnceLock<
+        Mutex<HashMap<String, (std::time::Instant, Option<IpAddr>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Resolve an upstream hostname ourselves instead of letting
+/// `HttpPeer::new` do it: Pingora 0.9 resolves inside `new()` with
+/// `unwrap()`, so an unresolvable upstream hostname would panic the
+/// worker instead of producing the branded 523 page. IP literals
+/// skip DNS entirely.
+async fn resolve_upstream_ip(host: &str, port: u16) -> Option<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    {
+        let cache = dns_cache().lock().unwrap();
+        if let Some((at, ip)) = cache.get(host) {
+            let ttl = if ip.is_some() { 60 } else { 10 };
+            if at.elapsed() < std::time::Duration::from_secs(ttl) {
+                return *ip;
+            }
+        }
+    }
+    let resolved = match tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(mut addrs)) => addrs.next().map(|a| a.ip()),
+        _ => None,
+    };
+    dns_cache()
+        .lock()
+        .unwrap()
+        .insert(host.to_string(), (std::time::Instant::now(), resolved));
+    resolved
+}
+
 impl ManagerProxy {
     fn resolve_upstream(host_entry: &ProxyHost, path: &str) -> (String, String, u16) {
         let mut best: Option<&crate::model::Location> = None;
@@ -291,11 +388,17 @@ impl ProxyHttp for ManagerProxy {
             hsts: false,
             strip_auth: false,
             panel_managed: false,
+            error_pages: true,
+            error_override: None,
+            final_status: None,
             start: std::time::Instant::now(),
         }
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        // Opportunistic Cloudflare-proxied-hostname refresh behind a
+        // 5-minute gate (errpage.rs); never blocks the request.
+        errpage::maybe_refresh(&self.data_dir);
         let host = request_host(session);
         let uri = session.req_header().uri.to_string();
         let path = session.req_header().uri.path().to_string();
@@ -332,16 +435,31 @@ impl ProxyHttp for ManagerProxy {
             return respond(session, status, &[("Location", target)]).await;
         }
 
-        // Dead (404) hosts.
+        // Dead (404) hosts: branded page (no per-host opt-out field
+        // on dead hosts; Cloudflare-CDN suppression still applies).
         if snap.dead_host_for(&host).is_some() {
-            return respond(session, StatusCode::NOT_FOUND, &[]).await;
+            return respond_branded(session, 404, true, &[]).await;
         }
 
         // Proxy hosts.
         let entry = match snap.proxy_host_for(&host) {
             Some(e) => e.clone(),
-            None => return respond(session, StatusCode::NOT_FOUND, &[]).await,
+            None => {
+                // A configured but disabled host is a 503 (no upstream
+                // available), distinct from an unknown domain's 404.
+                if let Some(disabled) = snap.proxy_hosts.iter().find(|h| {
+                    !h.enabled
+                        && h.domain_names
+                            .iter()
+                            .any(|d| crate::model::domain_matches(d, &host))
+                }) {
+                    let enabled_pages = disabled.error_pages;
+                    return respond_branded(session, 503, enabled_pages, &[]).await;
+                }
+                return respond_branded(session, 404, true, &[]).await;
+            }
         };
+        ctx.error_pages = entry.error_pages;
 
         // Plain-HTTP instance: force SSL (or any certificated host) upgrades
         // to HTTPS; other hosts are proxied in the clear.
@@ -360,7 +478,7 @@ impl ProxyHttp for ManagerProxy {
                 .map(|v| v.eq_ignore_ascii_case("websocket"))
                 .unwrap_or(false);
             if is_ws {
-                return respond(session, StatusCode::BAD_REQUEST, &[]).await;
+                return respond_branded(session, 400, entry.error_pages, &[]).await;
             }
         }
 
@@ -373,15 +491,26 @@ impl ProxyHttp for ManagerProxy {
                     .as_ref()
                     .map(|(u, p)| (u.as_str(), p.as_str()));
                 if !access::decide(list, ip, cred_ref) {
+                    // IP-leg failure is a hard 403 (credentials cannot
+                    // rescue it) unless satisfy_any lets the auth leg
+                    // pass on its own; auth-leg failure is a 401
+                    // challenge with a branded body — the
+                    // WWW-Authenticate header is preserved either way
+                    // so the browser prompt still works.
+                    let ip_ok = list.clients.is_empty() || access::ip_allowed(list, ip);
+                    if !ip_ok && !list.satisfy_any {
+                        return respond_branded(session, 403, entry.error_pages, &[]).await;
+                    }
                     if !list.auth_items.is_empty() {
-                        return respond(
+                        return respond_branded(
                             session,
-                            StatusCode::UNAUTHORIZED,
+                            401,
+                            entry.error_pages,
                             &[("WWW-Authenticate", "Basic realm=\"restricted\"".to_string())],
                         )
                         .await;
                     }
-                    return respond(session, StatusCode::FORBIDDEN, &[]).await;
+                    return respond_branded(session, 403, entry.error_pages, &[]).await;
                 }
                 ctx.strip_auth = !list.pass_auth;
             }
@@ -426,13 +555,23 @@ impl ProxyHttp for ManagerProxy {
             if !panel_loopback {
                 if let Some(msg) = crate::validate::forward_target_error(&host, false) {
                     log::warn!("refusing upstream connection: {msg}");
+                    // No permitted upstream: branded 503, not a 500.
+                    ctx.error_override = Some(503);
                     return Err(Error::new_str("upstream target blocked by SSRF guard"));
                 }
             }
         }
         let use_tls = scheme == "https";
         let sni = if use_tls { host.clone() } else { String::new() };
-        let mut peer = Box::new(HttpPeer::new(format!("{host}:{port}"), use_tls, sni));
+        // Resolve first (see resolve_upstream_ip): a DNS failure is
+        // the branded 523, and the peer is built from the address so
+        // Pingora never resolves — and never panics — on its own.
+        let Some(ip) = resolve_upstream_ip(&host, port).await else {
+            log::warn!("upstream DNS resolution failed for {host}");
+            ctx.error_override = Some(523);
+            return Err(Error::new_str("upstream DNS resolution failed"));
+        };
+        let mut peer = Box::new(HttpPeer::new(SocketAddr::new(ip, port), use_tls, sni));
         // 3-6-9 timeout ladder (seconds), as proven in production use.
         peer.options.connection_timeout = Some(std::time::Duration::from_secs(6));
         peer.options.total_connection_timeout = Some(std::time::Duration::from_secs(12));
@@ -472,6 +611,47 @@ impl ProxyHttp for ManagerProxy {
         Ok(())
     }
 
+    /// Fatal proxy error: answer with the branded error page mapped
+    /// from Pingora's error type/source (errpage::status_for_error —
+    /// Cloudflare 52x scheme), honoring the per-host opt-out and
+    /// Cloudflare-CDN suppression. If a response already went
+    /// downstream, or the client connection is dead, write nothing.
+    async fn fail_to_proxy(
+        &self,
+        session: &mut Session,
+        e: &Error,
+        ctx: &mut Self::CTX,
+    ) -> FailToProxy {
+        if let Some(written) = session.response_written() {
+            let code = written.status.as_u16();
+            ctx.final_status = Some(code);
+            return FailToProxy {
+                error_code: code,
+                can_reuse_downstream: false,
+            };
+        }
+        let status = ctx
+            .error_override
+            .or_else(|| errpage::status_for_error(e.etype(), e.esource()));
+        let Some(status) = status else {
+            ctx.final_status = Some(0);
+            return FailToProxy {
+                error_code: 0,
+                can_reuse_downstream: false,
+            };
+        };
+        ctx.final_status = Some(status);
+        if let Err(write_err) =
+            respond_branded(session, status, ctx.error_pages, &[]).await
+        {
+            log::error!("failed to send branded error page downstream: {write_err}");
+        }
+        FailToProxy {
+            error_code: status,
+            can_reuse_downstream: false,
+        }
+    }
+
     async fn logging(
         &self,
         session: &mut Session,
@@ -487,8 +667,7 @@ impl ProxyHttp for ManagerProxy {
         // 0 remains for a client that vanished mid-request.
         let status = match session.response_written() {
             Some(r) => r.status.as_u16(),
-            None if e.is_some() => 502,
-            None => 0,
+            None => ctx.final_status.unwrap_or(if e.is_some() { 502 } else { 0 }),
         };
         let ip = client_ip(session)
             .map(|i| i.to_string())
@@ -697,6 +876,7 @@ mod tests {
             websocket_support: false,
             access_list_id: None,
             locations,
+            error_pages: true,
             enabled: true,
             created_at: 0,
             updated_at: 0,

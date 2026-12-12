@@ -2202,6 +2202,1121 @@ async fn panel_domain_delete_h(State(st): State<Arc<AppState>>, auth: AuthUser) 
     Ok(Json(json!({ "ok": true })))
 }
 
+// ---------- security checks ----------
+
+/// Live security posture report for `GET /api/security/checks`.
+///
+/// Every value is computed at request time from the store, settings,
+/// process environment, or filesystem. The only code-level guarantees
+/// are the login/2FA limiters, whose exact policy constants are read
+/// from the limiter types and stated in the check detail. Secrets are
+/// never included: the Cloudflare token is represented only by the
+/// existing masked form and the JWT secret only by its file mode.
+mod security_checks {
+    use super::*;
+    use serde::de::DeserializeOwned;
+    use std::path::Path;
+
+    #[derive(Clone)]
+    struct UserSnapshot {
+        email: String,
+        roles: Vec<String>,
+        enabled: bool,
+        totp_enabled: bool,
+    }
+
+    #[derive(Clone)]
+    struct KeyFile {
+        name: String,
+        mode: Option<u32>,
+        error: Option<String>,
+    }
+
+    struct Inputs {
+        users: Vec<UserSnapshot>,
+        settings: Value,
+        panel: Value,
+        proxy_hosts: Vec<ProxyHost>,
+        certificates: Vec<Certificate>,
+        streams: Vec<Stream>,
+        access_lists: Vec<AccessList>,
+        malformed_docs: usize,
+        jwt_secret_mode: Option<u32>,
+        jwt_secret_error: Option<String>,
+        key_files: Vec<KeyFile>,
+        acme_email_configured: bool,
+        acme_state: Option<String>,
+        acme_directory: Option<String>,
+        cloudflare_token_masked: Option<String>,
+        now: i64,
+    }
+
+    fn check(
+        id: &str,
+        status: &str,
+        title: &str,
+        detail: String,
+        remediation: Option<String>,
+    ) -> Value {
+        json!({
+            "id": id,
+            "status": status,
+            "title": title,
+            "detail": detail,
+            "remediation": remediation,
+        })
+    }
+
+    fn host_label(host: &ProxyHost) -> String {
+        if host.domain_names.is_empty() {
+            format!("proxy host #{}", host.id)
+        } else {
+            host.domain_names.join(", ")
+        }
+    }
+
+    fn cert_label(cert: &Certificate) -> String {
+        if cert.domain_names.is_empty() {
+            format!("certificate #{}", cert.id)
+        } else {
+            cert.domain_names.join(", ")
+        }
+    }
+
+    fn parse_docs<T: DeserializeOwned>(docs: Vec<Value>, malformed: &mut usize) -> Vec<T> {
+        let mut parsed = Vec::with_capacity(docs.len());
+        for doc in docs {
+            match serde_json::from_value(doc) {
+                Ok(value) => parsed.push(value),
+                Err(_) => *malformed += 1,
+            }
+        }
+        parsed
+    }
+
+    fn file_mode(path: &Path) -> Result<u32, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err("Unix permission bits are unavailable on this platform".to_string())
+        }
+    }
+
+    fn key_files(data_dir: &Path) -> Vec<KeyFile> {
+        let certs_dir = data_dir.join("certs");
+        let entries = match std::fs::read_dir(&certs_dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                return vec![KeyFile {
+                    name: "certs/".to_string(),
+                    mode: None,
+                    error: Some(e.to_string()),
+                }];
+            }
+        };
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("key") {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match file_mode(&path) {
+                Ok(mode) => files.push(KeyFile {
+                    name,
+                    mode: Some(mode),
+                    error: None,
+                }),
+                Err(error) => files.push(KeyFile {
+                    name,
+                    mode: None,
+                    error: Some(error),
+                }),
+            }
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        files
+    }
+
+    pub(super) fn collect(st: &AppState) -> Result<Value, String> {
+        let users = st
+            .store
+            .list_users()?
+            .into_iter()
+            .map(|u| UserSnapshot {
+                email: u.email,
+                roles: u.roles,
+                enabled: u.enabled,
+                totp_enabled: u.totp_enabled,
+            })
+            .collect();
+        let mut malformed_docs = 0;
+        let proxy_hosts = parse_docs(
+            st.store.list(Kind::ProxyHosts)?,
+            &mut malformed_docs,
+        );
+        let certificates = parse_docs(
+            st.store.list(Kind::Certificates)?,
+            &mut malformed_docs,
+        );
+        let streams = parse_docs(st.store.list(Kind::Streams)?, &mut malformed_docs);
+        let access_lists = parse_docs(
+            st.store.list(Kind::AccessLists)?,
+            &mut malformed_docs,
+        );
+
+        let jwt_path = st.store.data_dir.join("jwt.secret");
+        let (jwt_secret_mode, jwt_secret_error) = match file_mode(&jwt_path) {
+            Ok(mode) => (Some(mode), None),
+            Err(error) => (None, Some(error)),
+        };
+
+        let acme = crate::acme::status_snapshot();
+        let cloudflare_token_masked = crate::cloudflare::stored_token(&st.store)
+            .map(|token| crate::cloudflare::mask_token(&token));
+
+        Ok(evaluate(Inputs {
+            users,
+            settings: st.store.settings_get()?,
+            panel: crate::panel::panel_domain_status(&st.store),
+            proxy_hosts,
+            certificates,
+            streams,
+            access_lists,
+            malformed_docs,
+            jwt_secret_mode,
+            jwt_secret_error,
+            key_files: key_files(&st.store.data_dir),
+            acme_email_configured: std::env::var("PPM_ACME_EMAIL")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false),
+            acme_state: acme["state"].as_str().map(str::to_string),
+            acme_directory: acme["directory"].as_str().map(str::to_string),
+            cloudflare_token_masked,
+            now: now_unix(),
+        }))
+    }
+
+    fn evaluate(input: Inputs) -> Value {
+        let mut checks = Vec::new();
+        let enabled_admins: Vec<&UserSnapshot> = input
+            .users
+            .iter()
+            .filter(|u| u.enabled && u.roles.iter().any(|r| r == "admin"))
+            .collect();
+        let enabled_hosts: Vec<&ProxyHost> =
+            input.proxy_hosts.iter().filter(|h| h.enabled).collect();
+
+        // 1. Administrator two-factor authentication.
+        {
+            let protected = enabled_admins.iter().filter(|u| u.totp_enabled).count();
+            let unprotected: Vec<String> = enabled_admins
+                .iter()
+                .filter(|u| !u.totp_enabled)
+                .map(|u| u.email.clone())
+                .collect();
+            let (status, detail, remediation) = if enabled_admins.is_empty() {
+                (
+                    "fail",
+                    "No enabled administrator account exists.".to_string(),
+                    Some("Restore or create an enabled administrator account and enable TOTP for it.".into()),
+                )
+            } else if unprotected.is_empty() {
+                (
+                    "pass",
+                    format!(
+                        "All {} enabled administrator account(s) have TOTP enabled.",
+                        enabled_admins.len()
+                    ),
+                    None,
+                )
+            } else if protected == 0 {
+                (
+                    "fail",
+                    format!(
+                        "None of the {} enabled administrator account(s) has TOTP enabled: {}.",
+                        enabled_admins.len(),
+                        unprotected.join(", ")
+                    ),
+                    Some("Enable TOTP two-factor authentication for every administrator account.".into()),
+                )
+            } else {
+                (
+                    "warn",
+                    format!(
+                        "{protected} of {} enabled administrator account(s) have TOTP enabled; missing for: {}.",
+                        enabled_admins.len(),
+                        unprotected.join(", ")
+                    ),
+                    Some("Enable TOTP two-factor authentication for the remaining administrator accounts.".into()),
+                )
+            };
+            checks.push(check(
+                "admin_2fa",
+                status,
+                "Administrator two-factor authentication",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 2. Panel HTTPS / panel domain.
+        {
+            let status = input.panel["status"].as_str().unwrap_or("unknown");
+            let domain = input.panel["domain"].as_str();
+            let error = input.panel["error"].as_str();
+            let (check_status, detail, remediation) = match status {
+                "active" => {
+                    let expiry = input.panel["expires_at"]
+                        .as_i64()
+                        .map(|ts| format!(" Certificate expires {}.", iso_from_unix(ts)))
+                        .unwrap_or_default();
+                    (
+                        "pass",
+                        format!(
+                            "Panel domain {} is active with HTTPS and Force SSL.{expiry}",
+                            domain.unwrap_or("(unknown domain)")
+                        ),
+                        None,
+                    )
+                }
+                "pending" => (
+                    "warn",
+                    format!(
+                        "Panel domain {} is pending certificate issuance or attachment.",
+                        domain.unwrap_or("(unknown domain)")
+                    ),
+                    Some("Check DNS for the panel domain and the ACME request state.".into()),
+                ),
+                "failed" => (
+                    "fail",
+                    format!(
+                        "Panel domain {} is in failed state{}.",
+                        domain.unwrap_or("(unknown domain)"),
+                        error.map(|e| format!(": {e}")).unwrap_or_default()
+                    ),
+                    Some("Fix the panel-domain DNS/ACME failure or remove the failed panel domain.".into()),
+                ),
+                "unset" => (
+                    "warn",
+                    "No panel domain is configured; the panel is reachable over plain HTTP on port 81 unless an external HTTPS proxy protects it.".to_string(),
+                    Some("Configure a panel domain so the panel is served over HTTPS, and restrict direct access to port 81.".into()),
+                ),
+                other => (
+                    "warn",
+                    format!("Panel domain status is unrecognized: {other}."),
+                    Some("Inspect the panel-domain settings and certificate state.".into()),
+                ),
+            };
+            checks.push(check(
+                "panel_https",
+                check_status,
+                "Panel HTTPS",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 3. Private upstream SSRF opt-in.
+        {
+            let allowed = input.settings["allow_private_upstreams"]
+                .as_bool()
+                .unwrap_or(false);
+            checks.push(if allowed {
+                check(
+                    "private_upstreams",
+                    "warn",
+                    "Private upstream access",
+                    "allow_private_upstreams is enabled, bypassing the SSRF guard for loopback, private, link-local, and other blocked upstream addresses.".into(),
+                    Some("Disable allow_private_upstreams unless a trusted upstream genuinely requires a private address.".into()),
+                )
+            } else {
+                check(
+                    "private_upstreams",
+                    "pass",
+                    "Private upstream access",
+                    "allow_private_upstreams is disabled; the SSRF guard blocks private and other reserved upstream addresses.".into(),
+                    None,
+                )
+            });
+        }
+
+        // 4. Explicit Force SSL on certificated proxy hosts. The data
+        // plane also redirects certificated hosts, which the detail
+        // states so this remains an explicit-configuration warning,
+        // not a false claim that HTTP is currently served.
+        {
+            let affected: Vec<String> = enabled_hosts
+                .iter()
+                .filter(|h| h.certificate_id.is_some() && !h.ssl_forced)
+                .map(|h| host_label(h))
+                .collect();
+            checks.push(if affected.is_empty() {
+                check(
+                    "ssl_forced",
+                    "pass",
+                    "Force SSL",
+                    "Every enabled proxy host with a certificate has Force SSL enabled.".into(),
+                    None,
+                )
+            } else {
+                check(
+                    "ssl_forced",
+                    "warn",
+                    "Force SSL",
+                    format!(
+                        "{} enabled certificated proxy host(s) have Force SSL disabled: {}. HTTP still redirects because a certificate is attached, but the explicit setting is off.",
+                        affected.len(),
+                        affected.join("; ")
+                    ),
+                    Some("Enable Force SSL on each listed proxy host.".into()),
+                )
+            });
+        }
+
+        // 5. HSTS on certificated proxy hosts.
+        {
+            let affected: Vec<String> = enabled_hosts
+                .iter()
+                .filter(|h| h.certificate_id.is_some() && !h.hsts_enabled)
+                .map(|h| host_label(h))
+                .collect();
+            checks.push(if affected.is_empty() {
+                check(
+                    "hsts",
+                    "pass",
+                    "HSTS",
+                    "Every enabled proxy host with a certificate has HSTS enabled.".into(),
+                    None,
+                )
+            } else {
+                check(
+                    "hsts",
+                    "warn",
+                    "HSTS",
+                    format!(
+                        "{} enabled certificated proxy host(s) have HSTS disabled: {}.",
+                        affected.len(),
+                        affected.join("; ")
+                    ),
+                    Some("Enable HSTS after confirming each listed host works correctly over HTTPS.".into()),
+                )
+            });
+        }
+
+        // 6. Certificate expiry.
+        {
+            let mut expired = Vec::new();
+            let mut expiring = Vec::new();
+            let mut unknown = Vec::new();
+            let mut parsed: Vec<(&Certificate, i64)> = Vec::new();
+            for cert in &input.certificates {
+                match cert.expires_at.as_deref().and_then(crate::acme::iso_to_unix) {
+                    Some(expires) => {
+                        parsed.push((cert, expires));
+                        if expires <= input.now {
+                            expired.push(format!(
+                                "{} (expired {})",
+                                cert_label(cert),
+                                iso_from_unix(expires)
+                            ));
+                        } else if expires - input.now <= 30 * 86400 {
+                            expiring.push(format!(
+                                "{} (expires {})",
+                                cert_label(cert),
+                                iso_from_unix(expires)
+                            ));
+                        }
+                    }
+                    None => unknown.push(cert_label(cert)),
+                }
+            }
+            let nearest = parsed
+                .iter()
+                .filter(|(_, expires)| *expires > input.now)
+                .min_by_key(|(_, expires)| *expires)
+                .map(|(cert, expires)| {
+                    let days = (*expires - input.now).div_euclid(86400);
+                    format!(
+                        "Nearest upcoming expiry is {} for {} ({days} day(s) remaining).",
+                        iso_from_unix(*expires),
+                        cert_label(cert)
+                    )
+                });
+            let (status, detail, remediation) = if !expired.is_empty() {
+                (
+                    "fail",
+                    format!(
+                        "{} certificate(s) are expired: {}. {} expiring within 30 days; {} without a parseable expiry. {}",
+                        expired.len(),
+                        expired.join("; "),
+                        expiring.len(),
+                        unknown.len(),
+                        nearest.unwrap_or_else(|| "No upcoming certificate expiry is recorded.".into())
+                    ),
+                    Some("Renew or replace every expired certificate immediately.".into()),
+                )
+            } else if !expiring.is_empty() || !unknown.is_empty() {
+                (
+                    "warn",
+                    format!(
+                        "{} certificate(s) expire within 30 days: {}. {} certificate(s) have no parseable expiry: {}. {}",
+                        expiring.len(),
+                        if expiring.is_empty() { "none".into() } else { expiring.join("; ") },
+                        unknown.len(),
+                        if unknown.is_empty() { "none".into() } else { unknown.join("; ") },
+                        nearest.unwrap_or_else(|| "No upcoming certificate expiry is recorded.".into())
+                    ),
+                    Some("Renew certificates expiring within 30 days and investigate certificates without a recorded expiry.".into()),
+                )
+            } else if input.certificates.is_empty() {
+                (
+                    "pass",
+                    "No certificates are stored, so none are expired or expiring.".into(),
+                    None,
+                )
+            } else {
+                (
+                    "pass",
+                    format!(
+                        "All {} certificate(s) have a recorded expiry more than 30 days away. {}",
+                        input.certificates.len(),
+                        nearest.unwrap_or_default()
+                    ),
+                    None,
+                )
+            };
+            checks.push(check(
+                "cert_expiry",
+                status,
+                "Certificate expiry",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 7. Configured session timeout. The issued JWT lifetime is
+        // currently fixed in auth.rs; state both values rather than
+        // implying the setting alone is the effective lifetime.
+        {
+            let effective_minutes = crate::auth::TOKEN_TTL_SECS / 60;
+            let configured = input.settings.get("session_timeout_minutes");
+            let (status, detail, remediation) = match configured {
+                None | Some(Value::Null) => (
+                    "pass",
+                    format!(
+                        "session_timeout_minutes is not configured; issued session tokens have a fixed {effective_minutes}-minute lifetime."
+                    ),
+                    None,
+                ),
+                Some(value) => match value.as_i64().or_else(|| {
+                    value
+                        .as_f64()
+                        .filter(|v| v.fract() == 0.0)
+                        .map(|v| v as i64)
+                }) {
+                    Some(minutes) if minutes > 1440 => (
+                        "warn",
+                        format!(
+                            "session_timeout_minutes is configured to {minutes} minutes, above the 1440-minute threshold; issued session tokens currently have a fixed {effective_minutes}-minute lifetime."
+                        ),
+                        Some("Set session_timeout_minutes to 1440 minutes or less.".into()),
+                    ),
+                    Some(minutes) if minutes > 0 => (
+                        "pass",
+                        format!(
+                            "session_timeout_minutes is configured to {minutes} minutes; issued session tokens currently have a fixed {effective_minutes}-minute lifetime."
+                        ),
+                        None,
+                    ),
+                    _ => (
+                        "warn",
+                        format!(
+                            "session_timeout_minutes has an invalid value ({value}); issued session tokens currently have a fixed {effective_minutes}-minute lifetime."
+                        ),
+                        Some("Set session_timeout_minutes to a positive whole number of minutes, at most 1440.".into()),
+                    ),
+                },
+            };
+            checks.push(check(
+                "session_timeout",
+                status,
+                "Session timeout",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 8. JWT secret file permissions.
+        {
+            let (status, detail, remediation) = match input.jwt_secret_mode {
+                Some(0o600) => (
+                    "pass",
+                    "jwt.secret has mode 0600 (owner read/write only).".into(),
+                    None,
+                ),
+                Some(mode) => (
+                    "fail",
+                    format!("jwt.secret has mode {mode:04o}; expected 0600."),
+                    Some("Restrict jwt.secret to mode 0600 and investigate how its permissions changed.".into()),
+                ),
+                None => (
+                    "fail",
+                    format!(
+                        "jwt.secret permissions could not be verified{}.",
+                        input
+                            .jwt_secret_error
+                            .as_ref()
+                            .map(|e| format!(": {e}"))
+                            .unwrap_or_default()
+                    ),
+                    Some("Ensure jwt.secret exists in the data directory with mode 0600.".into()),
+                ),
+            };
+            checks.push(check(
+                "secret_file_perms",
+                status,
+                "JWT secret file permissions",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 9. ACME configuration.
+        {
+            let directory = input.acme_directory.as_deref().unwrap_or("not reported");
+            let state = input.acme_state.as_deref().unwrap_or("not reported");
+            let staging = directory.to_ascii_lowercase().contains("staging");
+            let (status, detail, remediation) = if !input.acme_email_configured {
+                (
+                    "warn",
+                    format!(
+                        "PPM_ACME_EMAIL is not configured, so ACME issuance is disabled (module state: {state}; directory: {directory})."
+                    ),
+                    Some("Set PPM_ACME_EMAIL and restart the panel to enable Let's Encrypt issuance and renewal.".into()),
+                )
+            } else if staging {
+                (
+                    "warn",
+                    format!(
+                        "ACME email is configured, but the directory is staging ({directory}; module state: {state}); staging certificates are not publicly trusted."
+                    ),
+                    Some("Use the production ACME directory for publicly trusted certificates.".into()),
+                )
+            } else {
+                (
+                    "pass",
+                    format!(
+                        "ACME email is configured (module state: {state}; directory: {directory})."
+                    ),
+                    None,
+                )
+            };
+            checks.push(check(
+                "acme_configured",
+                status,
+                "ACME configuration",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 10. Login and 2FA rate limiting (code-level mechanism).
+        checks.push(check(
+            "login_limiter",
+            "pass",
+            "Login rate limiting",
+            format!(
+                "Failed password logins are limited per client IP and email: {} failures in {} minutes lock the key for {} minutes. Failed 2FA attempts are limited per user: {} failures in {} minutes lock the 2FA step for {} minutes.",
+                LoginLimiter::MAX_FAILURES,
+                LoginLimiter::WINDOW_SECS / 60,
+                LoginLimiter::LOCK_SECS / 60,
+                TotpLimiter::MAX_FAILURES,
+                TotpLimiter::WINDOW_SECS / 60,
+                TotpLimiter::LOCK_SECS / 60,
+            ),
+            None,
+        ));
+
+        // 11. Administrator count.
+        {
+            let count = enabled_admins.len();
+            let (status, detail, remediation) = if count > 1 {
+                (
+                    "info",
+                    format!("{count} enabled administrator accounts exist."),
+                    Some("Review administrator accounts regularly and remove any that are no longer needed.".into()),
+                )
+            } else if count == 1 {
+                (
+                    "pass",
+                    "Exactly one enabled administrator account exists.".into(),
+                    None,
+                )
+            } else {
+                (
+                    "fail",
+                    "No enabled administrator account exists.".into(),
+                    Some("Restore or create an enabled administrator account.".into()),
+                )
+            };
+            checks.push(check(
+                "admin_count",
+                status,
+                "Administrator count",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 12. Cloudflare token presence (masked only; no outbound call).
+        checks.push(match &input.cloudflare_token_masked {
+            Some(masked) => check(
+                "cloudflare_token",
+                "info",
+                "Cloudflare API token",
+                format!(
+                    "A Cloudflare API token is stored ({masked}). This check does not contact Cloudflare or verify the token live."
+                ),
+                None,
+            ),
+            None => check(
+                "cloudflare_token",
+                "info",
+                "Cloudflare API token",
+                "No Cloudflare API token is stored.".into(),
+                None,
+            ),
+        });
+
+        // 13. Exploit blocking.
+        {
+            let affected: Vec<String> = enabled_hosts
+                .iter()
+                .filter(|h| !h.block_exploits)
+                .map(|h| host_label(h))
+                .collect();
+            checks.push(if affected.is_empty() {
+                check(
+                    "block_exploits",
+                    "pass",
+                    "Exploit blocking",
+                    "Every enabled proxy host has exploit blocking enabled.".into(),
+                    None,
+                )
+            } else {
+                check(
+                    "block_exploits",
+                    "warn",
+                    "Exploit blocking",
+                    format!(
+                        "{} enabled proxy host(s) have exploit blocking disabled: {}.",
+                        affected.len(),
+                        affected.join("; ")
+                    ),
+                    Some("Enable exploit blocking on each listed proxy host unless it breaks a required application path.".into()),
+                )
+            });
+        }
+
+        // 14. Stream exposure.
+        {
+            let enabled: Vec<String> = input
+                .streams
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| {
+                    format!(
+                        "{}/{} -> {}:{}{}",
+                        s.incoming_port,
+                        s.protocol,
+                        s.forward_host,
+                        s.forward_port,
+                        if s.ssl_enabled { " (SSL)" } else { "" }
+                    )
+                })
+                .collect();
+            let disabled = input.streams.iter().filter(|s| !s.enabled).count();
+            checks.push(check(
+                "streams_exposure",
+                "info",
+                "Stream exposure",
+                if enabled.is_empty() {
+                    format!("No streams are enabled ({disabled} disabled stream(s) stored).")
+                } else {
+                    format!(
+                        "{} enabled stream(s) listen for traffic: {}. {disabled} disabled stream(s) are stored.",
+                        enabled.len(),
+                        enabled.join("; ")
+                    )
+                },
+                if enabled.is_empty() {
+                    None
+                } else {
+                    Some("Confirm firewall rules expose only the listed stream ports that are intended to be reachable.".into())
+                },
+            ));
+        }
+
+        // 15. Access-list protection. A dangling reference or an empty
+        // assigned list fails open in the data plane, so those are
+        // reported separately from ordinary public (unassigned) hosts.
+        {
+            let mut protected = 0usize;
+            let mut unassigned = Vec::new();
+            let mut dangling = Vec::new();
+            let mut empty = Vec::new();
+            for host in &enabled_hosts {
+                match host.access_list_id {
+                    None => unassigned.push(host_label(host)),
+                    Some(list_id) => match input.access_lists.iter().find(|l| l.id == list_id) {
+                        None => dangling.push(format!("{} (missing list #{list_id})", host_label(host))),
+                        Some(list) if list.clients.is_empty() && list.auth_items.is_empty() => {
+                            empty.push(format!("{} (empty list '{}')", host_label(host), list.name))
+                        }
+                        Some(_) => protected += 1,
+                    },
+                }
+            }
+            let (status, detail, remediation) = if !dangling.is_empty() {
+                (
+                    "fail",
+                    format!(
+                        "{} enabled proxy host(s) reference a missing access list and are not protected by it: {}. {protected} of {} enabled proxy host(s) are effectively protected.",
+                        dangling.len(),
+                        dangling.join("; "),
+                        enabled_hosts.len()
+                    ),
+                    Some("Assign an existing access list or remove the dangling access-list reference.".into()),
+                )
+            } else if !empty.is_empty() {
+                (
+                    "warn",
+                    format!(
+                        "{} enabled proxy host(s) are assigned an empty access list, which allows everyone: {}. {protected} of {} enabled proxy host(s) are effectively protected.",
+                        empty.len(),
+                        empty.join("; "),
+                        enabled_hosts.len()
+                    ),
+                    Some("Add IP rules or Basic Auth users to each empty access list, or unassign it if the host is intentionally public.".into()),
+                )
+            } else {
+                (
+                    "info",
+                    format!(
+                        "{protected} of {} enabled proxy host(s) are protected by a non-empty access list; {} have no access list assigned{}.",
+                        enabled_hosts.len(),
+                        unassigned.len(),
+                        if unassigned.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", unassigned.join("; "))
+                        }
+                    ),
+                    None,
+                )
+            };
+            checks.push(check(
+                "access_list_protection",
+                status,
+                "Access-list protection",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 16. Certificate private-key file permissions.
+        {
+            let bad: Vec<String> = input
+                .key_files
+                .iter()
+                .filter(|f| f.mode != Some(0o600))
+                .map(|f| match (&f.mode, &f.error) {
+                    (Some(mode), _) => format!("{} (mode {mode:04o})", f.name),
+                    (None, Some(error)) => format!("{} ({error})", f.name),
+                    (None, None) => format!("{} (mode unavailable)", f.name),
+                })
+                .collect();
+            let (status, detail, remediation) = if !bad.is_empty() {
+                (
+                    "fail",
+                    format!(
+                        "{} certificate private-key file(s) do not have verified mode 0600: {}.",
+                        bad.len(),
+                        bad.join("; ")
+                    ),
+                    Some("Restrict every certificate private-key file to mode 0600 and investigate any unexpected permission changes.".into()),
+                )
+            } else if input.key_files.is_empty() {
+                (
+                    "info",
+                    "No certificate private-key files were found in the data directory.".into(),
+                    None,
+                )
+            } else {
+                (
+                    "pass",
+                    format!(
+                        "All {} certificate private-key file(s) have mode 0600.",
+                        input.key_files.len()
+                    ),
+                    None,
+                )
+            };
+            checks.push(check(
+                "certificate_key_perms",
+                status,
+                "Certificate private-key permissions",
+                detail,
+                remediation,
+            ));
+        }
+
+        // 17. Stored configuration integrity.
+        checks.push(if input.malformed_docs == 0 {
+            check(
+                "data_integrity",
+                "pass",
+                "Stored configuration integrity",
+                "All stored proxy-host, certificate, stream, and access-list documents parse successfully.".into(),
+                None,
+            )
+        } else {
+            check(
+                "data_integrity",
+                "fail",
+                "Stored configuration integrity",
+                format!(
+                    "{} stored proxy-host, certificate, stream, or access-list document(s) could not be parsed and were excluded from the related checks.",
+                    input.malformed_docs
+                ),
+                Some("Inspect and repair the malformed stored configuration documents, or restore them from backup.".into()),
+            )
+        });
+
+        let mut summary = json!({ "pass": 0, "warn": 0, "fail": 0, "info": 0 });
+        for item in &checks {
+            if let Some(status) = item["status"].as_str() {
+                if let Some(count) = summary[status].as_i64() {
+                    summary[status] = json!(count + 1);
+                }
+            }
+        }
+        json!({ "summary": summary, "checks": checks })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn host() -> ProxyHost {
+            ProxyHost {
+                id: 1,
+                domain_names: vec!["secure.example.com".into()],
+                forward_scheme: "http".into(),
+                forward_host: "127.0.0.1".into(),
+                forward_port: 8080,
+                certificate_id: Some(1),
+                ssl_forced: true,
+                http2_support: true,
+                hsts_enabled: true,
+                block_exploits: true,
+                websocket_support: false,
+                access_list_id: None,
+                locations: Vec::new(),
+                error_pages: true,
+                enabled: true,
+                created_at: 0,
+                updated_at: 0,
+            }
+        }
+
+        fn cert(expires_at: Option<String>) -> Certificate {
+            Certificate {
+                id: 1,
+                domain_names: vec!["secure.example.com".into()],
+                provider: "letsencrypt".into(),
+                cert_pem: None,
+                key_pem: None,
+                expires_at,
+                auto_renew: true,
+                created_at: 0,
+                updated_at: 0,
+            }
+        }
+
+        fn base_inputs() -> Inputs {
+            let now = 1_800_000_000;
+            Inputs {
+                users: vec![UserSnapshot {
+                    email: "admin@example.com".into(),
+                    roles: vec!["admin".into()],
+                    enabled: true,
+                    totp_enabled: true,
+                }],
+                settings: json!({}),
+                panel: json!({
+                    "domain": "ppm.example.com",
+                    "status": "active",
+                    "expires_at": now + 90 * 86400,
+                    "error": null,
+                }),
+                proxy_hosts: vec![host()],
+                certificates: vec![cert(Some(iso_from_unix(now + 90 * 86400)))],
+                streams: Vec::new(),
+                access_lists: Vec::new(),
+                malformed_docs: 0,
+                jwt_secret_mode: Some(0o600),
+                jwt_secret_error: None,
+                key_files: vec![KeyFile {
+                    name: "1.key".into(),
+                    mode: Some(0o600),
+                    error: None,
+                }],
+                acme_email_configured: true,
+                acme_state: Some("running".into()),
+                acme_directory: Some("https://acme-v02.api.letsencrypt.org/directory".into()),
+                cloudflare_token_masked: None,
+                now,
+            }
+        }
+
+        fn status_of<'a>(report: &'a Value, id: &str) -> &'a str {
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == id)
+                .unwrap_or_else(|| panic!("missing check {id}"))["status"]
+                .as_str()
+                .unwrap()
+        }
+
+        #[test]
+        fn secure_baseline_shape_and_summary() {
+            let report = evaluate(base_inputs());
+            let checks = report["checks"].as_array().unwrap();
+            assert_eq!(checks.len(), 17);
+            for item in checks {
+                assert!(item["id"].is_string());
+                assert!(matches!(
+                    item["status"].as_str(),
+                    Some("pass" | "warn" | "fail" | "info")
+                ));
+                assert!(item["title"].is_string());
+                assert!(item["detail"].is_string());
+                assert!(item["remediation"].is_string() || item["remediation"].is_null());
+            }
+            assert_eq!(report["summary"]["fail"], json!(0));
+            assert_eq!(report["summary"]["warn"], json!(0));
+            let total: i64 = ["pass", "warn", "fail", "info"]
+                .iter()
+                .map(|k| report["summary"][*k].as_i64().unwrap())
+                .sum();
+            assert_eq!(total, checks.len() as i64);
+        }
+
+        #[test]
+        fn admin_panel_session_secret_and_acme_decisions() {
+            let mut input = base_inputs();
+            input.users[0].totp_enabled = false;
+            input.panel = json!({"domain": null, "status": "unset", "error": null});
+            input.settings = json!({"session_timeout_minutes": 1441});
+            input.jwt_secret_mode = Some(0o644);
+            input.acme_directory =
+                Some("https://acme-staging-v02.api.letsencrypt.org/directory".into());
+            let report = evaluate(input);
+            assert_eq!(status_of(&report, "admin_2fa"), "fail");
+            assert_eq!(status_of(&report, "panel_https"), "warn");
+            assert_eq!(status_of(&report, "session_timeout"), "warn");
+            assert_eq!(status_of(&report, "secret_file_perms"), "fail");
+            assert_eq!(status_of(&report, "acme_configured"), "warn");
+
+            let mut input = base_inputs();
+            input.users.push(UserSnapshot {
+                email: "second@example.com".into(),
+                roles: vec!["admin".into()],
+                enabled: true,
+                totp_enabled: false,
+            });
+            input.panel = json!({
+                "domain": "ppm.example.com",
+                "status": "failed",
+                "error": "DNS validation failed",
+            });
+            input.acme_email_configured = false;
+            let report = evaluate(input);
+            assert_eq!(status_of(&report, "admin_2fa"), "warn");
+            assert_eq!(status_of(&report, "admin_count"), "info");
+            assert_eq!(status_of(&report, "panel_https"), "fail");
+            assert_eq!(status_of(&report, "acme_configured"), "warn");
+        }
+
+        #[test]
+        fn certificate_expiry_decisions() {
+            let mut input = base_inputs();
+            let now = input.now;
+            input.certificates = vec![cert(Some(iso_from_unix(now - 1)))];
+            assert_eq!(status_of(&evaluate(input), "cert_expiry"), "fail");
+
+            let mut input = base_inputs();
+            input.certificates = vec![cert(Some(iso_from_unix(now + 30 * 86400)))];
+            assert_eq!(status_of(&evaluate(input), "cert_expiry"), "warn");
+
+            let mut input = base_inputs();
+            input.certificates = vec![cert(None)];
+            assert_eq!(status_of(&evaluate(input), "cert_expiry"), "warn");
+
+            let mut input = base_inputs();
+            input.certificates = Vec::new();
+            assert_eq!(status_of(&evaluate(input), "cert_expiry"), "pass");
+        }
+
+        #[test]
+        fn host_protection_decisions() {
+            let mut input = base_inputs();
+            input.proxy_hosts[0].ssl_forced = false;
+            input.proxy_hosts[0].hsts_enabled = false;
+            input.proxy_hosts[0].block_exploits = false;
+            input.proxy_hosts[0].access_list_id = Some(99);
+            let report = evaluate(input);
+            assert_eq!(status_of(&report, "ssl_forced"), "warn");
+            assert_eq!(status_of(&report, "hsts"), "warn");
+            assert_eq!(status_of(&report, "block_exploits"), "warn");
+            assert_eq!(status_of(&report, "access_list_protection"), "fail");
+
+            let mut input = base_inputs();
+            input.proxy_hosts[0].access_list_id = Some(7);
+            input.access_lists = vec![AccessList {
+                id: 7,
+                name: "empty".into(),
+                satisfy_any: false,
+                pass_auth: false,
+                clients: Vec::new(),
+                auth_items: Vec::new(),
+                created_at: 0,
+                updated_at: 0,
+            }];
+            assert_eq!(
+                status_of(&evaluate(input), "access_list_protection"),
+                "warn"
+            );
+        }
+    }
+}
+
+async fn security_checks_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
+    require_admin(&auth)?;
+    Ok(Json(security_checks::collect(&st).map_err(|e| bad(&e))?))
+}
+
 // ---------- router ----------
 
 fn resource(router: Router<Arc<AppState>>, base: &str, kind: Kind) -> Router<Arc<AppState>> {
@@ -2267,6 +3382,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/users/{id}/toggle", post(user_toggle_h))
         .route("/api/audit-log", get(audit_h))
+        .route("/api/security/checks", get(security_checks_h))
         .route("/api/settings", get(settings_get_h).put(settings_put_h))
         .route(
             "/api/panel-domain",
@@ -2704,6 +3820,23 @@ mod tests {
         )
         .await
         .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn security_checks_are_admin_only() {
+        let (st, dir) = test_state("security-checks");
+        let admin_id = make_user(&st, "admin@x.com", &["admin"]);
+        let viewer_id = make_user(&st, "view@x.com", &["viewer"]);
+        let admin = auth_of(&st, admin_id);
+        let viewer = auth_of(&st, viewer_id);
+
+        let denied = security_checks_h(State(st.clone()), viewer).await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        let report = security_checks_h(State(st.clone()), admin).await.unwrap();
+        assert!(report.0["summary"].is_object());
+        assert_eq!(report.0["checks"].as_array().unwrap().len(), 17);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

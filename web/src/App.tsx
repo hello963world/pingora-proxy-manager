@@ -7,6 +7,7 @@ import {
 	IconArrowsExchange,
 	IconRoute,
 	IconSettings,
+	IconShieldLock,
 	IconUsers,
 } from "@tabler/icons-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
@@ -63,6 +64,7 @@ const SettingsPage = lazy(() => import("./pages/Misc").then((m) => ({ default: m
 const ProfilePage = lazy(() => import("./pages/Profile").then((m) => ({ default: m.ProfilePage })));
 const MonitoringPage = lazy(() => import("./pages/Monitoring").then((m) => ({ default: m.MonitoringPage })));
 const CloudflarePage = lazy(() => import("./pages/Cloudflare").then((m) => ({ default: m.CloudflarePage })));
+const SecurityPage = lazy(() => import("./pages/Security").then((m) => ({ default: m.SecurityPage })));
 
 type Gate = "checking" | "setup" | "login" | "ready";
 
@@ -216,6 +218,11 @@ function Shell({
 				{ to: "/audit-log", icon: <IconHistory size={16} />, label: t("auditLog") },
 				{ to: "/logs", icon: <IconFileText size={16} />, label: t("logs") },
 				{ to: "/settings", icon: <IconSettings size={16} />, label: t("settings") },
+				{
+					to: "/security",
+					icon: <IconShieldLock size={16} stroke={1.5} className="text-icon" />,
+					label: t("securityChecks"),
+				},
 				{ to: "/cloudflare", icon: <CfIcon name="cloud" size={16} />, label: t("cloudflare") },
 			],
 		},
@@ -374,6 +381,7 @@ export default function App() {
 					<Route path="/audit-log" element={<AuditLogPage />} />
 					<Route path="/logs" element={<LogsPage />} />
 					<Route path="/settings" element={<SettingsPage />} />
+					<Route path="/security" element={<SecurityPage />} />
 					<Route path="/cloudflare" element={<CloudflarePage />} />
 					<Route path="/profile" element={<ProfilePage />} />
 					<Route path="*" element={<NotFoundPage />} />

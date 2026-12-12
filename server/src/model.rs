@@ -32,6 +32,12 @@ pub struct ProxyHost {
     pub access_list_id: Option<i64>,
     #[serde(default)]
     pub locations: Vec<Location>,
+    /// Branded error pages for this host (see errpage.rs). Default on;
+    /// older stored docs and create payloads without the field get
+    /// `true` via the serde default, and api.rs `prepare()` round-trips
+    /// the struct so the value persists once written.
+    #[serde(default = "default_true")]
+    pub error_pages: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -101,6 +107,10 @@ pub struct Stream {
 
 fn default_protocol() -> String {
     "tcp".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

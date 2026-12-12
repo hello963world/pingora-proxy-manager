@@ -19,6 +19,7 @@ mod api;
 mod fixtures;
 mod auth;
 mod cloudflare;
+mod errpage;
 mod model;
 mod panel;
 mod proxy;

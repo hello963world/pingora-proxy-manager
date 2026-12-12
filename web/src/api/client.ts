@@ -143,6 +143,83 @@ function normalizeHistoryPoints(raw: unknown): import("./types").SystemHistoryPo
 	return out;
 }
 
+export type SecurityCheckStatus = "pass" | "warn" | "fail" | "info";
+
+export interface SecurityCheck {
+	id: string;
+	status: SecurityCheckStatus;
+	title?: string;
+	detail?: string;
+	remediation?: string;
+}
+
+export interface SecurityChecks {
+	checks: SecurityCheck[];
+	generated_at?: string | number;
+}
+
+/** Normalize the security-check payload at the client boundary. The
+    canonical shape is { checks: [...] }; a bare array and the common
+    results/items envelopes are also accepted, as are status and field
+    aliases, so a naming drift degrades to the same page instead of a
+    blank one. Unknown statuses are surfaced as information rather
+    than silently counted as passes. */
+function normalizeSecurityChecks(raw: unknown): SecurityChecks {
+	const root = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	const list: unknown[] = Array.isArray(raw)
+		? raw
+		: Array.isArray(root.checks)
+			? root.checks
+			: Array.isArray(root.results)
+				? root.results
+				: Array.isArray(root.items)
+					? root.items
+					: [];
+	const text = (o: Record<string, unknown>, keys: string[]): string | undefined => {
+		for (const k of keys) {
+			const v = o[k];
+			if (typeof v === "string" && v.trim()) return v;
+		}
+		return undefined;
+	};
+	const status = (v: unknown): SecurityCheckStatus => {
+		switch (String(v ?? "").toLowerCase()) {
+			case "pass":
+			case "passed":
+			case "ok":
+			case "success":
+				return "pass";
+			case "warn":
+			case "warning":
+				return "warn";
+			case "fail":
+			case "failed":
+			case "error":
+			case "critical":
+				return "fail";
+			default:
+				return "info";
+		}
+	};
+	const checks: SecurityCheck[] = [];
+	for (const [index, item] of list.entries()) {
+		if (!item || typeof item !== "object") continue;
+		const o = item as Record<string, unknown>;
+		checks.push({
+			id: text(o, ["id", "key", "name"]) ?? `check-${index + 1}`,
+			status: status(o.status ?? o.state ?? o.result),
+			title: text(o, ["title", "label", "name"]),
+			detail: text(o, ["detail", "details", "message", "description"]),
+			remediation: text(o, ["remediation", "fix", "recommendation", "action"]),
+		});
+	}
+	const generated = root.generated_at ?? root.checked_at ?? root.timestamp;
+	return {
+		checks,
+		generated_at: typeof generated === "string" || typeof generated === "number" ? generated : undefined,
+	};
+}
+
 export const api = {
 	setupStatus: () => request<{ setup: boolean }>("/setup"),
 	setup: (body: { name: string; email: string; password: string }) =>
@@ -178,6 +255,8 @@ export const api = {
 		const raw = await request<unknown>(`/system/history?minutes=${minutes}`);
 		return { points: normalizeHistoryPoints(raw) };
 	},
+	securityChecks: async (): Promise<SecurityChecks> =>
+		normalizeSecurityChecks(await request<unknown>("/security/checks")),
 	getPanelDomain: () => request<import("./types").PanelDomain>("/panel-domain"),
 	setPanelDomain: (domain: string) =>
 		request<import("./types").PanelDomain>("/panel-domain", {

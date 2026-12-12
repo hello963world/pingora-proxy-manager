@@ -18,6 +18,9 @@ export interface ProxyHost {
 	hsts_subdomains: boolean;
 	block_exploits: boolean;
 	websocket_support: boolean;
+	/** Branded error pages for upstream failures; absent on hosts created
+	    before the field existed, where it defaults to on. */
+	error_pages?: boolean;
 	access_list_id: number | null;
 	locations: HostLocation[];
 	advanced_config: string;
