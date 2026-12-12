@@ -3,11 +3,20 @@
 package main
 
 import (
+	"bufio"
+	"crypto/sha1"
 	_ "embed"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 //go:embed index.html
@@ -22,6 +31,14 @@ func withCommonHeaders(next http.HandlerFunc) http.HandlerFunc {
 		w.Header().Set("X-Test-Site", "ppm-demo")
 		next(w, r)
 	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, out map[string]any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(out)
 }
 
 func handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -65,12 +82,285 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
 }
 
+// --- test endpoints -------------------------------------------------------
+
+func pathInt(r *http.Request, prefix string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, prefix))
+	return n, err == nil
+}
+
+// /status/<code> — respond with exactly that HTTP status (100–599).
+// Bodyless codes (204, 304) get headers only, as HTTP requires; 1xx
+// codes are informational in Go's net/http and cannot be final.
+func handleStatus(w http.ResponseWriter, r *http.Request) {
+	code, ok := pathInt(r, "/status/")
+	if !ok || code < 100 || code > 599 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "usage: /status/<code> with code between 100 and 599",
+		})
+		return
+	}
+	if code == http.StatusNoContent || code == http.StatusNotModified {
+		w.Header().Set("X-Test-Site", "ppm-demo")
+		w.WriteHeader(code)
+		return
+	}
+	writeJSON(w, code, map[string]any{
+		"status":      code,
+		"status_text": http.StatusText(code),
+		"path":        r.URL.Path,
+	})
+}
+
+// /redirect/<n> — n chained 302 redirects ending at /health (n ≤ 10).
+func handleRedirect(w http.ResponseWriter, r *http.Request) {
+	n, ok := pathInt(r, "/redirect/")
+	if !ok || n < 0 || n > 10 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "usage: /redirect/<n> with n between 0 and 10",
+		})
+		return
+	}
+	if n == 0 {
+		http.Redirect(w, r, "/health", http.StatusFound)
+		return
+	}
+	http.Redirect(w, r, fmt.Sprintf("/redirect/%d", n-1), http.StatusFound)
+}
+
+// /delay/<ms> — wait ms (≤ 10000), then report the measured delay.
+func handleDelay(w http.ResponseWriter, r *http.Request) {
+	ms, ok := pathInt(r, "/delay/")
+	if !ok || ms < 0 || ms > 10000 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "usage: /delay/<ms> with ms between 0 and 10000",
+		})
+		return
+	}
+	start := time.Now()
+	time.Sleep(time.Duration(ms) * time.Millisecond)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"requested_ms": ms,
+		"measured_ms":  time.Since(start).Milliseconds(),
+	})
+}
+
+// /bytes/<n> — n bytes of deterministic content (≤ 5 MiB) for
+// throughput and compression checks. The pattern is a repeating
+// 256-byte ramp, so responses are byte-identical across requests.
+func handleBytes(w http.ResponseWriter, r *http.Request) {
+	n, ok := pathInt(r, "/bytes/")
+	if !ok || n < 0 || n > 5*1024*1024 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "usage: /bytes/<n> with n between 0 and 5242880",
+		})
+		return
+	}
+	chunk := make([]byte, 8192)
+	for i := range chunk {
+		chunk[i] = byte(i % 256)
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(n))
+	for n > 0 {
+		m := min(n, len(chunk))
+		if _, err := w.Write(chunk[:m]); err != nil {
+			return
+		}
+		n -= m
+	}
+}
+
+// /cookies — echo the cookies the client sent and set an incrementing
+// counter cookie, so cookie pass-through (and Set-Cookie rewriting by
+// the proxy) can be observed across requests.
+func handleCookies(w http.ResponseWriter, r *http.Request) {
+	received := map[string]string{}
+	for _, c := range r.Cookies() {
+		received[c.Name] = c.Value
+	}
+	count := 0
+	if v, err := strconv.Atoi(received["ppm_test_count"]); err == nil {
+		count = v
+	}
+	count++
+	http.SetCookie(w, &http.Cookie{
+		Name:     "ppm_test_count",
+		Value:    strconv.Itoa(count),
+		Path:     "/",
+		MaxAge:   86400,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "ppm_test_site",
+		Value:    "pingora",
+		Path:     "/",
+		MaxAge:   86400,
+		SameSite: http.SameSiteLaxMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"received": received,
+		"set": map[string]string{
+			"ppm_test_count": strconv.Itoa(count),
+			"ppm_test_site":  "pingora",
+		},
+	})
+}
+
+// /ws — minimal RFC 6455 echo server, stdlib only: handshake, masked
+// client frames, fragmentation reassembly, ping→pong, close. Enough
+// to prove the proxy's WebSocket upgrade path end to end.
+func handleWS(w http.ResponseWriter, r *http.Request) {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "websocket upgrade required",
+		})
+		return
+	}
+	key := r.Header.Get("Sec-WebSocket-Key")
+	if key == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "missing Sec-WebSocket-Key",
+		})
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"error": "hijacking not supported",
+		})
+		return
+	}
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+	conn, buf, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	fmt.Fprintf(buf, "HTTP/1.1 101 Switching Protocols\r\n"+
+		"Upgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Accept: %s\r\nX-Test-Site: ppm-demo\r\n\r\n", accept)
+	if err := buf.Flush(); err != nil {
+		return
+	}
+	wsEchoLoop(conn, buf.Reader)
+}
+
+func wsEchoLoop(conn net.Conn, rd *bufio.Reader) {
+	var frag []byte
+	var fragOp byte
+	for {
+		op, payload, fin, err := wsReadFrame(rd)
+		if err != nil {
+			return
+		}
+		switch op {
+		case 0x8: // close
+			_ = wsWriteFrame(conn, 0x8, payload)
+			return
+		case 0x9: // ping → pong
+			if wsWriteFrame(conn, 0xA, payload) != nil {
+				return
+			}
+		case 0xA: // pong: ignore
+		case 0x0: // continuation
+			frag = append(frag, payload...)
+			if fin {
+				if wsWriteFrame(conn, fragOp, frag) != nil {
+					return
+				}
+				frag = nil
+			}
+		default: // text (0x1) / binary (0x2)
+			if fin {
+				if wsWriteFrame(conn, op, payload) != nil {
+					return
+				}
+			} else {
+				fragOp, frag = op, append([]byte{}, payload...)
+			}
+		}
+	}
+}
+
+func wsReadFrame(rd *bufio.Reader) (op byte, payload []byte, fin bool, err error) {
+	head := make([]byte, 2)
+	if _, err = io.ReadFull(rd, head); err != nil {
+		return
+	}
+	fin = head[0]&0x80 != 0
+	op = head[0] & 0x0F
+	masked := head[1]&0x80 != 0
+	length := uint64(head[1] & 0x7F)
+	switch length {
+	case 126:
+		ext := make([]byte, 2)
+		if _, err = io.ReadFull(rd, ext); err != nil {
+			return
+		}
+		length = uint64(binary.BigEndian.Uint16(ext))
+	case 127:
+		ext := make([]byte, 8)
+		if _, err = io.ReadFull(rd, ext); err != nil {
+			return
+		}
+		length = binary.BigEndian.Uint64(ext)
+	}
+	if length > 1<<20 {
+		err = fmt.Errorf("frame too large: %d", length)
+		return
+	}
+	var mask [4]byte
+	if masked {
+		if _, err = io.ReadFull(rd, mask[:]); err != nil {
+			return
+		}
+	}
+	payload = make([]byte, length)
+	if _, err = io.ReadFull(rd, payload); err != nil {
+		return
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= mask[i%4]
+		}
+	}
+	return
+}
+
+func wsWriteFrame(conn net.Conn, op byte, payload []byte) error {
+	head := []byte{0x80 | op}
+	switch n := len(payload); {
+	case n < 126:
+		head = append(head, byte(n))
+	case n <= 0xFFFF:
+		head = append(head, 126, byte(n>>8), byte(n))
+	default:
+		head = append(head, 127)
+		var ext [8]byte
+		binary.BigEndian.PutUint64(ext[:], uint64(n))
+		head = append(head, ext[:]...)
+	}
+	if _, err := conn.Write(head); err != nil {
+		return err
+	}
+	_, err := conn.Write(payload)
+	return err
+}
+
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", withCommonHeaders(handleIndex))
 	mux.HandleFunc("/fonts/iransans.woff2", withCommonHeaders(handleFont))
 	mux.HandleFunc("/echo", withCommonHeaders(handleEcho))
 	mux.HandleFunc("/health", withCommonHeaders(handleHealth))
+	mux.HandleFunc("/status/", withCommonHeaders(handleStatus))
+	mux.HandleFunc("/redirect/", withCommonHeaders(handleRedirect))
+	mux.HandleFunc("/delay/", withCommonHeaders(handleDelay))
+	mux.HandleFunc("/bytes/", withCommonHeaders(handleBytes))
+	mux.HandleFunc("/cookies", withCommonHeaders(handleCookies))
+	mux.HandleFunc("/ws", withCommonHeaders(handleWS))
 
 	addr := ":8080"
 	log.Printf("ppm-test-site listening on %s", addr)

@@ -1178,6 +1178,46 @@ export function SettingsPage() {
 											options={LOCALES.map((l) => ({ value: l.code, label: l.nativeName }))}
 										/>
 									</SettingRow>
+									<SettingRow
+										title={
+											<span className="flex items-center gap-2">
+												<IconActivity size={16} stroke={1.5} className="shrink-0 text-icon" />
+												{t("requestLogRetention")}
+											</span>
+										}
+										desc={t("requestLogRetentionDesc")}
+									>
+										<Input
+											className="w-[120px] tabular-nums"
+											dir="ltr"
+											type="number"
+											min={0}
+											value={data.request_log_retention_days ?? 30}
+											onChange={(e) =>
+												setData((p) => ({ ...p, request_log_retention_days: Math.max(0, Number(e.target.value) || 0) }))
+											}
+										/>
+									</SettingRow>
+									<SettingRow
+										title={
+											<span className="flex items-center gap-2">
+												<IconHistory size={16} stroke={1.5} className="shrink-0 text-icon" />
+												{t("auditLogRetention")}
+											</span>
+										}
+										desc={t("auditLogRetentionDesc")}
+									>
+										<Input
+											className="w-[120px] tabular-nums"
+											dir="ltr"
+											type="number"
+											min={0}
+											value={data.audit_log_retention_days ?? 0}
+											onChange={(e) =>
+												setData((p) => ({ ...p, audit_log_retention_days: Math.max(0, Number(e.target.value) || 0) }))
+											}
+										/>
+									</SettingRow>
 								</div>
 							</FramePanel>
 						</Frame>

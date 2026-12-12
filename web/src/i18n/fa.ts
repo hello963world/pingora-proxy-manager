@@ -319,6 +319,10 @@ export const fa = {
 	cfSeconds: 'ثانیه',
 	cfErrInvalidToken: 'توکن کلودفلر نامعتبر است',
 	cfErrNotConnected: 'کلودفلر متصل نیست؛ ابتدا توکن را وصل کنید',
+	requestLogRetention: "نگهداری لاگ درخواست‌ها (روز)",
+	requestLogRetentionDesc: "لاگ‌های قدیمی‌تر از این مدت به‌صورت خودکار حذف می‌شوند؛ ۰ یعنی نامحدود و بدون حذف خودکار",
+	auditLogRetention: "نگهداری لاگ حسابرسی (روز)",
+	auditLogRetentionDesc: "رویدادهای حسابرسی قدیمی‌تر از این مدت به‌صورت خودکار حذف می‌شوند؛ ۰ یعنی نامحدود و بدون حذف خودکار",
 };
 
 export type Dict = typeof fa;

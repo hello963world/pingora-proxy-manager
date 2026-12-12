@@ -1,0 +1,59 @@
+<h1>Panel Domain</h1>
+<p class="lede">The panel domain is a public domain that the administrator chooses for the admin panel so that the panel is reachable over standard HTTPS instead of the raw port 81. After the domain is registered, everything is automatic: the managed proxy host and the Let's Encrypt certificate are created, and once issuance completes, the certificate is attached to the host and SSL is forced — with no additional manual steps.</p>
+
+<h2>How Does It Work?</h2>
+<ol>
+  <li>A managed proxy host is created: your domain is forwarded to <code>http://127.0.0.1:81</code> (the API and panel on loopback). If a host with the same domain already points to port 81, that host is adopted as the managed host; if it points somewhere else, a conflict error is returned.</li>
+  <li>A certificate record for the domain is found or created, and the issuance request is placed on the normal ACME queue.</li>
+  <li>When issuance completes, the ACME publishing path attaches the certificate to the managed host and enables <strong>Force SSL</strong> on it.</li>
+  <li>The status is kept in the settings document and displayed in the "Panel Domain" section of the panel's settings page.</li>
+</ol>
+<div class="callout callout-info">
+  <p class="callout-title">Why Is Loopback Allowed Here?</p>
+  <p>Public proxy-host validation rejects loopback targets (SSRF protection). The panel's managed host is created directly through an internal path, and the data plane's connection guard allows a loopback upstream only for that single host — whose identifier is specified in the snapshot. This exception is not generalized to any other host.</p>
+</div>
+
+<h2>Prerequisites</h2>
+<ul>
+  <li>The domain's DNS record must point to this server; HTTP-01 issuance requires public access on port 80.</li>
+  <li>The <code>PPM_ACME_EMAIL</code> variable must be set so the ACME module is enabled — see the <a href="#/install">Install and Run</a> page.</li>
+  <li>The domain must be a specific DNS name: wildcards (<code>*.example.com</code>) and IP literals are not accepted, and an <code>invalid_domain</code> error is returned.</li>
+</ul>
+
+<h2>Registering the Domain</h2>
+<h3>From the Panel</h3>
+<p>On the <a href="#/settings">Settings</a> page, in the "Panel Domain" section, enter the domain and save. While the status is "pending", the page refreshes the status every few seconds; once issuance completes, the "active" status and the certificate expiry date are displayed.</p>
+<h3>From the API</h3>
+<pre><code>curl -X PUT https://ppm.example.com/api/panel-domain \
+  -H "Authorization: Bearer &lt;token&gt;" \
+  -H 'Content-Type: application/json' \
+  -d '{"domain": "ppm.example.com"}'</code></pre>
+<p>The same can be done with the CLI: <code>ppm panel-domain set ppm.example.com</code> — see the <a href="#/cli">Command-Line Interface</a> page.</p>
+
+<h2>Statuses</h2>
+<table>
+  <thead><tr><th>Status</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>unset</code></td><td>No domain has been registered for the panel</td></tr>
+    <tr><td><code>pending</code></td><td>The host has been created and certificate issuance is in the ACME queue</td></tr>
+    <tr><td><code>active</code></td><td>The certificate has been issued and attached, and Force SSL is enabled</td></tr>
+    <tr><td><code>failed</code></td><td>Issuance or publishing failed; the error text appears in the <code>error</code> field of the status response</td></tr>
+  </tbody>
+</table>
+<pre><code>GET /api/panel-domain
+
+{
+  "domain": "ppm.example.com",
+  "status": "active",
+  "proxy_host_id": 4,
+  "certificate_id": 6,
+  "expires_at": 1773187200,
+  "error": null
+}</code></pre>
+
+<h2>Changing or Removing the Domain</h2>
+<p>Registering a new domain replaces the previous one: the previous managed host and certificate are deleted, and the issuance cycle starts over for the new domain. Complete removal is done with the delete button in the panel or <code>DELETE /api/panel-domain</code>; after removal, the panel is reachable only via port 81 (localhost).</p>
+<div class="callout callout-warn">
+  <p class="callout-title">Automatic Renewal</p>
+  <p>The panel domain's certificate, like all other certificates, is part of the automatic ACME renewal cycle (a 30-day window), and renewal is published to the data plane without a restart; you do not need to do anything for renewal.</p>
+</div>

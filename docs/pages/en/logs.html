@@ -1,0 +1,67 @@
+<h1>Logs</h1>
+<p>The Logs page has two tabs: "Request Logs", which is the structured monitor of traffic passing through the data plane, and "Text Log", which shows the raw access log lines. The audit log (the history of panel user operations) has its own separate page and is explained at the end of this guide.</p>
+
+<h2>The Request Logs Tab — Monitor</h2>
+<p>Every request that passes through the data plane — including port 80 redirects and early rejections — is recorded as a row in this monitor. Logging never blocks the proxy path; the retention cap is the newest 50,000 rows, and older ones are deleted automatically.</p>
+
+<h3>Statistic Chips</h3>
+<table>
+<thead>
+<tr><th>Chip</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Requests Today</td><td>The number of requests since the start of today (UTC)</td></tr>
+<tr><td>Request Logs</td><td>The total number of recorded rows</td></tr>
+<tr><td>2xx / 3xx / 4xx / 5xx</td><td>Counts by status code class</td></tr>
+<tr><td>Average Latency</td><td>The average response time, in milliseconds</td></tr>
+</tbody>
+</table>
+
+<h3>Filters</h3>
+<table>
+<thead>
+<tr><th>Filter</th><th>Behavior</th></tr>
+</thead>
+<tbody>
+<tr><td>Search</td><td>Text search in the rows; applied after a 300-millisecond pause and returns to the first page</td></tr>
+<tr><td>Host</td><td>Only the requests of a specific domain (such as <code dir="ltr">example.com</code>)</td></tr>
+<tr><td>Status</td><td>The 2xx to 5xx classes or specific codes (200, 301, 404, 502, …)</td></tr>
+<tr><td>Method</td><td>GET, POST, PUT, PATCH, DELETE, HEAD, or OPTIONS</td></tr>
+<tr><td>Live</td><td>Automatic refresh every 3 seconds; skipped while the browser tab is hidden</td></tr>
+</tbody>
+</table>
+
+<h3>Table and Row Details</h3>
+<p>The table shows 20 rows per page, with columns for time, method, host, path, status, latency (values above one second in a warning color), response size, client IP, and upstream. Click any row to open the full details:</p>
+<pre><code>id, time, method, host, path, status, latency,
+response_bytes, client_ip, upstream, user_agent</code></pre>
+<p>From the details you can see <code dir="ltr">user_agent</code> and the exact response size, which are not in the table's compact view. Latency above one second is usually a sign of upstream slowness, not of the proxy itself; the upstream column shows which destination the request went to.</p>
+
+<h2>The Text Log Tab</h2>
+<p>The text view shows the raw lines of the data-plane access log file (<code dir="ltr">/data/logs/access.log</code>); each line is <code dir="ltr">key=value</code> pairs:</p>
+<pre><code>ts=... host=example.com ip=203.0.113.7 method=GET uri=/ status=200 tls=true</code></pre>
+<table>
+<thead>
+<tr><th>Control</th><th>Behavior</th></tr>
+</thead>
+<tbody>
+<tr><td>Log Source</td><td>"Global" for all lines, or a specific proxy host for only that host's lines (based on its domains)</td></tr>
+<tr><td>Search</td><td>Text filter over the displayed lines</td></tr>
+<tr><td>Auto Refresh</td><td>Re-reads the log every 3 seconds</td></tr>
+</tbody>
+</table>
+<p>In the text view, each line's status code is colored by its class (2xx and 3xx green, 4xx warning, 5xx red). By default, the newest lines are returned.</p>
+
+<h2>Audit Log</h2>
+<p>The "Audit Log" page is the history of operations performed in the panel itself, not site traffic. Each row includes the acting user (name and ID), the operation (such as create, edit, delete, enable/disable, renew, download, two-factor login, and Cloudflare operations), the entity and its ID, and the time. With the "Filter" box you can search by username, operation, or entity; the list is paginated (12 rows per page).</p>
+<div class="callout">
+<p>The practical difference: for "who deleted this host yesterday?" go to the audit log; for "why did this request get a 502?" go to the request-log monitor. Certificate downloads and Cloudflare token changes are also among the events recorded in the audit log.</p>
+</div>
+
+<h2>Example</h2>
+<p>Root-causing a 502 error for a domain:</p>
+<pre><code>1. "Request Logs" tab → Host filter: shop.example.com
+2. Status filter: 502
+3. Click the newest row: look at the upstream and latency
+4. If the latency is near the connect timeout, check the destination service;
+   if the upstream is empty or wrong, fix the proxy host</code></pre>

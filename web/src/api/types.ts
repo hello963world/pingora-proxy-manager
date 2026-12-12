@@ -241,5 +241,7 @@ export interface SettingsData {
 	default_custom_html?: string;
 	force_ssl_admin?: boolean;
 	session_timeout_minutes?: number;
+	request_log_retention_days?: number;
+	audit_log_retention_days?: number;
 	[key: string]: unknown;
 }

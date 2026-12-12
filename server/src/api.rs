@@ -2110,12 +2110,52 @@ async fn settings_put_h(
     // Preserve the stored Cloudflare token across settings saves and
     // ignore any token sent here — it is set only via
     // /api/cloudflare/token after live verification.
-    let existing = crate::cloudflare::stored_token(&st.store);
+    let existing_doc = st.store.settings_get().unwrap_or_else(|_| json!({}));
+    let existing = existing_doc
+        .get(crate::cloudflare::TOKEN_KEY)
+        .and_then(|v| v.as_str())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
     let mut body = body;
     let obj = body.as_object_mut().expect("checked object above");
     obj.remove(crate::cloudflare::TOKEN_KEY);
     if let Some(token) = existing {
         obj.insert(crate::cloudflare::TOKEN_KEY.to_string(), json!(token));
+    }
+    // Log-retention keys survive a PUT that does not mention them
+    // (merge semantics for these two keys, like the token above): a
+    // settings save from a form that does not carry them must not
+    // silently reset retention to the defaults. An explicit value is
+    // normalized/clamped to whole days in 0..=3650; an explicit null
+    // removes the key (back to the default); anything non-numeric is
+    // rejected instead of being stored to fail later.
+    for key in [
+        crate::store::REQUEST_LOG_RETENTION_KEY,
+        crate::store::AUDIT_LOG_RETENTION_KEY,
+    ] {
+        match obj.get(key).cloned() {
+            None => {
+                if let Some(days) = existing_doc
+                    .get(key)
+                    .and_then(crate::store::normalize_retention_days)
+                {
+                    obj.insert(key.to_string(), json!(days));
+                }
+            }
+            Some(Value::Null) => {
+                obj.remove(key);
+            }
+            Some(value) => match crate::store::normalize_retention_days(&value) {
+                Some(days) => {
+                    obj.insert(key.to_string(), json!(days));
+                }
+                None => {
+                    return Err(bad(&format!(
+                        "{key} must be an integer number of days"
+                    )));
+                }
+            },
+        }
     }
     st.store.settings_put(&body).map_err(|e| bad(&e))?;
     st.store.audit(auth.id, "update", "settings", 0);
@@ -2664,6 +2704,68 @@ mod tests {
         )
         .await
         .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settings_retention_keys_survive_put_and_are_clamped() {
+        let (st, dir) = test_state("retention-settings");
+        let admin_id = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, admin_id);
+
+        // Set both retention keys (one absurd, clamped to 3650).
+        let r = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({
+                "request_log_retention_days": 14,
+                "audit_log_retention_days": 999_999,
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.0["request_log_retention_days"], json!(14));
+        assert_eq!(r.0["audit_log_retention_days"], json!(3650));
+
+        // A later PUT that does not mention them must not reset them.
+        let r = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"allow_private_upstreams": true})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.0["request_log_retention_days"], json!(14));
+        assert_eq!(r.0["audit_log_retention_days"], json!(3650));
+        let stored = st.store.settings_get().unwrap();
+        assert_eq!(stored["request_log_retention_days"], json!(14));
+        assert_eq!(stored["audit_log_retention_days"], json!(3650));
+
+        // Negative clamps to 0 (keep forever); explicit null removes
+        // the key (back to the default); non-numeric is rejected.
+        let r = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"request_log_retention_days": -3})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.0["request_log_retention_days"], json!(0));
+        let r = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"request_log_retention_days": null})),
+        )
+        .await
+        .unwrap();
+        assert!(r.0.get("request_log_retention_days").is_none());
+        let r = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"audit_log_retention_days": "soon"})),
+        )
+        .await;
+        assert_eq!(r.unwrap_err().0, StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

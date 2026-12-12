@@ -1,0 +1,203 @@
+<h1>Complete CLI Guide — the <code>ppm</code> Command</h1>
+<p>The Pingora Proxy Manager command-line client is a single Rust binary named <code>ppm</code> that works against the same REST API as the panel. Everything that can be done from the web interface — managing hosts, certificates, users, settings, logs, and Cloudflare — can also be done from the CLI, and its output is designed for both interactive use (a readable table) and scripting (<code>--json</code>).</p>
+
+<h2>Building and Installing</h2>
+<p>The CLI source lives in the repository's <code>cli/</code> directory and has no runtime dependencies; the output is a standalone binary:</p>
+<pre><code>cd cli
+cargo build --release
+# the binary is built at the following path:
+# cli/target/release/ppm
+
+# install it on the system (optional):
+sudo install -m 0755 target/release/ppm /usr/local/bin/ppm</code></pre>
+<pre><code>$ ppm --version
+ppm 0.1.0</code></pre>
+
+<h2>Configuration and Precedence</h2>
+<p>The panel address and session token are stored in a config file:</p>
+<table>
+<thead><tr><th>Item</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>Config file path</td><td><code>$XDG_CONFIG_HOME/ppm/config.json</code>, or <code>~/.config/ppm/config.json</code> if that is not set</td></tr>
+<tr><td>File contents</td><td>JSON with two keys, <code>url</code> and <code>token</code></td></tr>
+<tr><td>Permissions</td><td>The directory is created with <code>0700</code> permissions and the file with <code>0600</code>; the token is readable only by your user</td></tr>
+<tr><td>Default address</td><td><code>http://127.0.0.1:81</code></td></tr>
+</tbody>
+</table>
+<p>Value precedence, from highest to lowest:</p>
+<table>
+<thead><tr><th>Source</th><th>Panel address</th><th>Token</th></tr></thead>
+<tbody>
+<tr><td>1 — Flag</td><td><code>--url</code> (a global flag, usable at any level of a command)</td><td>—</td></tr>
+<tr><td>2 — Environment variable</td><td><code>PPM_URL</code></td><td><code>PPM_TOKEN</code></td></tr>
+<tr><td>3 — Config file</td><td>The <code>url</code> key</td><td>The <code>token</code> key</td></tr>
+</tbody>
+</table>
+<p>For Cloudflare commands, the <code>PPM_CF_ZONE</code> environment variable provides the default zone ID, and the <code>--zone</code> flag takes precedence over it.</p>
+<div class="callout"><p>For scripts and CI, the recommended pattern is this: set <code>PPM_URL</code> and <code>PPM_TOKEN</code> in the environment and do not create a config file at all. The token is the panel session JWT itself and works with the same access level as the user who issued it.</p></div>
+
+<h2>Login, Logout, and Two-Factor Authentication</h2>
+<pre><code># log in — if the password is not given as a flag, it is prompted for interactively
+ppm login --url https://panel.example.com --email admin@example.com
+# or:
+ppm login --email admin@example.com --password '...'
+
+ppm whoami     # show the current account (GET /api/auth/me)
+ppm logout     # remove the stored token (the panel address stays in the config)</code></pre>
+<p>If two-factor authentication (TOTP) is enabled on the account, the login response returns a challenge instead of a token; the CLI automatically prompts for the code and completes the flow with <code>POST /api/auth/login/2fa</code>:</p>
+<pre><code>$ ppm login --email admin@example.com
+Password: ********
+2FA code: 123456
+# the final token is stored in the config file</code></pre>
+<p>Changing the password is also interactive — the current password and the new password are prompted for:</p>
+<pre><code>ppm profile password</code></pre>
+
+<h2>Output and Exit Codes</h2>
+<ul>
+<li>Default mode: human-readable output — a fixed-width table for lists and a key/value view for details.</li>
+<li>The global <code>--json</code> flag: the raw API response is printed as formatted JSON; for scripting and piping to tools such as <code>jq</code>.</li>
+<li>Errors are printed to <code>stderr</code> in the format <code>error: &lt;server message&gt; (HTTP &lt;code&gt;)</code>; the message text is the server's <code>{"error": "..."}</code> itself.</li>
+</ul>
+<table>
+<thead><tr><th>Exit code</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>0</code></td><td>Success (running with no command prints the main help and returns this same code)</td></tr>
+<tr><td><code>1</code></td><td>Execution error: an API error, an unreachable server, invalid input</td></tr>
+<tr><td><code>2</code></td><td>Usage error: an unknown command or a wrong/missing argument</td></tr>
+</tbody>
+</table>
+<pre><code>ppm --json proxy-hosts list | jq '.[].domain_names'</code></pre>
+
+<h2>Core Commands</h2>
+<table>
+<thead><tr><th>Command</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm dashboard</code></td><td>Dashboard summary: resource counts, certificates nearing expiry, and the server version</td></tr>
+<tr><td><code>ppm system</code></td><td>Live resource usage of the host and the container</td></tr>
+<tr><td><code>ppm system history [--minutes N]</code></td><td>Resource sampling history; the allowed range is 5 to 1440 minutes, default 30; includes network in/out rates</td></tr>
+<tr><td><code>ppm settings get</code></td><td>Print the complete panel settings document</td></tr>
+<tr><td><code>ppm settings set &lt;KEY&gt; &lt;JSON&gt;</code></td><td>Change one key and save the whole document; the value is read as JSON, and a plain word is stored as a string</td></tr>
+<tr><td><code>ppm panel-domain get</code></td><td>The status of the panel's own domain and the progress of its certificate issuance</td></tr>
+<tr><td><code>ppm panel-domain set &lt;DOMAIN&gt;</code></td><td>Set or replace the panel domain</td></tr>
+<tr><td><code>ppm panel-domain remove</code></td><td>Remove the panel domain and its managed host/certificate</td></tr>
+<tr><td><code>ppm profile</code></td><td>Show the current account's profile</td></tr>
+<tr><td><code>ppm profile password</code></td><td>Change the password (interactive)</td></tr>
+<tr><td><code>ppm version</code></td><td>The CLI version plus the server version and status from <code>/api/health</code>; if the server is unreachable, exit code 1 is returned</td></tr>
+</tbody>
+</table>
+<pre><code>$ ppm version
+ppm 0.1.0
+server 0.1.0 (ok)
+
+$ ppm settings set default_locale '"fa"'
+$ ppm panel-domain set panel.example.com</code></pre>
+
+<h2>Resources — a Uniform CRUD Pattern</h2>
+<p>Six panel resources work with exactly one pattern: <code>proxy-hosts</code>, <code>redirection-hosts</code>, <code>dead-hosts</code>, <code>streams</code>, <code>access-lists</code>, and <code>users</code>. Every resource has these subcommands:</p>
+<table>
+<thead><tr><th>Subcommand</th><th>API equivalent</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>list</code></td><td><code>GET /api/&lt;resource&gt;</code></td><td>A table of all records</td></tr>
+<tr><td><code>get &lt;ID&gt;</code></td><td><code>GET /api/&lt;resource&gt;/&lt;id&gt;</code></td><td>The detail view of one record</td></tr>
+<tr><td><code>create</code></td><td><code>POST /api/&lt;resource&gt;</code></td><td>Create a new record</td></tr>
+<tr><td><code>update &lt;ID&gt;</code></td><td><code>PUT /api/&lt;resource&gt;/&lt;id&gt;</code></td><td>Edit; the complete document is saved</td></tr>
+<tr><td><code>delete &lt;ID&gt;</code></td><td><code>DELETE /api/&lt;resource&gt;/&lt;id&gt;</code></td><td>Delete a record</td></tr>
+<tr><td><code>toggle &lt;ID&gt;</code></td><td><code>POST /api/&lt;resource&gt;/&lt;id&gt;/toggle</code></td><td>Enable/disable — offered in the CLI for every resource except <code>access-lists</code></td></tr>
+</tbody>
+</table>
+<p>In <code>create</code> and <code>update</code> there are two ways to supply fields, and they combine:</p>
+<ul>
+<li><strong>Field flags</strong> — for each resource's common fields (the tables below).</li>
+<li><strong><code>--data '&lt;JSON&gt;'</code></strong> — a JSON object that is merged over the flag values, and in a conflict the <code>--data</code> value wins. Fields without a flag (such as <code>locations</code> on a proxy host or the authentication items on an access list) can only be set this way.</li>
+</ul>
+<p>Boolean fields each have two flags: <code>--ssl-forced</code> to set and <code>--no-ssl-forced</code> to clear; in <code>update</code>, if neither is given, the stored value is left untouched.</p>
+
+<h3>Field Flags per Resource</h3>
+<table>
+<thead><tr><th>Resource</th><th>Flags</th></tr></thead>
+<tbody>
+<tr><td><code>proxy-hosts</code></td><td><code>--domain</code> (repeatable), <code>--scheme http|https</code>, <code>--host</code>, <code>--port</code>, <code>--certificate-id</code>, <code>--access-list-id</code>, <code>--ssl-forced</code>, <code>--http2</code>, <code>--hsts</code>, <code>--block-exploits</code>, <code>--websocket</code> (+ a <code>--no-*</code> counterpart for each boolean)</td></tr>
+<tr><td><code>redirection-hosts</code></td><td><code>--domain</code> (repeatable), <code>--scheme</code>, <code>--target</code> (the destination domain), <code>--http-code 301|302|307|308</code>, <code>--certificate-id</code>, <code>--preserve-path</code>, <code>--ssl-forced</code></td></tr>
+<tr><td><code>dead-hosts</code></td><td><code>--domain</code> (repeatable), <code>--certificate-id</code>, <code>--ssl-forced</code></td></tr>
+<tr><td><code>streams</code></td><td><code>--listen-port</code>, <code>--protocol tcp</code>, <code>--host</code>, <code>--port</code>, <code>--certificate-id</code>, <code>--ssl</code> (TLS termination on the inbound port)</td></tr>
+<tr><td><code>access-lists</code></td><td><code>--name</code>, <code>--satisfy-any</code>, <code>--pass-auth</code>; client rules and Basic Auth items via <code>--data</code></td></tr>
+<tr><td><code>users</code></td><td><code>--name</code>, <code>--email</code>, <code>--password</code> (required on create; on update it means the new password), <code>--roles</code> — the roles <code>admin</code>, <code>user</code>, <code>viewer</code>; repeatable or comma-separated</td></tr>
+</tbody>
+</table>
+<pre><code># create a proxy host
+ppm proxy-hosts create --domain shop.example.com --scheme http \
+  --host 127.0.0.1 --port 8080 --ssl-forced --websocket
+
+# an advanced field with --data (separate paths / locations)
+ppm proxy-hosts create --domain app.example.com --host 127.0.0.1 --port 9000 \
+  --data '{"locations":[{"path":"/api","forward_scheme":"http","forward_host":"127.0.0.1","forward_port":9001}]}'
+
+# partial update and enable/disable
+ppm proxy-hosts update 4 --port 8081
+ppm proxy-hosts toggle 4
+ppm streams create --listen-port 3306 --protocol tcp --host 10.0.0.5 --port 3306
+ppm users create --name "Ops" --email ops@example.com --password '...' --roles user,viewer</code></pre>
+<div class="callout"><p>In <code>streams</code>, only the <code>tcp</code> protocol is supported; the data plane returns an explicit error for UDP and for TLS termination on streams, and this limitation is documented in the <code>--protocol</code> flag itself as well.</p></div>
+
+<h2>Certificates</h2>
+<p>In addition to the CRUD pattern, certificates have dedicated actions:</p>
+<table>
+<thead><tr><th>Command</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm certificates list / get &lt;ID&gt;</code></td><td>List certificates and view their details</td></tr>
+<tr><td><code>ppm certificates create</code></td><td>Create a certificate; <code>--provider letsencrypt|custom</code>, repeatable <code>--domain</code>, for custom: <code>--cert-file</code> and <code>--key-file</code> (PEM files); if <code>--cert-file</code> is given the default provider is custom, otherwise letsencrypt; <code>--auto-renew</code> for automatic ACME renewal</td></tr>
+<tr><td><code>ppm certificates update &lt;ID&gt;</code></td><td>Edit; PEM files that are not given keep their stored values</td></tr>
+<tr><td><code>ppm certificates renew &lt;ID&gt;</code></td><td>Queue an ACME renewal (letsencrypt only)</td></tr>
+<tr><td><code>ppm certificates validate &lt;ID&gt;</code></td><td>Inspect the stored certificate file: chain, validity period, and key match</td></tr>
+<tr><td><code>ppm certificates test-http &lt;ID&gt;</code></td><td>A plain HTTP probe of all of the certificate's domains and a reachability report</td></tr>
+<tr><td><code>ppm certificates acme &lt;ID&gt;</code></td><td>The latest ACME request and its queue status for that certificate</td></tr>
+<tr><td><code>ppm certificates download &lt;ID&gt; [--out FILE]</code></td><td>Download the certificate and private key (admin only, recorded in the audit log); without <code>--out</code> it is printed to standard output, and with <code>--out</code> the certificate is written to FILE and the key to <code>FILE.key</code></td></tr>
+<tr><td><code>ppm certificates delete &lt;ID&gt;</code></td><td>Delete a certificate; if the certificate is in use on a host, the server returns a 409 error</td></tr>
+</tbody>
+</table>
+<pre><code>ppm certificates create --domain example.com --domain www.example.com --auto-renew
+ppm certificates create --provider custom --domain internal.example.com \
+  --cert-file ./fullchain.pem --key-file ./privkey.pem
+ppm certificates renew 3
+ppm certificates download 3 --out ./example.pem</code></pre>
+
+<h2>Logs and Auditing</h2>
+<table>
+<thead><tr><th>Command</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm logs requests</code></td><td>Search the request log; flags: <code>--page</code> (default 1), <code>--page-size</code> (default 20, maximum 200), <code>--host</code> (exact match), <code>--status</code> (an exact code such as 200 or a class such as 4xx), <code>--method</code>, <code>--q</code> (free text over path and host)</td></tr>
+<tr><td><code>ppm logs stats</code></td><td>Request log summary: total, today, counts by status class, and average latency</td></tr>
+<tr><td><code>ppm logs text</code></td><td>The data plane text log; <code>--source global</code> (the default) or a proxy host ID, <code>--limit</code> (default 300, maximum 1000 lines)</td></tr>
+<tr><td><code>ppm audit-log list</code></td><td>The audit log, newest first; <code>--page</code> (25 records per page) or <code>--limit</code> to fetch at most N records in one output</td></tr>
+</tbody>
+</table>
+<pre><code>ppm logs requests --status 5xx --page-size 50
+ppm logs text --source 4 --limit 100
+ppm audit-log list --limit 10</code></pre>
+
+<h2>Cloudflare</h2>
+<p>The <code>ppm cloudflare</code> group works against the Cloudflare API connected to the panel (admin only). The <code>--zone</code> flag is present on every zone-scoped command and is also read from <code>PPM_CF_ZONE</code>.</p>
+<table>
+<thead><tr><th>Command</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm cloudflare status</code></td><td>Connection status: whether it is connected, the masked token (only the last 4 characters), and the account email</td></tr>
+<tr><td><code>ppm cloudflare connect [--token T]</code></td><td>Connect an API token; the token is verified live with Cloudflare before it is stored, and an invalid token is rejected with the <code>invalid_token</code> error; without the flag, the token is prompted for</td></tr>
+<tr><td><code>ppm cloudflare disconnect</code></td><td>Remove the stored token and disconnect</td></tr>
+<tr><td><code>ppm cloudflare zones</code></td><td>List the account's zones with status and plan</td></tr>
+<tr><td><code>ppm cloudflare dns list --zone Z</code></td><td>List the zone's DNS records</td></tr>
+<tr><td><code>ppm cloudflare dns create --zone Z --type T --name N --content C [--ttl S] [--proxied] [--priority N]</code></td><td>Create a record; allowed types: A, AAAA, CNAME, MX, TXT, SRV, CAA, NS, PTR; a TTL value of 1 means automatic</td></tr>
+<tr><td><code>ppm cloudflare dns update --zone Z &lt;RECORD_ID&gt; [same flags]</code></td><td>Edit a record; only the fields given are changed; <code>--no-proxied</code> to turn off Cloudflare proxying</td></tr>
+<tr><td><code>ppm cloudflare dns delete --zone Z &lt;RECORD_ID&gt;</code></td><td>Delete a record</td></tr>
+<tr><td><code>ppm cloudflare settings get --zone Z</code></td><td>Show selected zone settings (SSL/TLS, security, speed, and cache)</td></tr>
+<tr><td><code>ppm cloudflare settings set --zone Z &lt;KEY&gt; &lt;VALUE&gt;</code></td><td>Change one setting; a <code>true/false</code> value becomes a boolean, an integer becomes a number, and anything else becomes a string</td></tr>
+<tr><td><code>ppm cloudflare purge --zone Z (--all | --url U [--url U...])</code></td><td>Purge the zone cache: everything, or a list of URLs</td></tr>
+<tr><td><code>ppm cloudflare cache get --zone Z</code></td><td>Show Tiered Cache and Cache Reserve (an empty value means the zone's plan does not include that feature)</td></tr>
+<tr><td><code>ppm cloudflare cache set --zone Z [--tiered on|off] [--reserve on|off]</code></td><td>Change the advanced cache settings</td></tr>
+</tbody>
+</table>
+<pre><code>export PPM_CF_ZONE=&lt;zone-id&gt;
+ppm cloudflare zones
+ppm cloudflare dns create --type A --name www.example.com --content 203.0.113.10 --proxied
+ppm cloudflare settings set always_use_https true
+ppm cloudflare purge --all</code></pre>
+<div class="callout"><p>The Cloudflare token is never returned in full in any CLI or API output; only the masked form is visible in <code>status</code>, and it is not present at all in the <code>GET /api/settings</code> response.</p></div>

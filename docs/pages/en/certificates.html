@@ -1,0 +1,75 @@
+<h1>Certificates</h1>
+<p>The Certificates page manages all of the system's TLS certificates. Each certificate is either issued automatically by <span dir="ltr">Let's Encrypt</span> or uploaded as a custom certificate. After issuance or upload, the certificate is published to the data plane without a restart and without interrupting existing connections, and new TLS connections pick it up from that moment on. The page's table shows the domains, issuer, and expiry status for each certificate: a green "N days left" badge, yellow for 30 days or less, "Expires today", and a red "Expired".</p>
+
+<h2>Creating a Let's Encrypt Certificate</h2>
+<p>In the create form, select <span dir="ltr">Let's Encrypt</span> as the issuer and enter the domains (one domain per line). The record is created with a pending status and the request enters the ACME queue; the ACME worker performs the issuance in the background and the request status (queued, processing, retrying, done, failed) is updated.</p>
+<div class="callout">
+<p>Prerequisites: the <code dir="ltr">PPM_ACME_EMAIL</code> environment variable must be set on the container; without it, the ACME module reports as "not configured" and no issuance takes place. With <code dir="ltr">PPM_ACME_STAGING=1</code>, the <span dir="ltr">Let's Encrypt</span> staging environment is selected, and the default is the production environment. Never test against a real domain with the production environment; the <span dir="ltr">Let's Encrypt</span> rate limits are strict.</p>
+</div>
+
+<h2>How ACME Works</h2>
+<p>Issuance is performed with the <span dir="ltr">HTTP-01</span> challenge:</p>
+<ol>
+<li>An order is registered with <span dir="ltr">Let's Encrypt</span> for each domain.</li>
+<li>The challenge token is registered in a store shared with the data plane.</li>
+<li>The certificate authority reads the <code dir="ltr">/.well-known/acme-challenge/&lt;token&gt;</code> path from outside, on port 80. This path is checked before any HTTPS redirect and before host routing, so the challenge works even for a domain that has no host yet and even on hosts with Force SSL enabled.</li>
+<li>After validation, the certificate is issued, written atomically to disk, and published to the data plane; the challenge tokens are cleared on every path (success or failure).</li>
+</ol>
+<table>
+<thead>
+<tr><th>Data</th><th>Storage Path</th><th>File Permissions</th></tr>
+</thead>
+<tbody>
+<tr><td>ACME account credentials</td><td><code dir="ltr">/data/acme/account.json</code></td><td>0600</td></tr>
+<tr><td>Certificate and chain</td><td><code dir="ltr">/data/certs/&lt;id&gt;.crt</code></td><td>—</td></tr>
+<tr><td>Private key</td><td><code dir="ltr">/data/certs/&lt;id&gt;.key</code></td><td>0600</td></tr>
+</tbody>
+</table>
+<p>At boot, all certificates on disk are read and loaded into the data plane; a corrupt or expired certificate is skipped and its error is logged, but boot is not halted.</p>
+<div class="callout">
+<p>The DNS-01 challenge is not implemented yet; wildcard certificates (<code dir="ltr">*.example.com</code>) and domains whose port 80 is not reachable cannot be issued in this build.</p>
+</div>
+
+<h2>Automatic Renewal</h2>
+<p>The renewal scheduler runs inside the same binary: it scans the certificates table once at boot and then every 24 hours. A <span dir="ltr">Let's Encrypt</span> certificate is renewed when its automatic renewal is enabled and 30 days or less remain until expiry (or less than one third of the certificate's total lifetime, whichever comes first). At each renewal, a fresh private key is generated and the new certificate atomically replaces the previous one. Transient network errors are retried with a backoff of 1 hour, 6 hours, and 24 hours (at most 3 attempts per day); a validation error (such as the challenge not being reached) has no automatic retry, and the record is marked "failed" with the certificate authority's message so that you can fix the DNS or configuration issue.</p>
+
+<h2>Uploading a Custom Certificate</h2>
+<p>Select "Custom Certificate" as the issuer, enter the domains, and paste the full certificate text and the private key into the two PEM fields:</p>
+<table>
+<thead>
+<tr><th>Field</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Certificate text (PEM)</td><td>The certificate chain in PEM format; the first certificate in the chain is the leaf (domain) certificate</td></tr>
+<tr><td>Private key text (PEM)</td><td>The private key corresponding to that certificate</td></tr>
+</tbody>
+</table>
+<p>On save, both PEMs are parsed and the key is checked against the certificate; a mismatched pair is rejected. The PEM text does not enter the database and is not returned in any response; the files are written to disk and the key file has 0600 permissions from the moment it is created. When editing, if you leave the PEM fields empty, the existing files are kept.</p>
+
+<h2>Operations on Each Certificate</h2>
+<table>
+<thead>
+<tr><th>Operation</th><th>Behavior</th></tr>
+</thead>
+<tbody>
+<tr><td>Renew</td><td>Queues a manual renewal in the ACME queue without the 30-day window check and runs the same issuance path. This is not possible for a custom certificate; a replacement certificate must be uploaded instead</td></tr>
+<tr><td>Validate</td><td>Reads the certificate file on disk and returns an inspection report (including the actual expiry date from the certificate itself); if the stored expiry date differs from the certificate, the record is corrected</td></tr>
+<tr><td>HTTP Test</td><td>Sends a simple HTTP probe on port 80 for each domain of the certificate (up to 9 domains) and reports the reachability and status code of each domain; useful for making sure the domain reaches this server before issuance</td></tr>
+<tr><td>Download</td><td>Downloads a JSON file containing the certificate details, the certificate text, and the private key</td></tr>
+<tr><td>Delete</td><td>If the certificate is attached to a host, deletion is rejected with an "in use" error; detach it from the host first</td></tr>
+</tbody>
+</table>
+<div class="callout">
+<p>Downloading a certificate is only possible for the admin role and includes the private key; every download is recorded in the audit log. Keep the downloaded file as you would the private key itself.</p>
+</div>
+
+<h2>Example</h2>
+<p>Issuing a certificate for a site whose proxy host has just been created:</p>
+<pre><code>1. In "Certificates" → "Create New": Issuer = Let's Encrypt
+2. Domains:
+   example.com
+   www.example.com
+3. Save and wait a few moments; the record moves from pending to issued.
+4. In "Proxy Hosts", select this certificate on the host and turn on "Force SSL".
+5. Use "HTTP Test" to check that both domains reach the server.</code></pre>
+<p>If issuance fails, first check the domain's DNS and that port 80 is open; a validation error has no automatic retry, and after fixing the issue you must trigger a manual renewal.</p>

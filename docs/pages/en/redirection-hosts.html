@@ -1,0 +1,55 @@
+<h1>Redirection Hosts</h1>
+<p>A redirection host, instead of forwarding traffic, sends the browser to another domain with an HTTP redirect response; it is used for domain migration, unifying www and non-www, or permanently moving a service to a new domain. The redirect destination is a domain, not an internal service.</p>
+
+<h2>Form Fields</h2>
+<table>
+<thead>
+<tr><th>Field</th><th>Meaning</th><th>Note</th></tr>
+</thead>
+<tbody>
+<tr><td>Domains</td><td>The redirect's source domains, one domain per line</td><td>Required; a single-level wildcard is allowed</td></tr>
+<tr><td>Scheme</td><td>The destination protocol: <code dir="ltr">http</code> or <code dir="ltr">https</code></td><td>Default <code dir="ltr">https</code></td></tr>
+<tr><td>HTTP Code</td><td>The redirect status: 301, 302, 307, or 308</td><td>Default 302</td></tr>
+<tr><td>Destination Domain</td><td>The domain the user is sent to (<code dir="ltr">forward_domain</code>)</td><td>Required; a domain name only, without a path</td></tr>
+<tr><td>Certificate</td><td>The TLS certificate for the source domains; "None" means the redirect works over HTTP only</td><td>—</td></tr>
+<tr><td>Enabled</td><td>A disabled host does not take part in routing</td><td>Enabled by default</td></tr>
+</tbody>
+</table>
+
+<h2>Choosing the Status Code</h2>
+<table>
+<thead>
+<tr><th>Code</th><th>Meaning</th><th>Typical use</th></tr>
+</thead>
+<tbody>
+<tr><td>301</td><td>Permanent move; the request method may change to GET</td><td>Final domain migration (SEO)</td></tr>
+<tr><td>302</td><td>Temporary move; the method may change to GET</td><td>A temporary or trial redirect</td></tr>
+<tr><td>307</td><td>Temporary move, preserving the request method and body</td><td>Redirecting APIs during a transition period</td></tr>
+<tr><td>308</td><td>Permanent move, preserving the request method and body</td><td>Final migration of APIs</td></tr>
+</tbody>
+</table>
+
+<h2>Switches</h2>
+<table>
+<thead>
+<tr><th>Switch</th><th>Behavior</th><th>Default</th></tr>
+</thead>
+<tbody>
+<tr><td>Preserve Path</td><td>The original request path and query are carried over to the destination; for example, <code dir="ltr">old.example.com/a?x=1</code> becomes <code dir="ltr">https://new.example.com/a?x=1</code>. If it is off, all requests go to the root of the destination domain</td><td>On</td></tr>
+<tr><td>Force SSL</td><td>HTTP requests are first redirected to HTTPS on the same source domain, and then the main redirect is applied</td><td>Off</td></tr>
+<tr><td>HTTP/2 Support</td><td>Responding over HTTP/2 on the TLS connection</td><td>Off</td></tr>
+<tr><td>HSTS</td><td>Adds the <code dir="ltr">Strict-Transport-Security</code> header to HTTPS responses</td><td>Off</td></tr>
+<tr><td>Block Common Exploits</td><td>Blocks common attack patterns in the path and query before the redirect</td><td>On</td></tr>
+</tbody>
+</table>
+
+<h2>Example</h2>
+<p>The old domain <code dir="ltr">old.example.com</code> has permanently moved to <code dir="ltr">new.example.com</code> and paths must be preserved:</p>
+<pre><code>Domains:            old.example.com
+Scheme:             https
+HTTP Code:          301
+Destination Domain: new.example.com
+Preserve Path:      on
+Certificate:        old.example.com certificate
+Force SSL:          on</code></pre>
+<p>In this configuration, <code dir="ltr">http://old.example.com/docs/intro</code> is first sent to the HTTPS version of the same address and then, with a 301, to <code dir="ltr">https://new.example.com/docs/intro</code>. For the HTTPS version of the old domain to work, its certificate must be set on the host.</p>

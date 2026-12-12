@@ -1,0 +1,54 @@
+<h1>Monitoring</h1>
+<p>The Monitoring page shows resource usage of the server and the application container, both live and historically. Sampling is done in the background every 10 seconds and samples are kept for 48 hours; at the top of the page are the instantaneous tiles and at the bottom are the range charts.</p>
+
+<h2>Instantaneous Tiles</h2>
+<p>The tiles are read from <code dir="ltr">GET /api/system</code> and refreshed every 10 seconds; when the browser tab is hidden, refreshing stops and the last good data stays on the page.</p>
+<table>
+<thead>
+<tr><th>Tile</th><th>Value</th><th>Subline</th></tr>
+</thead>
+<tbody>
+<tr><td>Server CPU</td><td>Host CPU usage percentage</td><td>Number of cores</td></tr>
+<tr><td>Server memory</td><td>Host memory usage percentage (used = total − available)</td><td>Used / total, in GB</td></tr>
+<tr><td>Disk</td><td>Root disk usage percentage</td><td>Used / total, in GB</td></tr>
+<tr><td>System load</td><td>One-minute load average</td><td>The 1, 5, and 15 minute values</td></tr>
+<tr><td>Container CPU</td><td>Application container CPU usage percentage</td><td>Container uptime</td></tr>
+<tr><td>Container memory</td><td>Usage percentage of the container memory limit</td><td>RSS / limit, in GB; if no limit is defined, only the RSS is displayed</td></tr>
+</tbody>
+</table>
+
+<h2>Charts</h2>
+<p>Five area charts are drawn: server CPU, server memory, container CPU, container memory, and — in one full-width chart — network traffic. Moving the pointer over a chart shows the exact value of each point and its time.</p>
+<table>
+<thead>
+<tr><th>Chart</th><th>Series</th><th>Unit</th></tr>
+</thead>
+<tbody>
+<tr><td>Server / container CPU</td><td>One series</td><td>Percent</td></tr>
+<tr><td>Server / container memory</td><td>One series</td><td>Percent</td></tr>
+<tr><td>Network traffic</td><td>Two series: inbound (orange) and outbound (blue)</td><td>Bytes per second rate with automatic unit (B/s, KB/s, MB/s)</td></tr>
+</tbody>
+</table>
+<div class="callout">
+<p>The network traffic counters come from the data plane itself: outbound is the exact response bytes; inbound is calculated from the request's <code dir="ltr">Content-Length</code> plus a header estimate, so chunked bodies without a <code dir="ltr">Content-Length</code> are counted as less than reality in inbound.</p>
+</div>
+
+<h2>Ranges</h2>
+<table>
+<thead>
+<tr><th>Range</th><th>Chart data</th></tr>
+</thead>
+<tbody>
+<tr><td>Last 5 minutes</td><td>Raw 10-second samples</td></tr>
+<tr><td>Last 10 minutes</td><td>Raw 10-second samples</td></tr>
+<tr><td>Last 30 minutes (default)</td><td>Raw 10-second samples</td></tr>
+<tr><td>Last 3 hours</td><td>60-second averages</td></tr>
+<tr><td>Last 24 hours</td><td>300-second (5-minute) averages</td></tr>
+</tbody>
+</table>
+
+<h2>Live Mode</h2>
+<p>The "Live" button (<span dir="ltr">Live</span>) pins the charts to a moving time window: the time axis advances every second (a ticking seconds clock is shown next to the button) and fresh data is added to the chart every 10 seconds, in step with the server sampler. In live mode the lines genuinely scroll, even when the values are constant. Changing the range keeps live mode, and when the tab is hidden refreshing stops and resumes with one immediate refresh when the tab returns.</p>
+
+<h2>Example</h2>
+<p>To check the effect of a change on resources: turn on "Live" mode and set the range to "Last 10 minutes", apply the change (for example, enable a new host), and watch the container CPU and network traffic charts for a few minutes. To root-cause a slowdown in the past, select the "Last 24 hours" range and look on the server memory chart for a steady upward trend.</p>

@@ -1,0 +1,36 @@
+<h1>404 Hosts</h1>
+<p>A 404 host is a domain that deliberately answers every request with "not found" (404) and forwards no traffic. It is used to take a domain out of service without deleting it entirely, to park a domain, or to shut down an old subdomain — while the domain stays registered in the panel and remains manageable.</p>
+<div class="callout">
+<p>Do not confuse a 404 host with the "default host behavior" in the settings: the default host is for domains that have no host at all; a 404 host is for specific domains that you define explicitly.</p>
+</div>
+
+<h2>Form Fields</h2>
+<table>
+<thead>
+<tr><th>Field</th><th>Meaning</th><th>Note</th></tr>
+</thead>
+<tbody>
+<tr><td>Domains</td><td>The domains that receive a 404 response, one domain per line</td><td>Required; single-level wildcards are allowed</td></tr>
+<tr><td>Certificate</td><td>The domain's TLS certificate; with a certificate, the 404 response is also served over HTTPS</td><td>"None" means HTTP only</td></tr>
+<tr><td>Enabled</td><td>A disabled host is taken out of routing and the domain falls back to the default host behavior</td><td>Enabled by default</td></tr>
+</tbody>
+</table>
+
+<h2>Switches</h2>
+<table>
+<thead>
+<tr><th>Switch</th><th>Behavior</th><th>Default</th></tr>
+</thead>
+<tbody>
+<tr><td>Force SSL</td><td>HTTP requests are redirected to HTTPS and the 404 response is served over HTTPS</td><td>Off</td></tr>
+<tr><td>HTTP/2 Support</td><td>Serves responses over HTTP/2 on the TLS connection</td><td>Off</td></tr>
+<tr><td>HSTS</td><td>Adds the <code dir="ltr">Strict-Transport-Security</code> header to HTTPS responses</td><td>Off</td></tr>
+</tbody>
+</table>
+
+<h2>Example</h2>
+<p>The test subdomain <code dir="ltr">beta.example.com</code> is no longer used, but it must not reach any other service:</p>
+<pre><code>Domains:     beta.example.com
+Certificate: the example.com certificate (if HTTPS is needed)
+Enabled:     on</code></pre>
+<p>From this moment, every request to <code dir="ltr">beta.example.com</code> — on any path — receives a 404 response. If you later want to bring the service back, simply delete this record and create a proxy host for the same domain.</p>

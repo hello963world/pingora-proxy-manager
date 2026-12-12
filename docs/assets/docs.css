@@ -26,6 +26,12 @@
   font-display: swap;
 }
 @font-face {
+  font-family: "Geist Mono";
+  src: url("fonts/GeistMono-400.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
   font-family: "Inter";
   src: url("fonts/Inter-var.woff2") format("woff2");
   font-weight: 100 900;
@@ -135,7 +141,7 @@ a:hover { text-decoration: underline; }
 .menu-btn { display: none; }
 
 kbd {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px; line-height: 18px; padding: 0 6px;
   border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 6px;
   background: var(--surface); color: var(--muted); direction: ltr; display: inline-block;
@@ -153,7 +159,7 @@ kbd {
 
 /* ---------- Sidebar ---------- */
 .sidebar {
-  position: sticky; top: var(--header-h);
+  position: sticky; z-index: 1; top: var(--header-h);
   height: calc(100vh - var(--header-h));
   overflow-y: auto; overscroll-behavior: contain;
   padding: 18px 12px 36px;
@@ -176,8 +182,13 @@ kbd {
 .scrim { display: none; }
 
 /* ---------- Content ---------- */
-.main { min-width: 0; padding: 36px 36px 72px; }
-.prose { max-width: var(--content-w); margin: 0 auto; }
+.main { min-width: 0; padding: 36px 36px 72px; position: relative; z-index: 1; }
+.prose {
+  max-width: calc(var(--content-w) + 72px); margin: 0 auto;
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow-sm);
+  padding: 36px;
+}
 .prose h1 { font-size: 30px; line-height: 45px; font-weight: 700; margin-bottom: 12px; }
 .prose .lede { font-size: 16.5px; line-height: 30px; color: var(--muted); margin-bottom: 27px; }
 .prose h2 {
@@ -197,8 +208,8 @@ kbd {
 .prose img { max-width: 100%; border-radius: var(--radius); }
 
 .prose code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: .88em; direction: ltr; unicode-bidi: embed;
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .88em; direction: ltr; unicode-bidi: isolate;
   background: var(--code-bg); border: 1px solid var(--border);
   border-radius: 6px; padding: 0 6px;
 }
@@ -268,7 +279,7 @@ kbd {
 
 /* ---------- TOC rail ---------- */
 .toc {
-  position: sticky; top: var(--header-h);
+  position: sticky; z-index: 1; top: var(--header-h);
   height: calc(100vh - var(--header-h));
   overflow-y: auto; overscroll-behavior: contain;
   padding: 36px 18px; scrollbar-width: thin;
@@ -276,7 +287,7 @@ kbd {
 .toc-title { font-size: 12px; font-weight: 700; color: var(--muted); margin-bottom: 9px; }
 .toc-link {
   display: block; font-size: 12.5px; line-height: 21px; color: var(--muted);
-  padding: 3px 0 3px 9px; border-inline-start: 2px solid var(--border);
+  padding: 3px 9px; padding-inline-end: 0; border-inline-start: 2px solid var(--border);
 }
 .toc-link.lvl3 { padding-inline-start: 21px; }
 .toc-link:hover { color: var(--text); text-decoration: none; }
@@ -355,10 +366,108 @@ kbd {
     background: rgba(0, 0, 0, .45);
   }
   body.nav-open .scrim { display: block; }
-  .main { padding: 27px 18px 54px; }
+  .main { padding: 18px 12px 54px; }
+  .prose { padding: 24px 18px; }
   .search-btn { min-width: 36px; justify-content: center; }
   .search-btn .grow, .search-btn kbd { display: none; }
   .brand-name { display: none; }
-  .panel-link .lbl { display: none; }
   .cards { grid-template-columns: 1fr; }
 }
+
+/* ---------- Glyph-field background (panel AppBackground port) ---------- */
+#bg-field {
+  position: fixed; inset: 0; width: 100%; height: 100%;
+  z-index: 0; pointer-events: none;
+}
+.topbar, .layout { position: relative; }
+.topbar { position: fixed; }
+.layout { z-index: 1; }
+
+/* ---------- Language switcher (panel flag style) ---------- */
+.lang-wrap { position: relative; }
+.flag-img {
+  width: 20px; height: 20px; border-radius: 50%; object-fit: cover;
+  display: block; flex: none; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08);
+}
+.lang-menu {
+  position: absolute; top: calc(100% + 6px); inset-inline-end: 0;
+  min-width: 144px; padding: 6px; display: none;
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow-md); z-index: 90;
+}
+.lang-menu.open { display: block; }
+.lang-item {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  padding: 6px 9px; border: none; border-radius: 6px;
+  background: none; color: var(--text); font: inherit; font-size: 13.5px;
+  cursor: pointer; text-align: start;
+}
+.lang-item:hover { background: var(--surface); }
+.lang-item.active { background: var(--accent-tint); color: var(--accent-text); font-weight: 500; }
+
+/* ---------- Icons (orange, panel anatomy) ---------- */
+.nav-section-title { display: flex; align-items: center; gap: 6px; }
+.nav-section-title .ic, .nav-link .ic { color: var(--accent); flex: none; display: inline-flex; }
+.nav-link { display: flex; align-items: center; gap: 9px; }
+.nav-link .ic svg, .nav-section-title .ic svg { display: block; }
+.prose h1 { display: flex; align-items: center; gap: 12px; }
+.prose h1 .ic {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px; flex: none;
+  background: var(--accent-tint); color: var(--accent);
+  border-radius: var(--radius);
+}
+.prose h2 .ic, .prose h3 .ic { color: var(--accent); display: inline-flex; vertical-align: -3px; margin-inline-end: 6px; }
+.callout { display: flex; gap: 12px; align-items: flex-start; }
+.callout .ic { color: var(--accent); flex: none; display: inline-flex; margin-top: 3px; }
+.callout-info .ic { color: var(--info); }
+.callout-warn .ic { color: var(--warning); }
+.callout-danger .ic { color: var(--danger); }
+.callout-success .ic { color: var(--success); }
+.callout-body { min-width: 0; flex: 1; }
+.callout-body > *:last-child { margin-bottom: 0; }
+.card-link h3, .feature-card h3 { display: flex; align-items: center; gap: 9px; }
+.card-link h3 .ic, .feature-card h3 .ic { color: var(--accent); display: inline-flex; flex: none; }
+.pager .dir { display: flex; align-items: center; gap: 6px; }
+.pager a.next .dir { justify-content: flex-end; }
+.pager .dir .ic { display: inline-flex; color: var(--accent); }
+
+/* ---------- Persian / English typography + bidi discipline ---------- */
+html[lang="fa"] body {
+  font-family: "IRANSans", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.95;
+}
+html[lang="en"] body {
+  font-family: "Inter", "IRANSans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.7;
+}
+html[lang="fa"] .prose p { line-height: 2; margin-bottom: 15px; }
+html[lang="fa"] .prose li { line-height: 1.95; margin-bottom: 9px; }
+html[lang="fa"] .prose h1 { line-height: 1.6; }
+html[lang="fa"] .prose h2 { line-height: 1.7; }
+html[lang="fa"] .prose td { line-height: 1.9; }
+html[lang="fa"] input, html[lang="fa"] button,
+html[lang="fa"] .search-input, html[lang="fa"] .toc-link,
+html[lang="fa"] .nav-link, html[lang="fa"] .pager .ttl {
+  font-family: "IRANSans", "Inter", system-ui, sans-serif;
+}
+/* Forced-LTR islands: code, paths, identifiers, URLs, commands */
+.prose pre, .prose code, kbd, .ltr, .prose a[href^="http"],
+.prose td code, .search-item .s-text code {
+  direction: ltr; unicode-bidi: isolate;
+}
+.prose pre { text-align: left; }
+.prose pre code { unicode-bidi: normal; }
+.prose code { overflow-wrap: anywhere; }
+.prose td, .prose th { text-align: start; }
+.prose td.num, .prose th.num { direction: ltr; unicode-bidi: isolate; text-align: end; }
+.prose a[href^="http"] { overflow-wrap: anywhere; }
+.copy-btn { direction: ltr; }
+html[lang="fa"] .copy-btn { direction: rtl; font-family: "IRANSans", sans-serif; }
+
+/* Missing-translation fallback */
+.missing-lang {
+  border: 1px solid var(--border); border-inline-start: 3px solid var(--warning);
+  background: var(--surface); border-radius: var(--radius); padding: 18px;
+}
+.missing-lang .hbtn { margin-top: 12px; }

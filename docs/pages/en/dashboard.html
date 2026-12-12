@@ -1,0 +1,56 @@
+<h1>Dashboard</h1>
+<p>The dashboard is the first page of the panel after signing in and shows an overview of the system status at a glance: the number of hosts and certificates, the system status, and warnings for certificates nearing expiry. This page is read-only and no setting is changed from it; data is read from <code dir="ltr">GET /api/dashboard</code>.</p>
+
+<h2>Statistic Cards</h2>
+<p>At the top of the page are four statistic cards. Each card has a label, a main number, and an explanatory subline:</p>
+<table>
+<thead>
+<tr><th>Card</th><th>Main number</th><th>Subline</th></tr>
+</thead>
+<tbody>
+<tr><td>Proxy Host</td><td>Number of defined proxy hosts</td><td>The share of proxy hosts out of all hosts, as a percentage</td></tr>
+<tr><td>Certificate</td><td>Total number of certificates</td><td>If a certificate is nearing expiry: their count; otherwise "No upcoming expiry"</td></tr>
+<tr><td>Stream</td><td>Number of defined streams</td><td>—</td></tr>
+<tr><td>User</td><td>Number of registered panel users</td><td>—</td></tr>
+</tbody>
+</table>
+
+<h2>Certificate Expiry Warning</h2>
+<p>If at least one certificate is about to expire (30 days or less of validity remaining), a yellow warning appears above the overview cards showing the number of certificates nearing expiry, and the "Certificates" button takes you directly to the Certificates page. When no certificate is nearing expiry, this warning is not displayed.</p>
+<div class="callout">
+<p><span dir="ltr">Let's Encrypt</span> certificates with automatic renewal enabled are renewed automatically in this same window (30 days before expiry or less than one third of the certificate's lifetime remaining); details are on the "Certificates" page.</p>
+</div>
+
+<h2>Hosts Overview Card</h2>
+<p>This card shows a breakdown count of all host types as label/value rows:</p>
+<table>
+<thead>
+<tr><th>Row</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Proxy Host</td><td>Number of records on the "Proxy Hosts" page</td></tr>
+<tr><td>Redirection Host</td><td>Number of records on the "Redirection Hosts" page</td></tr>
+<tr><td>404 Host</td><td>Number of records on the "404 Hosts" page</td></tr>
+<tr><td>Stream</td><td>Number of records on the "Streams" page</td></tr>
+<tr><td>Certificate</td><td>Number of records on the "Certificates" page</td></tr>
+<tr><td>User</td><td>Number of records on the "Users" page</td></tr>
+</tbody>
+</table>
+<p>The card title also shows the total number of hosts (proxy + redirection + 404). In a fresh installation where no record has been created yet, the card shows an empty state with the hint "Items you create will be displayed here" instead of the table.</p>
+
+<h2>System Status Card</h2>
+<table>
+<thead>
+<tr><th>Row</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Version</td><td>The running version of Pingora Proxy Manager</td></tr>
+<tr><td>Total hosts</td><td>Sum of proxy, redirection, and 404 hosts</td></tr>
+<tr><td>Access lists</td><td>Number of defined access lists</td></tr>
+<tr><td>Certificates nearing expiry</td><td>Number of certificates with 30 days or less remaining until expiry; if greater than zero it is displayed in a warning color</td></tr>
+</tbody>
+</table>
+<p>For server and container resource usage charts (CPU, memory, disk, and network traffic), go to the "Monitoring" page; the dashboard keeps only the counts and the overall status.</p>
+
+<h2>Example</h2>
+<p>After the initial setup, the dashboard of a healthy installation usually looks like this: the "Proxy Host" card shows the number 1 (a 100% share of all hosts), the "Certificate" card shows the number 1 with the subline "No upcoming expiry", and in the system status card the current version and total hosts = 1. If the certificate card's subline changed to "1 nearing expiry", enter the Certificates page from that same warning and check the renewal.</p>

@@ -1,0 +1,128 @@
+[
+ {
+  "slug": "index",
+  "title": "Overview",
+  "section": "Getting Started",
+  "text": "Overview Pingora Proxy Manager is a reverse-proxy management platform built on Pingora , Cloudflare's Rust framework for programmable network services. From a single admin panel, you route domains to your services, terminate TLS, and manage certificates — without writing a single config file by hand. The data plane is entirely Pingora: routes and certificates are held in memory and swapped atomically, so every change in the panel takes effect immediately, with no restart and without dropping a single open connection. Features Dynamic Routing Proxy, redirect, 404, and stream hosts are managed from the panel and applied atomically to the Pingora data plane. Built-in ACME Free Let's Encrypt certificates with automatic renewal, per-SNI selection, and support for uploading custom certificates. Access Control Per-host access lists with IP allow/deny rules and Basic authentication, user roles, "
+ },
+ {
+  "slug": "install",
+  "title": "Install & Run",
+  "section": "Getting Started",
+  "text": "Install and Run The service is published as a Docker image: a single Rust binary that contains both the Pingora data plane (ports 80 and 443) and the API and admin panel (port 81). There is no Node.js stage in the image — the frontend is prebuilt and placed inside the image. Prerequisites Docker and Docker Compose on the host To build from source: Node.js (only to build the frontend) and the Rust toolchain — the image itself performs the build Ports 80 and 443 free on the host; port 80 is also required for the HTTP-01 certificate issuance challenge Build the Image # 1. Build the frontend locally (produces web/dist) cd web npm ci npm run build cd .. # 2. Build the image (Rust stage + runtime stage with the prebuilt dist) docker build -t pingora-proxy-manager:0.1.0 . Prepare the State Directories The container runs as uid 10001; the bind-mount directories must be writable by that uid (one "
+ },
+ {
+  "slug": "first-setup",
+  "title": "First Setup",
+  "section": "Getting Started",
+  "text": "Initial Setup On the first run, no user exists. The panel detects this state and, instead of the login page, shows the wizard for creating the first admin. This page is shown only until an admin has been created. Creating the first admin Open the panel: http://127.0.0.1:81 (or remotely, through an SSH tunnel — the Installation and Running page). In the setup wizard, enter the admin's name, email, and password. The password must be at least 9 characters. Once the admin is created, the wizard closes permanently and the login page takes its place. The same thing via the API The setup status is read from GET /api/setup , and the first admin is created with POST /api/setup . If an admin already exists, this endpoint returns a 409 error; creating the first admin is atomic, and a race between two simultaneous requests cannot create two admins. Full details are in the API Reference . Logging in "
+ },
+ {
+  "slug": "panel-domain",
+  "title": "Panel Domain",
+  "section": "Getting Started",
+  "text": "Panel Domain The panel domain is a public domain that the administrator chooses for the admin panel so that the panel is reachable over standard HTTPS instead of the raw port 81. After the domain is registered, everything is automatic: the managed proxy host and the Let's Encrypt certificate are created, and once issuance completes, the certificate is attached to the host and SSL is forced — with no additional manual steps. How Does It Work? A managed proxy host is created: your domain is forwarded to http://127.0.0.1:81 (the API and panel on loopback). If a host with the same domain already points to port 81, that host is adopted as the managed host; if it points somewhere else, a conflict error is returned. A certificate record for the domain is found or created, and the issuance request is placed on the normal ACME queue. When issuance completes, the ACME publishing path attaches the "
+ },
+ {
+  "slug": "dashboard",
+  "title": "Dashboard",
+  "section": "Panel Guide",
+  "text": "Dashboard The dashboard is the first page of the panel after signing in and shows an overview of the system status at a glance: the number of hosts and certificates, the system status, and warnings for certificates nearing expiry. This page is read-only and no setting is changed from it; data is read from GET /api/dashboard . Statistic Cards At the top of the page are four statistic cards. Each card has a label, a main number, and an explanatory subline: Card Main number Subline Proxy Host Number of defined proxy hosts The share of proxy hosts out of all hosts, as a percentage Certificate Total number of certificates If a certificate is nearing expiry: their count; otherwise \"No upcoming expiry\" Stream Number of defined streams — User Number of registered panel users — Certificate Expiry Warning If at least one certificate is about to expire (30 days or less of validity remaining), a yel"
+ },
+ {
+  "slug": "proxy-hosts",
+  "title": "Proxy Hosts",
+  "section": "Panel Guide",
+  "text": "Proxy Hosts A proxy host is the panel's core entity: it connects one or more domains to a destination service (upstream). Every request that arrives with a Host header matching one of the host's domains is forwarded to the destination after the SSL rules, the access list, and the custom locations have been applied. Changes take effect immediately in the data plane, without a restart. Domain matching is exact, and single-level wildcards are also supported: *.example.com matches a.example.com , but not example.com or a.b.example.com . Creating and Editing The form is opened from the \"Create New\" button at the top of the page. The page's table shows the domains, destination, SSL, and status (enabled/disabled) columns, and you can filter by domain or destination host from the search bar. The operations on each row are: edit, enable/disable, and delete (with confirmation). Form Fields Field M"
+ },
+ {
+  "slug": "redirection-hosts",
+  "title": "Redirection Hosts",
+  "section": "Panel Guide",
+  "text": "Redirection Hosts A redirection host, instead of forwarding traffic, sends the browser to another domain with an HTTP redirect response; it is used for domain migration, unifying www and non-www, or permanently moving a service to a new domain. The redirect destination is a domain, not an internal service. Form Fields Field Meaning Note Domains The redirect's source domains, one domain per line Required; a single-level wildcard is allowed Scheme The destination protocol: http or https Default https HTTP Code The redirect status: 301, 302, 307, or 308 Default 302 Destination Domain The domain the user is sent to ( forward_domain ) Required; a domain name only, without a path Certificate The TLS certificate for the source domains; \"None\" means the redirect works over HTTP only — Enabled A disabled host does not take part in routing Enabled by default Choosing the Status Code Code Meaning T"
+ },
+ {
+  "slug": "dead-hosts",
+  "title": "404 Hosts",
+  "section": "Panel Guide",
+  "text": "404 Hosts A 404 host is a domain that deliberately answers every request with \"not found\" (404) and forwards no traffic. It is used to take a domain out of service without deleting it entirely, to park a domain, or to shut down an old subdomain — while the domain stays registered in the panel and remains manageable. Do not confuse a 404 host with the \"default host behavior\" in the settings: the default host is for domains that have no host at all; a 404 host is for specific domains that you define explicitly. Form Fields Field Meaning Note Domains The domains that receive a 404 response, one domain per line Required; single-level wildcards are allowed Certificate The domain's TLS certificate; with a certificate, the 404 response is also served over HTTPS \"None\" means HTTP only Enabled A disabled host is taken out of routing and the domain falls back to the default host behavior Enabled b"
+ },
+ {
+  "slug": "streams",
+  "title": "Streams",
+  "section": "Panel Guide",
+  "text": "Streams A stream is Layer 4 forwarding: an incoming port is opened on the server and its TCP connections are sent directly to a destination host and port, with no HTTP involvement; for services such as databases, SSH, MQTT, or any arbitrary TCP protocol. The stream supervisor reconciles the state defined in the panel with the active listeners every 5 seconds: creating a stream opens its listener without a restart, and disabling it closes the listener with a 5-second drain grace period. Form Fields Field Meaning Note Incoming Port The port that listens on the server Required; between 1 and 65535 Protocol TCP or UDP Only TCP runs in the current build — see the limitations section Forward Host The destination host of the connection Required Forward Port The destination port of the connection Required; between 1 and 65535 Certificate The certificate for TLS termination on the listener (toget"
+ },
+ {
+  "slug": "certificates",
+  "title": "Certificates",
+  "section": "Panel Guide",
+  "text": "Certificates The Certificates page manages all of the system's TLS certificates. Each certificate is either issued automatically by Let's Encrypt or uploaded as a custom certificate. After issuance or upload, the certificate is published to the data plane without a restart and without interrupting existing connections, and new TLS connections pick it up from that moment on. The page's table shows the domains, issuer, and expiry status for each certificate: a green \"N days left\" badge, yellow for 30 days or less, \"Expires today\", and a red \"Expired\". Creating a Let's Encrypt Certificate In the create form, select Let's Encrypt as the issuer and enter the domains (one domain per line). The record is created with a pending status and the request enters the ACME queue; the ACME worker performs the issuance in the background and the request status (queued, processing, retrying, done, failed) "
+ },
+ {
+  "slug": "access-lists",
+  "title": "Access Lists",
+  "section": "Panel Guide",
+  "text": "Access Lists An access list is a set of rules that determines who can reach a proxy host. Each list has two independent \"legs\": the IP leg (allow/deny rules based on the client address) and the authentication leg ( Basic Auth users). You attach a created list to a host in the proxy host form, from the \"Access List\" field. The page's table shows, for each list, its name, the number of authentication users and IP rules, and the number of hosts that use it. Form Fields Field Meaning Default Name The list's display name; it appears under this name in the proxy host selection list Required Satisfy Any How the two legs are combined — see the \"Decision Logic\" section On Pass Authentication to Destination Whether the Authorization header is also sent to the upstream after successful authentication, or removed Off Basic Auth Users Username/password rows — IP Rules Address/CIDR rows with an allow "
+ },
+ {
+  "slug": "users",
+  "title": "Users",
+  "section": "Panel Guide",
+  "text": "Users and Roles The Users page manages the panel's login accounts: creating a new user, assigning a role, changing a password, and disabling an account. User management is only possible for the admin role. The page's table shows each user's name and email, role, and status (enabled/disabled). Roles Role Access Admin ( admin ) Full access: all pages and operations, plus admin-only tasks such as user management, saving settings, certificate download, and connecting Cloudflare User ( user ) Working with the panel and its resources (hosts, certificates, access lists, and so on) without the admin-only tasks Viewer ( viewer ) A read-only role at the system access level In the create and edit user form, the role list currently has two options, \"Admin\" and \"User\". A user's role is read from their stored record, not from the token; so a role change or disabling takes effect immediately, and a dis"
+ },
+ {
+  "slug": "settings",
+  "title": "Settings",
+  "section": "Panel Guide",
+  "text": "Settings The settings page controls system-wide behavior and consists of several panels on one page: the \"General\" group, the \"Security Settings\" group, the \"Sound Effects\" panel, and the \"Panel Domain\" panel. Saving settings is possible only for the administrator role. The \"Save\" button at the bottom of the security panel saves both the general and security groups together; the sound and panel-domain panels have separate save paths. General Group Setting Meaning Options / Default Default host behavior The response to domains that have no specific host 404 (default), redirect , or custom Destination domain Shown only when the default behavior is \"redirect\": the domain that unknown requests are redirected to — Advanced rules (structured) Shown only when the default behavior is \"custom\": the custom HTML response to unknown hosts — Language The panel's user-interface language (Persian or En"
+ },
+ {
+  "slug": "monitoring",
+  "title": "Monitoring",
+  "section": "Panel Guide",
+  "text": "Monitoring The Monitoring page shows resource usage of the server and the application container, both live and historically. Sampling is done in the background every 10 seconds and samples are kept for 48 hours; at the top of the page are the instantaneous tiles and at the bottom are the range charts. Instantaneous Tiles The tiles are read from GET /api/system and refreshed every 10 seconds; when the browser tab is hidden, refreshing stops and the last good data stays on the page. Tile Value Subline Server CPU Host CPU usage percentage Number of cores Server memory Host memory usage percentage (used = total − available) Used / total, in GB Disk Root disk usage percentage Used / total, in GB System load One-minute load average The 1, 5, and 15 minute values Container CPU Application container CPU usage percentage Container uptime Container memory Usage percentage of the container memory l"
+ },
+ {
+  "slug": "logs",
+  "title": "Logs",
+  "section": "Panel Guide",
+  "text": "Logs The Logs page has two tabs: \"Request Logs\", which is the structured monitor of traffic passing through the data plane, and \"Text Log\", which shows the raw access log lines. The audit log (the history of panel user operations) has its own separate page and is explained at the end of this guide. The Request Logs Tab — Monitor Every request that passes through the data plane — including port 80 redirects and early rejections — is recorded as a row in this monitor. Logging never blocks the proxy path; the retention cap is the newest 50,000 rows, and older ones are deleted automatically. Statistic Chips Chip Meaning Requests Today The number of requests since the start of today (UTC) Request Logs The total number of recorded rows 2xx / 3xx / 4xx / 5xx Counts by status code class Average Latency The average response time, in milliseconds Filters Filter Behavior Search Text search in the r"
+ },
+ {
+  "slug": "profile-2fa",
+  "title": "Profile & Two-Factor Auth",
+  "section": "Panel Guide",
+  "text": "Profile and Two-Factor Authentication The Profile page opens from the user menu at the bottom of the sidebar and has three sections: the account summary card, the user information form, and the security section (password change and two-factor authentication). Each user only sees and edits their own profile; creating and managing other people's accounts is done on the \"Users\" page. Summary Card and User Information The card at the top of the page shows the avatar, name, roles (admin / user / viewer), and the membership date. Two fields are edited in the \"User Information\" form: Field Rule Full Name The display name; at most 120 characters Email The login identifier; it must be valid and unique — a duplicate email is rejected with an error After saving, the new name and email are immediately updated in the sidebar as well. Changing Your Password Field Rule Current Password Must be correct;"
+ },
+ {
+  "slug": "cloudflare",
+  "title": "Cloudflare Integration",
+  "section": "Cloudflare",
+  "text": "Cloudflare Integration The \"Cloudflare\" page manages your domain zones in Cloudflare from within this panel: DNS records, zone settings, and cache — without having to open the Cloudflare dashboard for every change. All operations on this page are restricted to the administrator role, and every change (connecting and disconnecting the token, creating/editing/deleting DNS, changing settings, and purging the cache) is recorded in the audit log. Data is read only when the page and its tabs are opened; no periodic polling or background task runs for Cloudflare. Connecting with an API Token In the disconnected state, the page shows a connection card. Enter the token in the \"API Token\" field and click \"Connect\". The token is verified live before it is stored: if Cloudflare rejects it, you get the error \"Cloudflare token is invalid\" and nothing is stored. The token is stored only on the server a"
+ },
+ {
+  "slug": "cli",
+  "title": "Command Line Interface (CLI)",
+  "section": "CLI",
+  "text": "Complete CLI Guide — the ppm Command The Pingora Proxy Manager command-line client is a single Rust binary named ppm that works against the same REST API as the panel. Everything that can be done from the web interface — managing hosts, certificates, users, settings, logs, and Cloudflare — can also be done from the CLI, and its output is designed for both interactive use (a readable table) and scripting ( --json ). Building and Installing The CLI source lives in the repository's cli/ directory and has no runtime dependencies; the output is a standalone binary: cd cli cargo build --release # the binary is built at the following path: # cli/target/release/ppm # install it on the system (optional): sudo install -m 0755 target/release/ppm /usr/local/bin/ppm $ ppm --version ppm 0.1.0 Configuration and Precedence The panel address and session token are stored in a config file: Item Value Confi"
+ },
+ {
+  "slug": "mcp",
+  "title": "MCP Server",
+  "section": "MCP",
+  "text": "MCP Server — Connecting Models to the Panel The ppm binary has a built-in Model Context Protocol server that exposes all of the panel's capabilities as \"tools\" to MCP clients (language models and compatible tools). The server runs over stdio , connects to the same panel API, and uses the same CLI configuration — with no extra network port and no separate service. Running It ppm mcp Standard input/output carries the messages; the messages are JSON-RPC in a one-message-per-line (newline-delimited) format. The startup line ( ppm MCP server listening on stdio ) is printed to stderr so that the stdout stream stays clean. The panel address and token are resolved exactly as in the CLI: PPM_URL / PPM_TOKEN , the config file ~/.config/ppm/config.json , and the default value http://127.0.0.1:81 . The MCP server does not log in by itself; before running it, either store the token in the config with"
+ },
+ {
+  "slug": "api",
+  "title": "API Reference",
+  "section": "API",
+  "text": "REST API Reference The panel serves a JSON REST API on port 81, and the web interface, the CLI, and the MCP server are all built on top of it. This page is the contract for that API: authentication, the error format, and the complete list of endpoints. Authentication Every endpoint except GET /api/health , GET|POST /api/setup , and POST /api/auth/login requires a token. The token is a JWT using the HS256 algorithm, sent in a header: Authorization: Bearer <token> The user's role is read from the database on every request; the token of a disabled or deleted user stops working immediately. Administrative endpoints (users, settings, certificate download, and all Cloudflare endpoints) are restricted to the admin role. Valid roles: admin , user , viewer . Login and two-factor flow POST /api/auth/login {\"email\": \"admin@example.com\", \"password\": \"...\"} # Normal response: 200 {\"token\": \"<jwt>\", \""
+ },
+ {
+  "slug": "deploy-ops",
+  "title": "Deployment & Backup",
+  "section": "Deployment & Operations",
+  "text": "Deployment and Operations Pingora Proxy Manager is a single binary: the Pingora data plane on ports 80 and 443 and the API and web interface on port 81, all in one process. The supported way to run it is a Docker container; the image contains only the Rust binary and the prebuilt frontend ( web/dist ), and no build happens at runtime. Running with Docker # On the host (the container runs as the non-root user uid 10001): mkdir -p data letsencrypt sudo chown 10001:10001 data letsencrypt docker compose up -d The repository's docker-compose.yml file carries exactly this contract: Item Value Image pingora-proxy-manager:0.1.0 Ports 80:80 and 443:443 public; 127.0.0.1:81:81 — the management port is bound only to the host's localhost Volumes ./data:/data and ./letsencrypt:/etc/letsencrypt Restart unless-stopped Container log cap json-file with max-size: 10m and max-file: 3 Never expose port 81 d"
+ }
+]

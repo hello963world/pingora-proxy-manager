@@ -1,0 +1,133 @@
+<h1>Cloudflare Integration</h1>
+<p>The "Cloudflare" page manages your domain zones in Cloudflare from within this panel: DNS records, zone settings, and cache — without having to open the Cloudflare dashboard for every change. All operations on this page are restricted to the administrator role, and every change (connecting and disconnecting the token, creating/editing/deleting DNS, changing settings, and purging the cache) is recorded in the audit log. Data is read only when the page and its tabs are opened; no periodic polling or background task runs for Cloudflare.</p>
+
+<h2>Connecting with an API Token</h2>
+<p>In the disconnected state, the page shows a connection card. Enter the token in the "API Token" field and click "Connect". The token is verified live before it is stored: if Cloudflare rejects it, you get the error "Cloudflare token is invalid" and nothing is stored. The token is stored only on the server and never remains in the browser; its full text is never returned in any response, and on the page it is shown only in masked form (four dots and the last four characters). Next to it, the email address of the Cloudflare account is displayed. With "Disconnect" (and confirmation), the token is removed from the server.</p>
+
+<h3>Creating a Token in Cloudflare</h3>
+<ol>
+<li>In the Cloudflare dashboard, from the account menu, go to <span dir="ltr">My Profile ← API Tokens</span>.</li>
+<li>Click "Create Token" and create a custom token (or start from the <span dir="ltr">Edit zone DNS</span> template and complete the permissions below).</li>
+<li>Grant these permissions at the Zone level:</li>
+</ol>
+<table>
+<thead>
+<tr><th>Permission</th><th>Level</th><th>Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td><span dir="ltr">Zone → DNS</span></td><td><span dir="ltr">Edit</span></td><td>Reading and creating/editing/deleting DNS records</td></tr>
+<tr><td><span dir="ltr">Zone → Zone Settings</span></td><td><span dir="ltr">Edit</span></td><td>Reading and changing zone and cache settings</td></tr>
+<tr><td><span dir="ltr">Zone → Cache Purge</span></td><td><span dir="ltr">Purge</span></td><td>Purging the cache</td></tr>
+</tbody>
+</table>
+<ol start="4">
+<li>In the zone resources section, restrict the token to the zones you want to manage from this panel.</li>
+<li>Copy the created token and enter it in the connection card on this page.</li>
+</ol>
+<div class="callout">
+<p>Do not send the token in a chat, ticket, or text file, and do not enter it anywhere else; the only correct place for it is the connection field on this page. If the token leaks, first revoke it in Cloudflare (Roll/Delete), then disconnect in the panel and reconnect with a fresh token.</p>
+</div>
+
+<h2>Selecting a Zone</h2>
+<p>After connecting, the list of the account's zones (each zone's name, status, and plan) is read, and you choose the active zone from the zone selection list at the top of the page. Your selection is stored in the browser so the same zone opens on your next visit; if the stored zone no longer exists, the first zone is selected. All three tabs below work based on the selected zone, and when you change the zone, the tabs' data is re-read so data from the previous zone is not mixed with the new one.</p>
+
+<h2>DNS Tab</h2>
+<p>The zone's records table is displayed with columns for type, name, content, TTL, proxy, and priority. Above the table are search (over name and content), a record-type filter, and a result count. A TTL value of 1 is displayed as "Auto". A proxied record is marked with an orange cloud icon and a direct record with a gray cloud icon.</p>
+
+<h3>Creating and Editing a Record</h3>
+<table>
+<thead>
+<tr><th>Field</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Record type</td><td>One of <span dir="ltr">A, AAAA, CNAME, MX, TXT, SRV, CAA, NS, PTR</span></td></tr>
+<tr><td>Record name</td><td>Name relative to the zone, or the full domain name</td></tr>
+<tr><td>Content</td><td>The record value: IP, destination domain, text, etc., depending on the type</td></tr>
+<tr><td>TTL</td><td>DNS cache lifetime in seconds; 1 means automatic</td></tr>
+<tr><td>Proxy</td><td>Traffic passes through the Cloudflare network (orange cloud) or DNS-only</td></tr>
+<tr><td>Priority</td><td>Only for MX and SRV</td></tr>
+</tbody>
+</table>
+<div class="callout">
+<p>Cloudflare proxying is possible only for A, AAAA, and CNAME records; for the other types the proxy switch in the form is disabled and the record is stored without proxying. Deleting a record is done with a confirmation dialog.</p>
+</div>
+
+<h2>Settings Tab — 17 Zone Settings</h2>
+<p>The settings are grouped into three cards. Every change is saved as soon as the control changes (instant save, with no save button); if Cloudflare returns an error, the value reverts to its previous state and the server's error text is displayed. Settings that your zone's plan does not support do not appear in the list at all, and if all three cards are empty, nothing is displayed.</p>
+
+<h3>SSL/TLS Group</h3>
+<table>
+<thead>
+<tr><th>Setting</th><th>Options</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Encryption mode (SSL)</td><td><span dir="ltr">off / flexible / full / strict</span></td><td>How encryption works between Cloudflare and the origin server: off means no HTTPS; flexible only between the visitor and Cloudflare; full means HTTPS all the way to the origin; strict is like full plus validation of the origin certificate</td></tr>
+<tr><td>Minimum TLS version</td><td><span dir="ltr">1.0 / 1.1 / 1.2 / 1.3</span></td><td>The lowest TLS version a visitor can use</td></tr>
+<tr><td>TLS 1.3</td><td>On/Off</td><td>Enables TLS 1.3 for the zone</td></tr>
+<tr><td>Automatic HTTPS rewrites</td><td>On/Off</td><td>http links inside pages are automatically corrected when an https version is available, so mixed-content errors do not occur</td></tr>
+<tr><td>Always HTTPS</td><td>On/Off</td><td>All HTTP requests to the zone are redirected to HTTPS</td></tr>
+<tr><td>Opportunistic encryption</td><td>On/Off</td><td>Tells the browser that an encrypted version of resources is also available (legacy HTTP/2 Server Push)</td></tr>
+</tbody>
+</table>
+
+<h3>Security Group</h3>
+<table>
+<thead>
+<tr><th>Setting</th><th>Options</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Security level</td><td><span dir="ltr">essentially_off / low / medium / high / under_attack</span></td><td>The IP reputation threshold for showing a challenge to a visitor; under_attack is Cloudflare's "I'm Under Attack" mode</td></tr>
+<tr><td>Browser integrity check</td><td>On/Off</td><td>Unusual or empty browser headers (a sign of a bot) are checked and blocked</td></tr>
+<tr><td>Hotlink protection</td><td>On/Off</td><td>Use of your images by other sites via direct linking is blocked</td></tr>
+<tr><td>Challenge passage timeout</td><td>900 seconds to 31,536,000 seconds (one year)</td><td>After successfully passing a challenge, no new challenge is shown to the same visitor for this duration</td></tr>
+</tbody>
+</table>
+
+<h3>Speed and Cache Group</h3>
+<table>
+<thead>
+<tr><th>Setting</th><th>Options</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Cache level</td><td><span dir="ltr">aggressive / basic / simplified</span></td><td>aggressive treats the query string as part of the cache key as well; basic ignores the query; simplified additionally ignores the file extension</td></tr>
+<tr><td>Browser cache TTL</td><td>0 to 31,536,000 seconds</td><td>How long the visitor's browser keeps responses; 0 means honoring the origin's own headers</td></tr>
+<tr><td>Development mode</td><td>On/Off</td><td>Cloudflare's cache is temporarily bypassed so origin changes are seen immediately; it is for debugging and must not stay on</td></tr>
+<tr><td>Always Online</td><td>On/Off</td><td>If the origin becomes unreachable, cached versions of pages are served from the web archive</td></tr>
+<tr><td>WebSockets</td><td>On/Off</td><td>Allows WebSocket connections to pass through Cloudflare</td></tr>
+<tr><td>HTTP/3 (QUIC)</td><td>On/Off</td><td>Responding to visitors over HTTP/3</td></tr>
+<tr><td>Rocket Loader</td><td>On/Off</td><td>Loading of page scripts is deferred so the initial render is faster; it has side effects on some scripts, so test the site thoroughly after enabling it</td></tr>
+</tbody>
+</table>
+
+<h2>Cache Tab</h2>
+<h3>Purging the Cache (Purge)</h3>
+<table>
+<thead>
+<tr><th>Method</th><th>Behavior</th></tr>
+</thead>
+<tbody>
+<tr><td>Purge entire cache</td><td>All cached content of the zone is deleted; it is done with a confirmation dialog, and afterwards the first requests are read from the origin, so the origin load temporarily rises</td></tr>
+<tr><td>Purge URLs</td><td>Only the entered URLs are purged; each URL on one line and in full (<span dir="ltr">https://…</span>)</td></tr>
+</tbody>
+</table>
+
+<h3>Tiered Cache and Cache Reserve</h3>
+<table>
+<thead>
+<tr><th>Setting</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Tiered Cache</td><td>Cloudflare's two-tier cache: data centers are fed from an upstream cache tier instead of going directly to the origin; the cache hit rate rises and requests to the origin decrease</td></tr>
+<tr><td>Cache Reserve</td><td>Persistent cache storage on Cloudflare's durable storage; items are kept even after the edge cache expires and return to the cache with a single fetch from the origin</td></tr>
+</tbody>
+</table>
+<p>Both settings are changed with an on/off list and saving is instant. If the zone's plan does not include these features, no value is returned for them and their row is not displayed on the page.</p>
+
+<h2>Example</h2>
+<p>Connecting and making the first change:</p>
+<pre><code>1. In Cloudflare, create a token with the DNS, Zone Settings, and Cache Purge permissions.
+2. "Cloudflare" page ← enter the token ← "Connect" (the account email and the masked token are shown).
+3. Select the example.com zone.
+4. DNS tab: create an A record for app with the server IP as its content and proxying on.
+5. Settings tab: set the encryption mode to strict and turn on "Always HTTPS".
+6. After publishing a new version of the site: Cache tab ← "Purge URLs" with the home page URL.</code></pre>

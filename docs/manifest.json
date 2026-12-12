@@ -1,1 +1,151 @@
-{"sections":[{"pages":[{"slug":"index","title":"نمای کلی"},{"slug":"install","title":"نصب و اجرا"},{"slug":"first-setup","title":"راه‌اندازی اولیه"},{"slug":"panel-domain","title":"دامنهٔ پنل"}],"title":"شروع به کار"},{"pages":[{"slug":"dashboard","title":"داشبورد"},{"slug":"proxy-hosts","title":"هاست‌های پروکسی"},{"slug":"redirection-hosts","title":"هاست‌های ریدایرکت"},{"slug":"dead-hosts","title":"هاست‌های ۴۰۴"},{"slug":"streams","title":"استریم‌ها"},{"slug":"certificates","title":"گواهی‌ها"},{"slug":"access-lists","title":"لیست‌های دسترسی"},{"slug":"users","title":"کاربران"},{"slug":"settings","title":"تنظیمات"},{"slug":"monitoring","title":"مانیتورینگ"},{"slug":"logs","title":"لاگ‌ها"},{"slug":"profile-2fa","title":"پروفایل و احراز هویت دومرحله‌ای"}],"title":"راهنمای پنل"},{"pages":[{"slug":"cloudflare","title":"یکپارچه‌سازی کلودفلر"}],"title":"کلودفلر"},{"pages":[{"slug":"cli","title":"رابط خط فرمان (CLI)"}],"title":"CLI"},{"pages":[{"slug":"mcp","title":"سرور MCP"}],"title":"MCP"},{"pages":[{"slug":"api","title":"مرجع API"}],"title":"API"},{"pages":[{"slug":"deploy-ops","title":"استقرار و بکاپ"}],"title":"استقرار و عملیات"}]}
+{
+ "sections": [
+  {
+   "pages": [
+    {
+     "slug": "index",
+     "title": "نمای کلی",
+     "icon": "cloud"
+    },
+    {
+     "slug": "install",
+     "title": "نصب و اجرا",
+     "icon": "download"
+    },
+    {
+     "slug": "first-setup",
+     "title": "راه‌اندازی اولیه",
+     "icon": "play"
+    },
+    {
+     "slug": "panel-domain",
+     "title": "دامنهٔ پنل",
+     "icon": "globe-pin"
+    }
+   ],
+   "title": "شروع به کار",
+   "icon": "play"
+  },
+  {
+   "pages": [
+    {
+     "slug": "dashboard",
+     "title": "داشبورد",
+     "icon": "gauge"
+    },
+    {
+     "slug": "proxy-hosts",
+     "title": "هاست‌های پروکسی",
+     "icon": "route"
+    },
+    {
+     "slug": "redirection-hosts",
+     "title": "هاست‌های ریدایرکت",
+     "icon": "redirect"
+    },
+    {
+     "slug": "dead-hosts",
+     "title": "هاست‌های ۴۰۴",
+     "icon": "ban"
+    },
+    {
+     "slug": "streams",
+     "title": "استریم‌ها",
+     "icon": "transmission-lte"
+    },
+    {
+     "slug": "certificates",
+     "title": "گواهی‌ها",
+     "icon": "product-ssl"
+    },
+    {
+     "slug": "access-lists",
+     "title": "لیست‌های دسترسی",
+     "icon": "product-access"
+    },
+    {
+     "slug": "users",
+     "title": "کاربران",
+     "icon": "users"
+    },
+    {
+     "slug": "settings",
+     "title": "تنظیمات",
+     "icon": "gear"
+    },
+    {
+     "slug": "monitoring",
+     "title": "مانیتورینگ",
+     "icon": "product-network"
+    },
+    {
+     "slug": "logs",
+     "title": "لاگ‌ها",
+     "icon": "product-logs"
+    },
+    {
+     "slug": "profile-2fa",
+     "title": "پروفایل و احراز هویت دومرحله‌ای",
+     "icon": "password-lock"
+    }
+   ],
+   "title": "راهنمای پنل",
+   "icon": "gauge"
+  },
+  {
+   "pages": [
+    {
+     "slug": "cloudflare",
+     "title": "یکپارچه‌سازی کلودفلر",
+     "icon": "cloudflare"
+    }
+   ],
+   "title": "کلودفلر",
+   "icon": "cloudflare"
+  },
+  {
+   "pages": [
+    {
+     "slug": "cli",
+     "title": "رابط خط فرمان (CLI)",
+     "icon": "terminal"
+    }
+   ],
+   "title": "CLI",
+   "icon": "terminal"
+  },
+  {
+   "pages": [
+    {
+     "slug": "mcp",
+     "title": "سرور MCP",
+     "icon": "cpu"
+    }
+   ],
+   "title": "MCP",
+   "icon": "cpu"
+  },
+  {
+   "pages": [
+    {
+     "slug": "api",
+     "title": "مرجع API",
+     "icon": "braces"
+    }
+   ],
+   "title": "API",
+   "icon": "braces"
+  },
+  {
+   "pages": [
+    {
+     "slug": "deploy-ops",
+     "title": "استقرار و بکاپ",
+     "icon": "server"
+    }
+   ],
+   "title": "استقرار و عملیات",
+   "icon": "server"
+  }
+ ]
+}

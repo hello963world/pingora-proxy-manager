@@ -8,7 +8,11 @@
 //! ever blocking or slowing a proxied request. One writer task drains
 //! the channel, batch-inserts (flush at [`FLUSH_ROWS`] rows or every
 //! [`FLUSH_EVERY`]) and prunes the table to the newest [`MAX_ROWS`]
-//! rows so the database cannot grow without bound.
+//! rows so the database cannot grow without bound. The same writer
+//! task also runs the day-based retention prune for both log tables
+//! (request + audit; see `Store::logs_retention_prune`) once at
+//! startup and then once a minute — no extra task, and the age check
+//! itself is a single elapsed-time comparison per tick.
 
 use crate::store::Store;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,6 +79,10 @@ const FLUSH_ROWS: usize = 100;
 const FLUSH_EVERY: Duration = Duration::from_millis(250);
 /// Retention cap: only the newest this many rows are kept.
 pub const MAX_ROWS: i64 = 50_000;
+/// How often the writer runs the day-based retention prune (request
+/// logs + audit log). Once at startup, then on this cadence, so a
+/// retention change in Settings takes effect within a minute.
+const RETENTION_EVERY: Duration = Duration::from_secs(60);
 
 /// One recorded data-plane request (mirrors the `request_logs` table).
 #[derive(Debug, Clone)]
@@ -125,6 +133,11 @@ async fn writer_loop(store: Arc<Store>, mut rx: mpsc::Receiver<RequestLog>) {
     let mut batch: Vec<RequestLog> = Vec::with_capacity(FLUSH_ROWS);
     let mut tick = tokio::time::interval(FLUSH_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Day-based retention (request + audit logs): once at startup so
+    // a backlog accumulated while the panel was down drains
+    // immediately, then on the RETENTION_EVERY cadence.
+    retention_prune(&store);
+    let mut last_retention = std::time::Instant::now();
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -146,8 +159,27 @@ async fn writer_loop(store: Arc<Store>, mut rx: mpsc::Receiver<RequestLog>) {
                 if !batch.is_empty() {
                     flush(&store, &mut batch);
                 }
+                if last_retention.elapsed() >= RETENTION_EVERY {
+                    retention_prune(&store);
+                    last_retention = std::time::Instant::now();
+                }
             }
         }
+    }
+}
+
+/// One day-based retention pass over both log tables. Failures are
+/// logged and swallowed, same policy as the row-cap prune: logging
+/// housekeeping must never break proxying.
+fn retention_prune(store: &Store) {
+    match store.logs_retention_prune(crate::auth::now_unix()) {
+        Ok((0, 0)) => {}
+        Ok((request_deleted, audit_deleted)) => {
+            log::info!(
+                "log retention prune: deleted {request_deleted} request log rows, {audit_deleted} audit log rows"
+            );
+        }
+        Err(e) => log::warn!("log retention prune failed: {e}"),
     }
 }
 

@@ -1,0 +1,47 @@
+<h1>Streams</h1>
+<p>A stream is Layer 4 forwarding: an incoming port is opened on the server and its TCP connections are sent directly to a destination host and port, with no HTTP involvement; for services such as databases, SSH, MQTT, or any arbitrary TCP protocol. The stream supervisor reconciles the state defined in the panel with the active listeners every 5 seconds: creating a stream opens its listener without a restart, and disabling it closes the listener with a 5-second drain grace period.</p>
+
+<h2>Form Fields</h2>
+<table>
+<thead>
+<tr><th>Field</th><th>Meaning</th><th>Note</th></tr>
+</thead>
+<tbody>
+<tr><td>Incoming Port</td><td>The port that listens on the server</td><td>Required; between 1 and 65535</td></tr>
+<tr><td>Protocol</td><td><code dir="ltr">TCP</code> or <code dir="ltr">UDP</code></td><td>Only TCP runs in the current build — see the limitations section</td></tr>
+<tr><td>Forward Host</td><td>The destination host of the connection</td><td>Required</td></tr>
+<tr><td>Forward Port</td><td>The destination port of the connection</td><td>Required; between 1 and 65535</td></tr>
+<tr><td>Certificate</td><td>The certificate for TLS termination on the listener (together with the SSL switch)</td><td>Not implemented in the current build — see the limitations section</td></tr>
+<tr><td>SSL</td><td>TLS termination on the incoming port (<code dir="ltr">ssl_enabled</code>)</td><td>Blocked in the current build</td></tr>
+<tr><td>Enabled</td><td>A disabled stream has its listener closed</td><td>Enabled by default</td></tr>
+</tbody>
+</table>
+
+<h2>Current Limitations</h2>
+<div class="callout">
+<p>In this build, only plain TCP streams are supported. Two modes are explicitly blocked and no listener is opened for them: streams with the UDP protocol, and streams with SSL enabled (TLS termination on the listener). The records for these streams are saved in the panel, but the stream supervisor skips them with a specific reason and records it in the server log. Also, if two enabled streams are defined on the same incoming port, only one runs and the rest are reported as blocked.</p>
+</div>
+
+<h2>Connection Behavior</h2>
+<table>
+<thead>
+<tr><th>Item</th><th>Value</th></tr>
+</thead>
+<tbody>
+<tr><td>Destination connect timeout</td><td>10 seconds</td></tr>
+<tr><td>Connection idle timeout</td><td>300 seconds</td></tr>
+<tr><td>State reconciliation with the panel</td><td>Every 5 seconds</td></tr>
+<tr><td>Drain when closing a listener</td><td>5 seconds</td></tr>
+</tbody>
+</table>
+<p>For each connection, the peer address, the destination, the number of bytes transferred, and the connection duration are recorded in the server log.</p>
+
+<h2>Example</h2>
+<p>The PostgreSQL database runs on the internal server <code dir="ltr">10.0.0.7:5432</code> and must be reachable from outside on port 15432:</p>
+<pre><code>Incoming Port: 15432
+Protocol:      TCP
+Forward Host:  10.0.0.7
+Forward Port:  5432
+SSL:           off
+Enabled:       on</code></pre>
+<p>At most 5 seconds after saving, the listener opens on port 15432 and a connection to <code dir="ltr">server:15432</code> reaches the database directly. Note that a stream has no authentication; restrict access to the incoming port with the server firewall.</p>

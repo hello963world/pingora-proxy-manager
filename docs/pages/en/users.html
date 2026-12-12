@@ -1,0 +1,44 @@
+<h1>Users and Roles</h1>
+<p>The Users page manages the panel's login accounts: creating a new user, assigning a role, changing a password, and disabling an account. User management is only possible for the admin role. The page's table shows each user's name and email, role, and status (enabled/disabled).</p>
+
+<h2>Roles</h2>
+<table>
+<thead>
+<tr><th>Role</th><th>Access</th></tr>
+</thead>
+<tbody>
+<tr><td>Admin (<code dir="ltr">admin</code>)</td><td>Full access: all pages and operations, plus admin-only tasks such as user management, saving settings, certificate download, and connecting Cloudflare</td></tr>
+<tr><td>User (<code dir="ltr">user</code>)</td><td>Working with the panel and its resources (hosts, certificates, access lists, and so on) without the admin-only tasks</td></tr>
+<tr><td>Viewer (<code dir="ltr">viewer</code>)</td><td>A read-only role at the system access level</td></tr>
+</tbody>
+</table>
+<div class="callout">
+<p>In the create and edit user form, the role list currently has two options, "Admin" and "User". A user's role is read from their stored record, not from the token; so a role change or disabling takes effect immediately, and a disabled user's previous sessions are no longer accepted.</p>
+</div>
+
+<h2>Form fields</h2>
+<table>
+<thead>
+<tr><th>Field</th><th>Meaning</th><th>Note</th></tr>
+</thead>
+<tbody>
+<tr><td>Name</td><td>The user's display name</td><td>Required</td></tr>
+<tr><td>Email</td><td>The panel login identifier</td><td>Required and must be valid; unique for each user</td></tr>
+<tr><td>New password</td><td>When creating: the user's initial password. When editing: fill it in only if you want to change the password</td><td>Empty when editing means "no change"; at least 9 characters</td></tr>
+<tr><td>Roles</td><td>The user's role</td><td>Defaults to "User"</td></tr>
+</tbody>
+</table>
+
+<h2>Disabling</h2>
+<p>A user is disabled with the enabled/disabled switch in the list (or the "Enabled" field in the form). A disabled user cannot log in, and their previous tokens are invalidated immediately too, because the user's status and role are re-read from the database on every request. Deleting a user is also possible, but to preserve the audit trail, disabling is usually the better choice: the user's past operations remain in the audit log with their name and ID.</p>
+
+<h2>The first admin</h2>
+<p>The first admin user is not created from the Users page; on a fresh install, "Initial Setup" on the login page creates the first admin, and that route closes after the first user has been created. The remaining users are added by this page.</p>
+
+<h2>Example</h2>
+<p>Creating an account for a support teammate:</p>
+<pre><code>Name:      Sara Ahmadi
+Email:     sara@example.com
+Password:  (at least 9 characters, delivered securely to the user)
+Roles:     User</code></pre>
+<p>The user logs in with this account and, from the profile menu, can edit their own name and email, change their password, and enable two-factor login for their own account (the "Profile and Two-Factor Login" page).</p>

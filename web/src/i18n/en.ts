@@ -321,4 +321,8 @@ export const en: Dict = {
 	cfSeconds: "sec",
 	cfErrInvalidToken: "The Cloudflare API token is invalid",
 	cfErrNotConnected: "Cloudflare is not connected; connect a token first",
+	requestLogRetention: "Request log retention (days)",
+	requestLogRetentionDesc: "Older request logs are deleted automatically; 0 means unlimited, no automatic deletion",
+	auditLogRetention: "Audit log retention (days)",
+	auditLogRetentionDesc: "Older audit events are deleted automatically; 0 means unlimited, no automatic deletion",
 } as unknown as Dict;

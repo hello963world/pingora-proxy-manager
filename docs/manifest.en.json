@@ -1,0 +1,151 @@
+{
+ "sections": [
+  {
+   "title": "Getting Started",
+   "icon": "play",
+   "pages": [
+    {
+     "slug": "index",
+     "title": "Overview",
+     "icon": "cloud"
+    },
+    {
+     "slug": "install",
+     "title": "Install & Run",
+     "icon": "download"
+    },
+    {
+     "slug": "first-setup",
+     "title": "First Setup",
+     "icon": "play"
+    },
+    {
+     "slug": "panel-domain",
+     "title": "Panel Domain",
+     "icon": "globe-pin"
+    }
+   ]
+  },
+  {
+   "title": "Panel Guide",
+   "icon": "gauge",
+   "pages": [
+    {
+     "slug": "dashboard",
+     "title": "Dashboard",
+     "icon": "gauge"
+    },
+    {
+     "slug": "proxy-hosts",
+     "title": "Proxy Hosts",
+     "icon": "route"
+    },
+    {
+     "slug": "redirection-hosts",
+     "title": "Redirection Hosts",
+     "icon": "redirect"
+    },
+    {
+     "slug": "dead-hosts",
+     "title": "404 Hosts",
+     "icon": "ban"
+    },
+    {
+     "slug": "streams",
+     "title": "Streams",
+     "icon": "transmission-lte"
+    },
+    {
+     "slug": "certificates",
+     "title": "Certificates",
+     "icon": "product-ssl"
+    },
+    {
+     "slug": "access-lists",
+     "title": "Access Lists",
+     "icon": "product-access"
+    },
+    {
+     "slug": "users",
+     "title": "Users",
+     "icon": "users"
+    },
+    {
+     "slug": "settings",
+     "title": "Settings",
+     "icon": "gear"
+    },
+    {
+     "slug": "monitoring",
+     "title": "Monitoring",
+     "icon": "product-network"
+    },
+    {
+     "slug": "logs",
+     "title": "Logs",
+     "icon": "product-logs"
+    },
+    {
+     "slug": "profile-2fa",
+     "title": "Profile & Two-Factor Auth",
+     "icon": "password-lock"
+    }
+   ]
+  },
+  {
+   "title": "Cloudflare",
+   "icon": "cloudflare",
+   "pages": [
+    {
+     "slug": "cloudflare",
+     "title": "Cloudflare Integration",
+     "icon": "cloudflare"
+    }
+   ]
+  },
+  {
+   "title": "CLI",
+   "icon": "terminal",
+   "pages": [
+    {
+     "slug": "cli",
+     "title": "Command Line Interface (CLI)",
+     "icon": "terminal"
+    }
+   ]
+  },
+  {
+   "title": "MCP",
+   "icon": "cpu",
+   "pages": [
+    {
+     "slug": "mcp",
+     "title": "MCP Server",
+     "icon": "cpu"
+    }
+   ]
+  },
+  {
+   "title": "API",
+   "icon": "braces",
+   "pages": [
+    {
+     "slug": "api",
+     "title": "API Reference",
+     "icon": "braces"
+    }
+   ]
+  },
+  {
+   "title": "Deployment & Operations",
+   "icon": "server",
+   "pages": [
+    {
+     "slug": "deploy-ops",
+     "title": "Deployment & Backup",
+     "icon": "server"
+    }
+   ]
+  }
+ ]
+}

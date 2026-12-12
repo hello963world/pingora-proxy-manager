@@ -1,0 +1,101 @@
+<h1>Overview</h1>
+<p class="lede">Pingora Proxy Manager is a reverse-proxy management platform built on <a href="https://github.com/cloudflare/pingora">Pingora</a>, Cloudflare's Rust framework for programmable network services. From a single admin panel, you route domains to your services, terminate TLS, and manage certificates — without writing a single config file by hand.</p>
+
+<p>The data plane is entirely Pingora: routes and certificates are held in memory and swapped atomically, so every change in the panel takes effect immediately, with no restart and without dropping a single open connection.</p>
+
+<h2>Features</h2>
+<div class="cards">
+  <div class="feature-card">
+    <h3>Dynamic Routing</h3>
+    <p>Proxy, redirect, 404, and stream hosts are managed from the panel and applied atomically to the Pingora data plane.</p>
+  </div>
+  <div class="feature-card">
+    <h3>Built-in ACME</h3>
+    <p>Free Let's Encrypt certificates with automatic renewal, per-SNI selection, and support for uploading custom certificates.</p>
+  </div>
+  <div class="feature-card">
+    <h3>Access Control</h3>
+    <p>Per-host access lists with IP allow/deny rules and Basic authentication, user roles, and an audit log.</p>
+  </div>
+  <div class="feature-card">
+    <h3>Complete Admin Panel</h3>
+    <p>Dashboard, hosts, certificates, access lists, users, monitoring, logs, and settings — in Persian (fully RTL) and English.</p>
+  </div>
+  <div class="feature-card">
+    <h3>Per-Host Security</h3>
+    <p>Force SSL, HSTS, WebSocket support, and common-exploit blocking; configured separately for each host and enforced in the data plane.</p>
+  </div>
+  <div class="feature-card">
+    <h3>One Binary, One Image</h3>
+    <p>A single Rust binary — the Pingora data plane on ports 80/443 plus the control-plane API on port 81 — packaged as a Docker image with all state in a single <code>/data</code> volume.</p>
+  </div>
+</div>
+
+<h2>Where Do I Start?</h2>
+<div class="cards">
+  <a class="card-link" href="#/install">
+    <h3>Install and Run</h3>
+    <p>Build the image and run the service with Docker Compose, environment variables, and ports.</p>
+  </a>
+  <a class="card-link" href="#/first-setup">
+    <h3>First Setup</h3>
+    <p>Create the first administrator account from the setup wizard and sign in to the panel.</p>
+  </a>
+  <a class="card-link" href="#/proxy-hosts">
+    <h3>Proxy Hosts</h3>
+    <p>Connect your first domain to your service and get a certificate for it.</p>
+  </a>
+  <a class="card-link" href="#/cli">
+    <h3>Command-Line Interface</h3>
+    <p>Everything the panel does, from the terminal with the <code>ppm</code> command; suited to scripts and automation.</p>
+  </a>
+</div>
+
+<h2>Quick Start</h2>
+<p>One Compose file is enough. By default, the admin panel binds to localhost only:</p>
+<pre><code>services:
+  app:
+    image: 'pingora-proxy-manager:0.1.0'
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+      - '127.0.0.1:81:81'
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt</code></pre>
+<pre><code>docker compose up -d</code></pre>
+<p>Then open the panel at <code>http://127.0.0.1:81</code> and complete the setup wizard to create the first administrator account. Full details are on the <a href="#/install">Install and Run</a> page.</p>
+
+<h2>Architecture</h2>
+<table>
+  <thead><tr><th>Layer</th><th>Technology</th></tr></thead>
+  <tbody>
+    <tr><td>Data plane</td><td>Pingora 0.9.1 (Rust, BoringSSL), in-memory route and certificate snapshots</td></tr>
+    <tr><td>Control plane</td><td>Rust, axum 0.8.9, SQLite at <code>/data/database.sqlite</code></td></tr>
+    <tr><td>User interface</td><td>React 19, TypeScript, Vite, coss components on Base UI — inside the same image</td></tr>
+    <tr><td>Certificates</td><td>Custom uploads and a built-in ACME client (HTTP-01) with an automatic renewal scheduler</td></tr>
+    <tr><td>Tools</td><td>A CLI with the <code>ppm</code> command and an MCP server for agents — both on top of the same API</td></tr>
+  </tbody>
+</table>
+
+<h2>Tech Stack</h2>
+<p>The project always tracks the latest stable versions. Current pins:</p>
+<table>
+  <thead><tr><th>Component</th><th>Version</th></tr></thead>
+  <tbody>
+    <tr><td>Rust (toolchain)</td><td>1.100.1</td></tr>
+    <tr><td>Pingora</td><td>0.9.1</td></tr>
+    <tr><td>axum</td><td>0.8.9</td></tr>
+    <tr><td>tokio</td><td>1.54.1</td></tr>
+    <tr><td>rusqlite (bundled SQLite)</td><td>0.44.0</td></tr>
+    <tr><td>jsonwebtoken</td><td>12.0.0</td></tr>
+    <tr><td>bcrypt</td><td>0.19.3</td></tr>
+    <tr><td>React / React DOM</td><td>19.3.1</td></tr>
+    <tr><td>Vite</td><td>8.4.2</td></tr>
+    <tr><td>TypeScript</td><td>7.0.2</td></tr>
+  </tbody>
+</table>
+
+<h2>Similar Projects</h2>
+<p><a href="https://github.com/NginxProxyManager/nginx-proxy-manager">Nginx Proxy Manager</a> — a similar proxy management panel built on Nginx instead of Pingora.</p>

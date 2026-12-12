@@ -1,0 +1,54 @@
+<h1>Access Lists</h1>
+<p>An access list is a set of rules that determines who can reach a proxy host. Each list has two independent "legs": the IP leg (allow/deny rules based on the client address) and the authentication leg (<span dir="ltr">Basic Auth</span> users). You attach a created list to a host in the proxy host form, from the "Access List" field. The page's table shows, for each list, its name, the number of authentication users and IP rules, and the number of hosts that use it.</p>
+
+<h2>Form Fields</h2>
+<table>
+<thead>
+<tr><th>Field</th><th>Meaning</th><th>Default</th></tr>
+</thead>
+<tbody>
+<tr><td>Name</td><td>The list's display name; it appears under this name in the proxy host selection list</td><td>Required</td></tr>
+<tr><td>Satisfy Any</td><td>How the two legs are combined — see the "Decision Logic" section</td><td>On</td></tr>
+<tr><td>Pass Authentication to Destination</td><td>Whether the <code dir="ltr">Authorization</code> header is also sent to the upstream after successful authentication, or removed</td><td>Off</td></tr>
+<tr><td>Basic Auth Users</td><td>Username/password rows</td><td>—</td></tr>
+<tr><td>IP Rules</td><td>Address/CIDR rows with an allow or deny directive</td><td>—</td></tr>
+</tbody>
+</table>
+
+<h2>IP Rules</h2>
+<p>Each row has an "Address / CIDR" (such as <code dir="ltr">203.0.113.7</code> or <code dir="ltr">198.51.100.0/24</code>) and a directive: "Allow" (<code dir="ltr">allow</code>) or "Deny" (<code dir="ltr">deny</code>). Evaluation of the IP leg:</p>
+<ul>
+<li>If any "deny" rule matches the client's IP, access is rejected; deny always wins.</li>
+<li>If at least one "allow" rule exists, the IP must match one of them to pass.</li>
+<li>If no IP rule is defined, the IP leg passes for everyone.</li>
+</ul>
+
+<h2>Basic Auth Users</h2>
+<p>Each row is a username and a password. The password is hashed with <span dir="ltr">bcrypt</span> when stored and its plaintext is not kept in the database; when the list is read from the API, passwords are returned masked (<code dir="ltr">********</code>). A client whose host has the authentication leg active receives an authentication response and is denied access if it sends no credentials or incorrect credentials.</p>
+
+<h2>Decision Logic</h2>
+<p>Only legs that are configured take part in the decision: a list with no IP rule has no IP leg, and a list with no users has no authentication leg. A list that has neither allows everyone.</p>
+<table>
+<thead>
+<tr><th>Mode</th><th>Pass condition</th></tr>
+</thead>
+<tbody>
+<tr><td>Satisfy Any on</td><td>Passing any one of the configured legs is enough; for example, an allowed IP gets in without a password, and a valid user gets in from any IP</td></tr>
+<tr><td>Satisfy Any off</td><td>All configured legs must pass; for example, the IP must be allowed and the correct password must also be entered</td></tr>
+</tbody>
+</table>
+<div class="callout">
+<p>For a strict restriction (only the internal network and only with a password), leave "Satisfy Any" off. The default mode (on) suits the "either from the company network or with a password" scenario.</p>
+</div>
+
+<h2>Passing Authentication to the Destination</h2>
+<p>When this option is off (the default), the <code dir="ltr">Authorization</code> header is removed from the request after a successful check and does not reach the upstream. When it is on, the same header is also sent to the destination; for services that themselves check the same Basic credentials.</p>
+
+<h2>Example</h2>
+<p>An internal tool's panel should be reachable only from the company network or with a shared password:</p>
+<pre><code>Name:                      Internal tool access
+Satisfy Any:               On
+Pass Authentication:       Off
+Basic Auth Users:          ops / (strong password)
+IP Rules:                  203.0.113.0/24 ← Allow</code></pre>
+<p>Select this list on the tool's proxy host. The result: a request from the company range gets in without a password; from anywhere else, only with the username <code dir="ltr">ops</code> and the correct password; and the credentials header does not reach the tool itself.</p>

@@ -1,0 +1,61 @@
+<h1>Settings</h1>
+<p>The settings page controls system-wide behavior and consists of several panels on one page: the "General" group, the "Security Settings" group, the "Sound Effects" panel, and the "Panel Domain" panel. Saving settings is possible only for the administrator role. The "Save" button at the bottom of the security panel saves both the general and security groups together; the sound and panel-domain panels have separate save paths.</p>
+
+<h2>General Group</h2>
+<table>
+<thead>
+<tr><th>Setting</th><th>Meaning</th><th>Options / Default</th></tr>
+</thead>
+<tbody>
+<tr><td>Default host behavior</td><td>The response to domains that have no specific host</td><td><code dir="ltr">404</code> (default), <code dir="ltr">redirect</code>, or <code dir="ltr">custom</code></td></tr>
+<tr><td>Destination domain</td><td>Shown only when the default behavior is "redirect": the domain that unknown requests are redirected to</td><td>—</td></tr>
+<tr><td>Advanced rules (structured)</td><td>Shown only when the default behavior is "custom": the custom HTML response to unknown hosts</td><td>—</td></tr>
+<tr><td>Language</td><td>The panel's user-interface language (Persian or English)</td><td>Your current language</td></tr>
+</tbody>
+</table>
+
+<h2>Security Group</h2>
+<table>
+<thead>
+<tr><th>Setting</th><th>Meaning</th><th>Note</th></tr>
+</thead>
+<tbody>
+<tr><td>Force SSL for the panel</td><td>Access to the admin panel only over HTTPS</td><td>Before enabling it, make sure the panel is reachable over HTTPS (for example, via the panel domain), or you will lock yourself out</td></tr>
+<tr><td>Allow private upstreams</td><td>Loopback and internal-network destinations are accepted as host upstreams, and the SSRF guard is lifted for them</td><td>Enable it only when the upstreams really are internal; the only permanent exception is the panel-domain host</td></tr>
+<tr><td>Session timeout (minutes)</td><td>How long the session (sign-in token) remains valid after sign-in</td><td>Minimum 3 minutes</td></tr>
+</tbody>
+</table>
+
+<h2>Sound Effects</h2>
+<p>The "Sound Effects" switch turns the short user-interface sounds (successful sign-in, error, copy, and so on) on or off. This is a local preference of your browser: it is not stored on the server, is not entered into the system settings, and is separate for each browser.</p>
+
+<h2>Panel Domain</h2>
+<p>The panel domain is a dedicated domain for accessing the admin panel itself; for example, <code dir="ltr">ppm.example.com</code>. When you save the domain, the system automatically does the following:</p>
+<ol>
+<li>Creates a managed proxy host for the domain that connects to the panel (<code dir="ltr">127.0.0.1:81</code>); if a host for the same domain and the same destination already exists, it adopts that host. If the domain is in use on another host, you get a "Domain is in use" error.</li>
+<li>Obtains a <span dir="ltr">Let's Encrypt</span> certificate for the domain (creating one or using an existing certificate), with issuance performed through the ACME path.</li>
+<li>After successful issuance, Force SSL is enabled on the host and the domain's status becomes "Active"; the certificate expiry date is also displayed in the same panel, and renewal is automatic.</li>
+</ol>
+<table>
+<thead>
+<tr><th>Status</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Not set</td><td>No domain has been registered yet</td></tr>
+<tr><td>Issuing certificate</td><td>The request has been registered and ACME issuance is in progress; the panel refreshes the status every 5 seconds until the result is known</td></tr>
+<tr><td>Active</td><td>The certificate has been issued and the panel is reachable on the domain over HTTPS</td></tr>
+<tr><td>Failed</td><td>Issuance or activation has failed; the error text is displayed in the same panel</td></tr>
+</tbody>
+</table>
+<p>The domain must be a valid full name; wildcards and IPs are not accepted. With "Delete domain" (and confirmation), the managed host and certificate are removed and access to the panel from that domain is cut off. Changing the domain follows the same path for the new domain and cleans up the previous domain.</p>
+<div class="callout">
+<p>The prerequisite for the panel domain is that the domain's DNS points to this server and port 80 is open for the ACME challenge — exactly as with issuing any other certificate on the "Certificates" page.</p>
+</div>
+
+<h2>Example</h2>
+<p>Activating the panel domain:</p>
+<pre><code>1. DNS record: ppm.example.com → A → server IP
+2. In "Settings" → "Panel Domain" panel: ppm.example.com
+3. "Save and activate" → status "Issuing certificate"
+4. After issuance: status "Active" + expiry date
+5. Sign in at https://ppm.example.com</code></pre>

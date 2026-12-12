@@ -1,0 +1,148 @@
+<h1>REST API Reference</h1>
+<p>The panel serves a JSON REST API on port 81, and the web interface, the CLI, and the MCP server are all built on top of it. This page is the contract for that API: authentication, the error format, and the complete list of endpoints.</p>
+
+<h2>Authentication</h2>
+<ul>
+<li>Every endpoint except <code>GET /api/health</code>, <code>GET|POST /api/setup</code>, and <code>POST /api/auth/login</code> requires a token.</li>
+<li>The token is a JWT using the HS256 algorithm, sent in a header: <code>Authorization: Bearer &lt;token&gt;</code></li>
+<li>The user's role is read from the database on every request; the token of a disabled or deleted user stops working immediately.</li>
+<li>Administrative endpoints (users, settings, certificate download, and all Cloudflare endpoints) are restricted to the <code>admin</code> role. Valid roles: <code>admin</code>, <code>user</code>, <code>viewer</code>.</li>
+</ul>
+<h3>Login and two-factor flow</h3>
+<pre><code>POST /api/auth/login
+{"email": "admin@example.com", "password": "..."}
+
+# Normal response:
+200 {"token": "&lt;jwt&gt;", "user": {...}}
+
+# If TOTP is enabled on the account:
+200 {"requires_2fa": true, "challenge": "&lt;challenge JWT, valid for 5 minutes&gt;"}
+
+POST /api/auth/login/2fa
+{"challenge": "...", "code": "123456"}
+# The code can be a six-digit TOTP code or one of the recovery codes;
+# successful response: {"token": "...", "user": {...}}</code></pre>
+<p>Two-factor flow errors: <code>401 invalid_code</code>, <code>401 challenge_expired</code>, <code>401 invalid_challenge</code>, and after 5 failed attempts within 5 minutes, <code>429</code>. The password must be at least 9 characters long.</p>
+<h3>Initial setup</h3>
+<pre><code>GET  /api/setup    → {"setup": true|false}   # Has the first admin been created?
+POST /api/setup    → Create the first admin {name, email, password}
+                     # If one already exists: 409</code></pre>
+
+<h2>Error format and general conventions</h2>
+<ul>
+<li>All errors have a single shape: <code>{"error": "&lt;message&gt;"}</code> — with no extra fields.</li>
+<li>Input validation error: <code>400</code>; invalid or expired authentication: <code>401</code>; insufficient role: <code>403</code>; not found: <code>404</code>; conflict (such as a duplicate email or deleting a certificate that is in use): <code>409</code>.</li>
+<li>Cloudflare API errors (an unsuccessful response from Cloudflare itself, or failing to reach it) are returned with <code>502</code> and the message <code>"cloudflare: &lt;Cloudflare message&gt;"</code>.</li>
+<li>Request and response bodies are JSON; IDs are integers, and times in most outputs are Unix timestamps.</li>
+</ul>
+<pre><code>curl -s https://panel.example.com/api/dashboard \
+  -H "Authorization: Bearer $TOKEN"</code></pre>
+
+<h2>Health, dashboard, and system</h2>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/health</code></td><td>Service status, version, and ACME module status (no authentication)</td></tr>
+<tr><td><code>GET /api/dashboard</code></td><td>Counts of hosts/streams/certificates/users, certificates close to expiry, and the version</td></tr>
+<tr><td><code>GET /api/system</code></td><td>Instantaneous host and container resource usage (CPU, memory, disk, load, uptime)</td></tr>
+<tr><td><code>GET /api/system/history?minutes=N</code></td><td>History sampled every 10 seconds; <code>minutes</code> defaults to 30 and is limited to the range 5 to 1440; older samples are aggregated (60- or 300-second averages) and data is not retained for more than 48 hours</td></tr>
+</tbody>
+</table>
+
+<h2>Account and profile</h2>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>POST /api/auth/login</code></td><td>Log in with <code>{email, password}</code></td></tr>
+<tr><td><code>POST /api/auth/login/2fa</code></td><td>Complete login with <code>{challenge, code}</code></td></tr>
+<tr><td><code>GET /api/auth/me</code></td><td>The current user, including <code>totp_enabled</code> and <code>created_at</code>; the TOTP secret and the hashes of the recovery codes are never returned</td></tr>
+<tr><td><code>PUT /api/auth/profile</code></td><td>Change the user's own <code>{name, email}</code>; duplicate email: <code>409</code></td></tr>
+<tr><td><code>PUT /api/auth/password</code></td><td>Change the password with <code>{current_password, new_password}</code>; incorrect current password: <code>400 current_password_incorrect</code></td></tr>
+<tr><td><code>POST /api/auth/2fa/setup</code></td><td>Start enabling TOTP; response: <code>{secret, otpauth_url, qr_svg}</code>; the secret has no effect on login until enabling is completed; if TOTP is already enabled: <code>409</code></td></tr>
+<tr><td><code>POST /api/auth/2fa/enable</code></td><td>Enable with <code>{code}</code>; the response includes 8 recovery codes in the form <code>xxxxx-xxxxx</code> — the only time their full text is shown</td></tr>
+<tr><td><code>POST /api/auth/2fa/disable</code></td><td>Disable with a TOTP code or a recovery code</td></tr>
+<tr><td><code>POST /api/auth/2fa/recovery/regenerate</code></td><td>Generate a fresh set of recovery codes (TOTP code only)</td></tr>
+</tbody>
+</table>
+
+<h2>CRUD resources</h2>
+<p>Six resources follow exactly one pattern. Users are managed through separate endpoints (next section); the other five resources follow this pattern:</p>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/proxy-hosts</code> · <code>POST /api/proxy-hosts</code></td><td>List / create a proxy host</td></tr>
+<tr><td><code>GET|PUT|DELETE /api/proxy-hosts/{id}</code></td><td>Read / edit / delete a proxy host</td></tr>
+<tr><td><code>POST /api/proxy-hosts/{id}/toggle</code></td><td>Enable/disable a proxy host</td></tr>
+<tr><td><code>GET /api/proxy-hosts/{id}/logs</code></td><td>The text log of that host</td></tr>
+<tr><td colspan="2">The same four forms also apply to <code>/api/redirection-hosts</code>, <code>/api/dead-hosts</code>, <code>/api/streams</code>, and <code>/api/access-lists</code> (except logs, which is only for proxy hosts)</td></tr>
+</tbody>
+</table>
+<div class="callout"><p>Important server-side guards: deleting a certificate or access list that is in use is rejected with <code>409</code>; forward destinations are checked for SSRF by default (loopback, private ranges, link-local, and the cloud metadata address are rejected) unless the <code>allow_private_upstreams</code> setting is enabled; Basic Auth passwords in access lists are masked as <code>********</code> in GET output.</p></div>
+
+<h2>Users (admin only)</h2>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/users</code> · <code>POST /api/users</code></td><td>List / create a user; a new user's default role is <code>user</code></td></tr>
+<tr><td><code>GET|PUT|DELETE /api/users/{id}</code></td><td>Read / edit / delete a user</td></tr>
+<tr><td><code>POST /api/users/{id}/toggle</code></td><td>Enable/disable a user</td></tr>
+</tbody>
+</table>
+
+<h2>Certificates and actions</h2>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/certificates</code> · <code>POST /api/certificates</code></td><td>List / create a certificate (Let's Encrypt, or a custom upload with PEM)</td></tr>
+<tr><td><code>GET|PUT|DELETE /api/certificates/{id}</code></td><td>Read / edit / delete a certificate</td></tr>
+<tr><td><code>POST /api/certificates/{id}/toggle</code></td><td>Enable/disable a certificate record</td></tr>
+<tr><td><code>POST /api/certificates/{id}/renew</code></td><td>Queue an ACME renewal</td></tr>
+<tr><td><code>GET /api/certificates/{id}/acme</code></td><td>The latest ACME request and queue status for this certificate</td></tr>
+<tr><td><code>POST /api/certificates/{id}/validate</code></td><td>Inspect the stored file: chain, time validity, and certificate/key match</td></tr>
+<tr><td><code>POST /api/certificates/{id}/test-http</code></td><td>HTTP probe of all of the certificate's domains</td></tr>
+<tr><td><code>GET|POST /api/certificates/{id}/download</code></td><td>Download the certificate and private key (admin only; recorded in the audit log)</td></tr>
+</tbody>
+</table>
+
+<h2>Logs and audit</h2>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/request-logs</code></td><td>Data-plane request log, paginated; parameters: <code>page</code>, <code>page_size</code>, <code>host</code>, <code>status</code>, <code>method</code>, <code>q</code>; retention is capped at the 50,000 most recent records</td></tr>
+<tr><td><code>GET /api/request-logs/stats</code></td><td>Grand total, today, counts of the 2xx/3xx/4xx/5xx classes, and average latency (ms)</td></tr>
+<tr><td><code>GET /api/logs?source=global|&lt;id&gt;</code></td><td>Data-plane text log; global, or for a single proxy host</td></tr>
+<tr><td><code>GET /api/audit-log</code></td><td>Audit records <code>{id, user_id, action, resource, resource_id, created_at}</code></td></tr>
+</tbody>
+</table>
+
+<h2>Settings and panel domain (admin only)</h2>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/settings</code></td><td>The settings document; the Cloudflare token (<code>cf_api_token</code>) is not present in the output</td></tr>
+<tr><td><code>PUT /api/settings</code></td><td>Save the settings document; the stored Cloudflare token cannot be changed through this route and stays as it is</td></tr>
+<tr><td><code>GET /api/panel-domain</code></td><td>Panel domain status: <code>{domain, status, proxy_host_id, certificate_id, expires_at, error}</code> with status one of <code>unset|pending|active|failed</code></td></tr>
+<tr><td><code>PUT /api/panel-domain</code></td><td>Set the domain with <code>{domain}</code>; an invalid domain (including a wildcard or an IP): <code>400 invalid_domain</code>; a domain already used on another host: <code>409 domain_in_use</code>; an existing host pointing to port 81 is adopted automatically and an ACME certificate is queued</td></tr>
+<tr><td><code>DELETE /api/panel-domain</code></td><td>Delete the panel domain, the managed host, and its certificate</td></tr>
+</tbody>
+</table>
+
+<h2>Cloudflare (admin only)</h2>
+<p>All of these endpoints require the connected Cloudflare token, and Cloudflare's own errors are passed through with <code>502</code>.</p>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/cloudflare/status</code></td><td><code>{connected, token_masked, account_email}</code>; the status is checked with a live call to Cloudflare's <code>/user/tokens/verify</code></td></tr>
+<tr><td><code>PUT /api/cloudflare/token</code></td><td>Connect a token with <code>{token}</code>; it is verified before being stored, and a rejected token gets <code>400 invalid_token</code></td></tr>
+<tr><td><code>DELETE /api/cloudflare/token</code></td><td>Disconnect and delete the token</td></tr>
+<tr><td><code>GET /api/cloudflare/zones</code></td><td>The account's zones: <code>{id, name, status, plan}</code></td></tr>
+<tr><td><code>GET /api/cloudflare/zones/{zid}/dns</code> · <code>POST</code> to the same</td><td>List / create a DNS record; record shape: <code>{id, type, name, content, ttl, proxied, priority}</code>; allowed types: A, AAAA, CNAME, MX, TXT, SRV, CAA, NS, PTR</td></tr>
+<tr><td><code>PUT|DELETE /api/cloudflare/zones/{zid}/dns/{rid}</code></td><td>Edit / delete a DNS record</td></tr>
+<tr><td><code>GET /api/cloudflare/zones/{zid}/settings</code></td><td>17 selected zone settings; on/off values are normalized to booleans, and keys the zone's plan does not have are absent from the output</td></tr>
+<tr><td><code>PATCH /api/cloudflare/zones/{zid}/settings/{key}</code></td><td>Change one setting with <code>{value}</code>; a key outside the selected list is rejected</td></tr>
+<tr><td><code>POST /api/cloudflare/zones/{zid}/purge</code></td><td>Purge the cache with <code>{everything: true}</code> or <code>{files: [url, ...]}</code></td></tr>
+<tr><td><code>GET|PATCH /api/cloudflare/zones/{zid}/cache-settings</code></td><td>Read/change <code>{tiered_cache, cache_reserve}</code>; on plans without the capability, the values are null</td></tr>
+</tbody>
+</table>
+<p>The selected zone setting keys: <code>ssl</code>, <code>always_use_https</code>, <code>automatic_https_rewrites</code>, <code>min_tls_version</code>, <code>tls_1_3</code>, <code>opportunistic_encryption</code>, <code>security_level</code>, <code>challenge_ttl</code>, <code>browser_check</code>, <code>hotlink_protection</code>, <code>cache_level</code>, <code>browser_cache_ttl</code>, <code>development_mode</code>, <code>always_online</code>, <code>websockets</code>, <code>http3</code>, <code>rocket_loader</code>.</p>
+<div class="callout"><p>All mutating operations are recorded in the audit log; Cloudflare actions are recorded with resource set to <code>cloudflare</code> and names such as <code>cloudflare_dns_create</code> and <code>cloudflare_purge</code>.</p></div>

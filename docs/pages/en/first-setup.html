@@ -1,0 +1,33 @@
+<h1>Initial Setup</h1>
+<p class="lede">On the first run, no user exists. The panel detects this state and, instead of the login page, shows the wizard for creating the first admin. This page is shown only until an admin has been created.</p>
+
+<h2>Creating the first admin</h2>
+<ol>
+  <li>Open the panel: <code>http://127.0.0.1:81</code> (or remotely, through an SSH tunnel — the <a href="#/install">Installation and Running</a> page).</li>
+  <li>In the setup wizard, enter the admin's name, email, and password.</li>
+  <li>The password must be at least 9 characters.</li>
+  <li>Once the admin is created, the wizard closes permanently and the login page takes its place.</li>
+</ol>
+<div class="callout callout-info">
+  <p class="callout-title">The same thing via the API</p>
+  <p>The setup status is read from <code>GET /api/setup</code>, and the first admin is created with <code>POST /api/setup</code>. If an admin already exists, this endpoint returns a <code>409</code> error; creating the first admin is atomic, and a race between two simultaneous requests cannot create two admins. Full details are in the <a href="#/api">API Reference</a>.</p>
+</div>
+
+<h2>Logging in</h2>
+<p>After creating the admin, log in with the same email and password. The session is kept with a JWT token, and a disabled or deleted user loses their session immediately. If two-factor authentication is enabled for your account, an extra step for the one-time code is shown after the password.</p>
+
+<h2>Suggested next steps</h2>
+<ul>
+  <li><strong>Enable 2FA for the admin:</strong> from the Profile page, enable two-factor authentication (TOTP) and keep the recovery codes somewhere safe — the guide is in <a href="#/profile-2fa">Profile and Two-Factor Authentication</a>.</li>
+  <li><strong>A domain for the panel itself:</strong> if you want the panel to be reachable on a public domain over HTTPS, use <a href="#/panel-domain">Panel Domain</a>; certificate issuance and forced SSL are handled automatically.</li>
+  <li><strong>The first proxy host:</strong> connect your first domain to your service — <a href="#/proxy-hosts">Proxy Hosts</a>.</li>
+  <li><strong>More users:</strong> from the <a href="#/users">Users</a> page, with the admin / user / viewer roles.</li>
+</ul>
+
+<h2>Security notes</h2>
+<ul>
+  <li>Passwords are hashed with bcrypt and are never returned in API responses.</li>
+  <li>Failed logins are rate-limited: after several consecutive failed attempts, the IP and email combination is locked for a few minutes and a <code>429</code> response is returned.</li>
+  <li>Certificate private keys and the JWT secret are created on disk with 0600 permissions, and downloading a private key is possible only for an admin and with a record in the audit log.</li>
+  <li>If you lose the admin password, there is no recovery from inside the panel; you must have direct access to the database in the <code>/data</code> volume — so guard access to the server like the password itself.</li>
+</ul>

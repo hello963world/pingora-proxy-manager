@@ -1,4 +1,4 @@
-import { IconArrowsExchange, IconFileText, IconRoute } from "@tabler/icons-react";
+import { IconArrowsExchange, IconExternalLink, IconFileText, IconRoute } from "@tabler/icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { resource, type Resource } from "../api/client";
 import type { AccessList, Certificate, DeadHost, ProxyHost, RedirectionHost, Stream } from "../api/types";
@@ -32,6 +32,41 @@ function coerce<T>(res: Resource<T>, keys: string[]): Resource<T> {
 		return out as Partial<T>;
 	};
 	return { ...res, create: (b) => res.create(fix(b)), update: (id, b) => res.update(id, fix(b)) };
+}
+
+const HOSTNAME_SHAPE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/;
+
+/** Domain names as links opening https://<domain> in a new tab.
+ *  Wildcards link to their apex; values that are not valid hostnames
+ *  (IPs, identifiers) stay plain text. */
+function DomainLinks({ domains }: { domains: string[] }) {
+	return (
+		<span dir="ltr">
+			{domains.map((d, i) => {
+				const host = d.startsWith("*.") ? d.slice(2) : d;
+				const linkable = HOSTNAME_SHAPE.test(host.toLowerCase());
+				return (
+					<span key={`${d}-${i}`}>
+						{i > 0 && ", "}
+						{linkable ? (
+							<a
+								href={`https://${host}`}
+								target="_blank"
+								rel="noopener noreferrer"
+								onClick={(e) => e.stopPropagation()}
+								className="group inline-flex items-center gap-1 text-primary hover:underline"
+							>
+								{d}
+								<IconExternalLink size={12} stroke={1.5} className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
+							</a>
+						) : (
+							d
+						)}
+					</span>
+				);
+			})}
+		</span>
+	);
 }
 
 const schemeOptions = [
@@ -71,7 +106,7 @@ export function ProxyHostsPage() {
 		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc" },
 	];
 	const columns: Column<ProxyHost>[] = [
-		{ label: "domains", render: (r) => <span dir="ltr">{r.domain_names.join(", ")}</span> },
+		{ label: "domains", render: (r) => <DomainLinks domains={r.domain_names} /> },
 		{ label: "destination", render: (r) => <span dir="ltr">{`${r.forward_scheme}://${r.forward_host}:${r.forward_port}`}</span> },
 		{
 			label: "ssl",
@@ -153,7 +188,7 @@ export function RedirectionHostsPage() {
 		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc", half: true },
 	];
 	const columns: Column<RedirectionHost>[] = [
-		{ label: "domains", render: (r) => <span dir="ltr">{r.domain_names.join(", ")}</span> },
+		{ label: "domains", render: (r) => <DomainLinks domains={r.domain_names} /> },
 		{ label: "destination", render: (r) => <span dir="ltr">{`${r.forward_scheme}://${r.forward_domain}`}</span> },
 		{ label: "httpCode", render: (r) => r.status_code },
 		{ label: "status", render: (r) => <Badge on={r.enabled} labelOn={t("enabled")} labelOff={t("disabled")} /> },
@@ -202,7 +237,7 @@ export function DeadHostsPage() {
 		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc", half: true },
 	];
 	const columns: Column<DeadHost>[] = [
-		{ label: "domains", render: (r) => <span dir="ltr">{r.domain_names.join(", ")}</span> },
+		{ label: "domains", render: (r) => <DomainLinks domains={r.domain_names} /> },
 		{
 			label: "ssl",
 			render: (r) => <span className="text-muted-foreground">{r.certificate_id ? t("ssl") : t("none")}</span>,

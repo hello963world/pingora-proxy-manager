@@ -1,0 +1,87 @@
+<h1>Install and Run</h1>
+<p class="lede">The service is published as a Docker image: a single Rust binary that contains both the Pingora data plane (ports 80 and 443) and the API and admin panel (port 81). There is no Node.js stage in the image — the frontend is prebuilt and placed inside the image.</p>
+
+<h2>Prerequisites</h2>
+<ul>
+  <li>Docker and Docker Compose on the host</li>
+  <li>To build from source: Node.js (only to build the frontend) and the Rust toolchain — the image itself performs the build</li>
+  <li>Ports 80 and 443 free on the host; port 80 is also required for the HTTP-01 certificate issuance challenge</li>
+</ul>
+
+<h2>Build the Image</h2>
+<pre><code># 1. Build the frontend locally (produces web/dist)
+cd web
+npm ci
+npm run build
+cd ..
+
+# 2. Build the image (Rust stage + runtime stage with the prebuilt dist)
+docker build -t pingora-proxy-manager:0.1.0 .</code></pre>
+
+<h2>Prepare the State Directories</h2>
+<p>The container runs as uid 10001; the bind-mount directories must be writable by that uid (one time):</p>
+<pre><code>mkdir -p data letsencrypt
+sudo chown 10001:10001 data letsencrypt</code></pre>
+<div class="callout callout-warn">
+  <p class="callout-title">If chown Is Not Possible</p>
+  <p>Uncomment the <code>user: "0:0"</code> line in the Compose file so the container runs as root. This is only a fallback; the default mode (uid 10001) is safer.</p>
+</div>
+
+<h2>Run with Docker Compose</h2>
+<pre><code>services:
+  app:
+    image: 'pingora-proxy-manager:0.1.0'
+    restart: unless-stopped
+    ports:
+      - '80:80'            # Public HTTP
+      - '443:443'          # Public HTTPS
+      - '127.0.0.1:81:81'  # Admin panel (local only by default)
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt
+    logging:
+      options:
+        max-size: '10m'
+        max-file: '3'</code></pre>
+<pre><code>docker compose up -d</code></pre>
+
+<h2>Ports</h2>
+<table>
+  <thead><tr><th>Port</th><th>Role</th><th>Default Access</th></tr></thead>
+  <tbody>
+    <tr><td>80</td><td>Public HTTP — ACME challenge (HTTP-01) and redirect to HTTPS</td><td>Public</td></tr>
+    <tr><td>443</td><td>Public HTTPS — Pingora data plane with per-SNI certificate selection</td><td>Public</td></tr>
+    <tr><td>81</td><td>Admin panel and control-plane API</td><td><code>127.0.0.1</code> only</td></tr>
+  </tbody>
+</table>
+<div class="callout callout-danger">
+  <p class="callout-title">Do Not Expose Port 81 Publicly</p>
+  <p>By default, the admin panel binds to localhost only. For remote access, use an SSH tunnel or a VPN, or create a public domain with a valid certificate for the panel using the <a href="#/panel-domain">Panel Domain</a> feature — never open port 81 directly to the internet.</p>
+</div>
+<pre><code># SSH tunnel to the panel
+ssh -L 81:127.0.0.1:81 &lt;server&gt;
+# then open http://127.0.0.1:81</code></pre>
+
+<h2>Environment Variables</h2>
+<table>
+  <thead><tr><th>Variable</th><th>Default</th><th>Description</th></tr></thead>
+  <tbody>
+    <tr><td><code>PPM_DATA_DIR</code></td><td><code>/data</code></td><td>State directory: the SQLite database, certificates, route snapshots, and the ACME account</td></tr>
+    <tr><td><code>PPM_ADMIN_ADDR</code></td><td><code>0.0.0.0:81</code></td><td>Listen address of the API and panel inside the container</td></tr>
+    <tr><td><code>PPM_HTTP_ADDR</code></td><td><code>0.0.0.0:80</code></td><td>HTTP listen address of the data plane</td></tr>
+    <tr><td><code>PPM_HTTPS_ADDR</code></td><td><code>0.0.0.0:443</code></td><td>HTTPS listen address of the data plane</td></tr>
+    <tr><td><code>PPM_WEB_DIR</code></td><td><code>/app/frontend</code></td><td>Path to the panel's built files inside the image</td></tr>
+    <tr><td><code>PPM_ACME_EMAIL</code></td><td>—</td><td>Contact email for the ACME account; without it, the ACME module stays disabled and its status is reported as "not configured"</td></tr>
+    <tr><td><code>PPM_ACME_STAGING</code></td><td>—</td><td>With the value <code>1</code>, the Let's Encrypt Staging directory is used (for testing)</td></tr>
+    <tr><td><code>PPM_ACME_DIRECTORY</code></td><td>—</td><td>URL of a custom ACME directory; takes precedence over Staging</td></tr>
+    <tr><td><code>PPM_ACME_ROOT_CA</code></td><td>—</td><td>Custom root CA for ACME test environments such as Pebble</td></tr>
+    <tr><td><code>PPM_DISABLE_IPV6</code></td><td>—</td><td>On hosts without IPv6, restricts the data plane's listen behavior</td></tr>
+  </tbody>
+</table>
+
+<h2>Health Check</h2>
+<pre><code>curl -fsS http://127.0.0.1:81/api/health</code></pre>
+<p>A healthy response means the binary is up and the API is responding. The next step is <a href="#/first-setup">First Setup</a> and creating the first administrator.</p>
+
+<h2>State on Disk</h2>
+<p>All state lives in a single <code>/data</code> volume: <code>database.sqlite</code> (all panel entities), the <code>certs/</code> directory (certificates and keys), route snapshots, and the <code>acme/</code> directory (ACME account credentials with 0600 file permissions). That single directory is enough for backup and migration; details are in <a href="#/deploy-ops">Deployment and Backup</a>.</p>

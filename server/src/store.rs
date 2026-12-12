@@ -51,6 +51,90 @@ pub struct Store {
     pub data_dir: PathBuf,
 }
 
+/// Settings-document keys for day-based log retention (the settings UI
+/// writes these; see `Store::logs_retention_prune`). `0` means "keep
+/// forever" for both; the request-log row cap in reqlog.rs still
+/// applies regardless of the age setting.
+pub const REQUEST_LOG_RETENTION_KEY: &str = "request_log_retention_days";
+pub const AUDIT_LOG_RETENTION_KEY: &str = "audit_log_retention_days";
+pub const DEFAULT_REQUEST_LOG_RETENTION_DAYS: i64 = 30;
+pub const DEFAULT_AUDIT_LOG_RETENTION_DAYS: i64 = 0;
+/// Retention values are clamped into this range wherever they are
+/// read, so a negative or absurd stored value can never turn into a
+/// delete-everything (or overflow) cutoff.
+pub const MAX_RETENTION_DAYS: i64 = 3650;
+/// Age pruning deletes in chunks of this many rows and at most this
+/// many chunks per run, releasing the connection lock between chunks:
+/// a huge backlog drains over successive runs instead of holding the
+/// DB (and every panel query behind it) hostage in one DELETE.
+const RETENTION_CHUNK_ROWS: i64 = 1000;
+const RETENTION_MAX_CHUNKS_PER_RUN: usize = 10;
+
+/// Normalize one raw retention value (from the settings document or a
+/// settings PUT body) to whole days clamped to `0..=MAX_RETENTION_DAYS`.
+/// Accepts JSON numbers and numeric strings (the UI may send either);
+/// anything else is `None` (caller falls back to the default, or the
+/// PUT handler rejects it).
+pub fn normalize_retention_days(value: &Value) -> Option<i64> {
+    let days = match value {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().map(|u| u.min(i64::MAX as u64) as i64))
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))?,
+        Value::String(s) => s.trim().parse::<i64>().ok().or_else(|| {
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .map(|f| f as i64)
+        })?,
+        _ => return None,
+    };
+    Some(days.clamp(0, MAX_RETENTION_DAYS))
+}
+
+/// Effective retention in days for one settings key: the stored value
+/// when usable, otherwise `default_days`.
+pub fn retention_days(settings: &Value, key: &str, default_days: i64) -> i64 {
+    settings
+        .get(key)
+        .and_then(normalize_retention_days)
+        .unwrap_or_else(|| default_days.clamp(0, MAX_RETENTION_DAYS))
+}
+
+/// Age cutoff (unix seconds) for a retention in days: rows created
+/// strictly before it are pruned. `0` days = keep forever = no cutoff.
+pub fn retention_cutoff(days: i64, now: i64) -> Option<i64> {
+    let days = days.clamp(0, MAX_RETENTION_DAYS);
+    if days == 0 {
+        None
+    } else {
+        Some(now.saturating_sub(days.saturating_mul(86_400)))
+    }
+}
+
+/// (request-log cutoff, audit-log cutoff) for a settings document.
+pub fn log_retention_cutoffs(settings: &Value, now: i64) -> (Option<i64>, Option<i64>) {
+    (
+        retention_cutoff(
+            retention_days(
+                settings,
+                REQUEST_LOG_RETENTION_KEY,
+                DEFAULT_REQUEST_LOG_RETENTION_DAYS,
+            ),
+            now,
+        ),
+        retention_cutoff(
+            retention_days(
+                settings,
+                AUDIT_LOG_RETENTION_KEY,
+                DEFAULT_AUDIT_LOG_RETENTION_DAYS,
+            ),
+            now,
+        ),
+    )
+}
+
 /// One row of the ACME work queue (issuance / renewal requests).
 #[derive(Debug, Clone)]
 pub struct AcmeRequest {
@@ -184,6 +268,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
     resource_id INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log (created_at);
 CREATE TABLE IF NOT EXISTS request_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at INTEGER NOT NULL DEFAULT 0,
@@ -989,6 +1074,58 @@ impl Store {
         Ok(())
     }
 
+    /// Day-based log retention: delete request-log and audit-log rows
+    /// older than the configured retention (settings keys
+    /// `request_log_retention_days`, default 30, and
+    /// `audit_log_retention_days`, default 0 = keep forever).
+    /// Returns (request rows deleted, audit rows deleted) for this
+    /// run; each table is bounded to
+    /// `RETENTION_MAX_CHUNKS_PER_RUN` chunks per run. Called by the
+    /// reqlog writer task (at startup, then once a minute) — no
+    /// dedicated task. The 50,000-row request-log cap is separate
+    /// and still applies on every flush.
+    pub fn logs_retention_prune(&self, now: i64) -> Result<(u64, u64), String> {
+        let settings = self.settings_get()?;
+        let (request_cutoff, audit_cutoff) = log_retention_cutoffs(&settings, now);
+        let request_deleted = match request_cutoff {
+            Some(cutoff) => self.prune_table_older_than("request_logs", cutoff)?,
+            None => 0,
+        };
+        let audit_deleted = match audit_cutoff {
+            Some(cutoff) => self.prune_table_older_than("audit_log", cutoff)?,
+            None => 0,
+        };
+        Ok((request_deleted, audit_deleted))
+    }
+
+    /// Chunked age delete for one log table. `table` is only ever one
+    /// of the two internal literals above. The connection lock is
+    /// released between chunks so panel queries interleave with a
+    /// long backlog drain.
+    fn prune_table_older_than(&self, table: &str, cutoff: i64) -> Result<u64, String> {
+        debug_assert!(matches!(table, "request_logs" | "audit_log"));
+        let mut deleted: u64 = 0;
+        for _ in 0..RETENTION_MAX_CHUNKS_PER_RUN {
+            let n = {
+                let conn = self.conn.lock().unwrap();
+                conn.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE id IN
+                         (SELECT id FROM {table}
+                          WHERE created_at < ?1 ORDER BY id ASC LIMIT ?2)"
+                    ),
+                    params![cutoff, RETENTION_CHUNK_ROWS],
+                )
+                .map_err(|e| e.to_string())?
+            };
+            deleted += n as u64;
+            if (n as i64) < RETENTION_CHUNK_ROWS {
+                break;
+            }
+        }
+        Ok(deleted)
+    }
+
     // ---- ACME request queue ----
 
     /// Record an ACME work request (e.g. a renewal) for immediate
@@ -1478,6 +1615,122 @@ mod tests {
         let rows = store.system_samples_query(0, 0).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].ts, base + 70);
+    }
+
+    #[test]
+    fn log_retention_cutoff_logic() {
+        let now: i64 = 1_800_000_000;
+        // Absent keys: request logs default to 30 days, audit log to
+        // keep-forever.
+        let (req, audit) = log_retention_cutoffs(&serde_json::json!({}), now);
+        assert_eq!(req, Some(now - 30 * 86_400));
+        assert_eq!(audit, None);
+        // Explicit values, including numeric strings.
+        let doc = serde_json::json!({
+            "request_log_retention_days": 1,
+            "audit_log_retention_days": "7",
+        });
+        let (req, audit) = log_retention_cutoffs(&doc, now);
+        assert_eq!(req, Some(now - 86_400));
+        assert_eq!(audit, Some(now - 7 * 86_400));
+        // 0 = keep forever for both.
+        let doc = serde_json::json!({
+            "request_log_retention_days": 0,
+            "audit_log_retention_days": 0,
+        });
+        assert_eq!(log_retention_cutoffs(&doc, now), (None, None));
+        // Negative clamps to 0 (keep forever, never delete-all);
+        // absurd clamps to MAX_RETENTION_DAYS; garbage falls back to
+        // the defaults.
+        let doc = serde_json::json!({
+            "request_log_retention_days": -5,
+            "audit_log_retention_days": 999_999,
+        });
+        let (req, audit) = log_retention_cutoffs(&doc, now);
+        assert_eq!(req, None);
+        assert_eq!(audit, Some(now - MAX_RETENTION_DAYS * 86_400));
+        let doc = serde_json::json!({
+            "request_log_retention_days": "soon",
+            "audit_log_retention_days": true,
+        });
+        let (req, audit) = log_retention_cutoffs(&doc, now);
+        assert_eq!(req, Some(now - 30 * 86_400));
+        assert_eq!(audit, None);
+    }
+
+    #[test]
+    fn log_retention_prune_deletes_old_keeps_fresh_and_zero_disables() {
+        use crate::reqlog::RequestLog;
+        let store = memory_store();
+        let now: i64 = 1_800_000_000;
+        let old = now - 2 * 86_400;
+        let fresh = now - 3600;
+        let row = |created_at: i64| RequestLog {
+            created_at,
+            method: "GET".into(),
+            host: "example.com".into(),
+            path: "/".into(),
+            status: 200,
+            latency_ms: 1,
+            response_bytes: 1,
+            client_ip: "203.0.113.7".into(),
+            upstream: "127.0.0.1:3000".into(),
+            user_agent: "test".into(),
+        };
+        // 2500 old request rows exercise the chunked delete (>2
+        // chunks), plus one fresh row in each table.
+        let mut rows: Vec<RequestLog> = (0..2500).map(|_| row(old)).collect();
+        rows.push(row(fresh));
+        store.request_logs_insert(&rows).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            for ts in [old, old, fresh] {
+                conn.execute(
+                    "INSERT INTO audit_log (user_id, action, resource, resource_id, created_at)
+                     VALUES (1, 'create', 'proxy_hosts', 1, ?1)",
+                    params![ts],
+                )
+                .unwrap();
+            }
+        }
+        store
+            .settings_put(&serde_json::json!({
+                "request_log_retention_days": 1,
+                "audit_log_retention_days": 1,
+            }))
+            .unwrap();
+        let (req_deleted, audit_deleted) = store.logs_retention_prune(now).unwrap();
+        assert_eq!(req_deleted, 2500);
+        assert_eq!(audit_deleted, 2);
+        let (_, total) = store
+            .request_logs_query(&crate::reqlog::RequestLogQuery::default())
+            .unwrap();
+        assert_eq!(total, 1, "only the fresh request row remains");
+        assert_eq!(store.audit_list(10).unwrap().len(), 1);
+
+        // 0 disables age pruning entirely, however old the rows are.
+        store.request_logs_insert(&[row(old)]).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO audit_log (user_id, action, resource, resource_id, created_at)
+                 VALUES (1, 'create', 'proxy_hosts', 1, ?1)",
+                params![old],
+            )
+            .unwrap();
+        }
+        store
+            .settings_put(&serde_json::json!({
+                "request_log_retention_days": 0,
+                "audit_log_retention_days": 0,
+            }))
+            .unwrap();
+        assert_eq!(store.logs_retention_prune(now).unwrap(), (0, 0));
+        let (_, total) = store
+            .request_logs_query(&crate::reqlog::RequestLogQuery::default())
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(store.audit_list(10).unwrap().len(), 2);
     }
 
     #[test]

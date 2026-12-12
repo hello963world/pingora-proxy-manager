@@ -1,0 +1,73 @@
+<h1>Proxy Hosts</h1>
+<p>A proxy host is the panel's core entity: it connects one or more domains to a destination service (upstream). Every request that arrives with a <code dir="ltr">Host</code> header matching one of the host's domains is forwarded to the destination after the SSL rules, the access list, and the custom locations have been applied. Changes take effect immediately in the data plane, without a restart.</p>
+<p>Domain matching is exact, and single-level wildcards are also supported: <code dir="ltr">*.example.com</code> matches <code dir="ltr">a.example.com</code>, but not <code dir="ltr">example.com</code> or <code dir="ltr">a.b.example.com</code>.</p>
+
+<h2>Creating and Editing</h2>
+<p>The form is opened from the "Create New" button at the top of the page. The page's table shows the domains, destination, SSL, and status (enabled/disabled) columns, and you can filter by domain or destination host from the search bar. The operations on each row are: edit, enable/disable, and delete (with confirmation).</p>
+
+<h2>Form Fields</h2>
+<table>
+<thead>
+<tr><th>Field</th><th>Meaning</th><th>Note</th></tr>
+</thead>
+<tbody>
+<tr><td>Domains</td><td>The list of this host's domains, one domain per line</td><td>Required; a single-level wildcard is allowed</td></tr>
+<tr><td>Protocol (Scheme)</td><td>The protocol for connecting to the destination: <code dir="ltr">http</code> or <code dir="ltr">https</code></td><td>Default <code dir="ltr">http</code></td></tr>
+<tr><td>Destination Host</td><td>The hostname or IP of the destination service</td><td>Required</td></tr>
+<tr><td>Destination Port</td><td>The port of the destination service, between 1 and 65535</td><td>Required; default 80</td></tr>
+<tr><td>Certificate</td><td>This host's TLS certificate; "None" means no HTTPS</td><td>Selected from the certificates on the "Certificates" page and shown in the list by its first domain</td></tr>
+<tr><td>Access List</td><td>The access list applied to this host; "None" means no restriction</td><td>See the "Access Lists" page</td></tr>
+<tr><td>Enabled</td><td>An enabled host is used in serving traffic; a disabled host is excluded from the routing table</td><td>Enabled by default</td></tr>
+</tbody>
+</table>
+
+<h2>Switches</h2>
+<table>
+<thead>
+<tr><th>Switch</th><th>Behavior</th><th>Default</th></tr>
+</thead>
+<tbody>
+<tr><td>Force SSL</td><td>All HTTP requests on port 80 are redirected to the same address over HTTPS</td><td>Off</td></tr>
+<tr><td>HTTP/2 Support</td><td>Responding to clients over HTTP/2 (on the TLS connection)</td><td>Off</td></tr>
+<tr><td>HSTS</td><td>The <code dir="ltr">Strict-Transport-Security</code> header is added to HTTPS responses so that the browser only uses HTTPS</td><td>Off</td></tr>
+<tr><td>HSTS for Subdomains</td><td>The <code dir="ltr">includeSubDomains</code> flag for the HSTS header</td><td>Off</td></tr>
+<tr><td>Block Common Exploits</td><td>Common attack patterns in the request path and query (including injection and path traversal patterns, with double decoding) are blocked</td><td>On</td></tr>
+<tr><td>WebSocket Support</td><td>WebSocket connections (Upgrade headers) are passed through to the destination</td><td>Off</td></tr>
+</tbody>
+</table>
+<div class="callout">
+<p>In the current build, the HSTS header is sent with the value <code dir="ltr">max-age=31536000; includeSubDomains</code>; that is, when HSTS is on, subdomains are covered as well. The separate "HSTS for Subdomains" switch is stored in the form, but the current header value does not depend on it.</p>
+</div>
+
+<h2>Custom Locations</h2>
+<p>With "Add Location", you can define a separate destination for subpaths of the domain. Each location has four fields:</p>
+<table>
+<thead>
+<tr><th>Field</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Path</td><td>The path prefix, such as <code dir="ltr">/api</code></td></tr>
+<tr><td>Protocol</td><td><code dir="ltr">http</code> or <code dir="ltr">https</code></td></tr>
+<tr><td>Destination Host</td><td>The destination of this subpath</td></tr>
+<tr><td>Destination Port</td><td>The destination port of this subpath</td></tr>
+</tbody>
+</table>
+<p>Matching is by longest prefix: if both the <code dir="ltr">/api</code> location and the <code dir="ltr">/api/v2</code> location are defined, a request to <code dir="ltr">/api/v2/users</code> goes to the second location's destination, and the remaining paths go to the host's main destination.</p>
+
+<h2>Advanced Rules (Structured)</h2>
+<p>The "Advanced Rules (Structured)" text field is stored with the host record. In the current build, the data plane has no consumer for this field; use the fields and switches of this same form to change traffic behavior.</p>
+
+<h2>SSRF Protection on the Destination</h2>
+<p>By default, destinations that point to loopback, private network, or link-local addresses (including <code dir="ltr">169.254.169.254</code>) are rejected. If your upstream is intentionally on an internal network, enable the "Allow Private Upstreams" option on the "Settings" page. The only exception is the managed host of your panel domain, which connects to <code dir="ltr">127.0.0.1:81</code>.</p>
+
+<h2>Example</h2>
+<p>A service runs on an internal server at <code dir="ltr">10.0.0.5:8080</code> and must be reachable under the domain <code dir="ltr">app.example.com</code>:</p>
+<pre><code>Domains:           app.example.com
+Protocol:          http
+Destination Host:  10.0.0.5
+Destination Port:  8080
+Certificate:       app.example.com certificate (Let's Encrypt)
+Force SSL:         On
+Block Exploits:    On
+WebSocket:         On (if the service has sockets)</code></pre>
+<p>The prerequisite for this example: "Allow Private Upstreams" must be on in "Settings", because <code dir="ltr">10.0.0.5</code> is a private address. After saving, a request to <code dir="ltr">http://app.example.com</code> is redirected to <code dir="ltr">https://app.example.com</code>, and the HTTPS request is forwarded to <code dir="ltr">http://10.0.0.5:8080</code>.</p>

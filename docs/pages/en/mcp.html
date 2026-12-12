@@ -1,0 +1,197 @@
+<h1>MCP Server — Connecting Models to the Panel</h1>
+<p>The <code>ppm</code> binary has a built-in <a href="https://modelcontextprotocol.io">Model Context Protocol</a> server that exposes all of the panel's capabilities as "tools" to MCP clients (language models and compatible tools). The server runs over <code>stdio</code>, connects to the same panel API, and uses the same CLI configuration — with no extra network port and no separate service.</p>
+
+<h2>Running It</h2>
+<pre><code>ppm mcp</code></pre>
+<ul>
+<li>Standard input/output carries the messages; the messages are JSON-RPC in a one-message-per-line (newline-delimited) format.</li>
+<li>The startup line (<code>ppm MCP server listening on stdio</code>) is printed to <code>stderr</code> so that the <code>stdout</code> stream stays clean.</li>
+<li>The panel address and token are resolved exactly as in the CLI: <code>PPM_URL</code>/<code>PPM_TOKEN</code>, the config file <code>~/.config/ppm/config.json</code>, and the default value <code>http://127.0.0.1:81</code>.</li>
+</ul>
+<div class="callout"><p>The MCP server does not log in by itself; before running it, either store the token in the config with <code>ppm login</code> or set <code>PPM_TOKEN</code> in the client's environment. The tools run with the access level of that token — for connecting models, create a separate user and use its token, not the main admin token.</p></div>
+
+<h2>Connecting to MCP Clients</h2>
+<p>The general configuration for MCP-compatible clients (the client config file, the servers section):</p>
+<pre><code>{
+  "mcpServers": {
+    "ppm": {
+      "command": "ppm",
+      "args": ["mcp"],
+      "env": {
+        "PPM_URL": "http://127.0.0.1:81",
+        "PPM_TOKEN": "&lt;panel session token&gt;"
+      }
+    }
+  }
+}</code></pre>
+<p>If the binary is not in PATH, give its full path in <code>command</code> (for example <code>/usr/local/bin/ppm</code>). After connecting, the client calls <code>initialize</code> at the start of the session and then <code>tools/list</code>, and the tools are ready to call.</p>
+
+<h2>Protocol</h2>
+<table>
+<thead><tr><th>Item</th><th>Server Behavior</th></tr></thead>
+<tbody>
+<tr><td>Protocol version</td><td>The <code>initialize</code> response reports the value <code>2024-11-05</code>; server info: <code>{"name": "ppm", "version": "0.1.0"}</code> and the <code>tools</code> capability</td></tr>
+<tr><td><code>initialize</code></td><td>The response includes <code>protocolVersion</code>, <code>capabilities</code>, and <code>serverInfo</code></td></tr>
+<tr><td><code>notifications/*</code></td><td>Notifications (including <code>notifications/initialized</code>) are processed without a response</td></tr>
+<tr><td><code>ping</code></td><td>An empty <code>{}</code> response</td></tr>
+<tr><td><code>tools/list</code></td><td>The full list of tools with each one's <code>inputSchema</code>; no token is needed to fetch this list</td></tr>
+<tr><td><code>tools/call</code></td><td>The result is returned in <code>result.content</code> as a single text item (<code>type: "text"</code>); a successful API response is JSON in that same text</td></tr>
+<tr><td>Tool error</td><td>An execution error (including an API error, an unreachable server, and an unknown tool name) is returned as a <code>result</code> with <code>isError: true</code> and the error text, not as a JSON-RPC transport error</td></tr>
+<tr><td>Unknown method</td><td>A JSON-RPC error with code <code>-32601</code> (method not found)</td></tr>
+</tbody>
+</table>
+<p>The argument contract across the tools is uniform:</p>
+<ul>
+<li>Single-record tools: the <code>id</code> argument (integer, required).</li>
+<li>Resource create/update tools: the <code>data</code> argument (an object of the resource's fields). In <code>update</code>, the <code>data</code> fields are merged onto the stored document and the complete document is saved; the exception is <code>ppm_users_update</code>, which sends only the given fields and the merge happens on the server side.</li>
+<li>The schemas have <code>additionalProperties: false</code>; extra arguments are rejected.</li>
+</ul>
+<pre><code>{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"example","version":"1.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ppm_proxy_hosts_create","arguments":{"data":{"domain_names":["shop.example.com"],"forward_scheme":"http","forward_host":"127.0.0.1","forward_port":8080}}}}</code></pre>
+
+<h2>Complete Tool List — 72 Tools</h2>
+<p>This list is taken from the live <code>tools/list</code> output of this same version.</p>
+
+<h3>Core, System, and Account</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_health</code></td><td>The panel's health status, including the version and ACME status</td></tr>
+<tr><td><code>ppm_dashboard</code></td><td>The panel dashboard summary, including resource counts and the server version</td></tr>
+<tr><td><code>ppm_system</code></td><td>Real-time resource usage of the host and the container</td></tr>
+<tr><td><code>ppm_system_history</code></td><td>The resource sampling history of the host and the container, including network throughput</td></tr>
+<tr><td><code>ppm_settings_get</code></td><td>The panel settings document; sensitive values that the API does not return are not in the output</td></tr>
+<tr><td><code>ppm_settings_set</code></td><td>Changes one key of the settings document and saves the complete updated document</td></tr>
+<tr><td><code>ppm_panel_domain_get</code></td><td>The panel domain configuration and its provisioning status</td></tr>
+<tr><td><code>ppm_panel_domain_set</code></td><td>Sets or replaces the panel's own domain</td></tr>
+<tr><td><code>ppm_panel_domain_remove</code></td><td>Removes the panel domain and its managed host and certificate</td></tr>
+<tr><td><code>ppm_whoami</code></td><td>The account associated with the configured session token</td></tr>
+</tbody>
+</table>
+
+<h3>Proxy Hosts</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_proxy_hosts_list</code></td><td>Lists all proxy hosts</td></tr>
+<tr><td><code>ppm_proxy_hosts_get</code></td><td>One proxy host by ID</td></tr>
+<tr><td><code>ppm_proxy_hosts_create</code></td><td>Creates a proxy host from the <code>data</code> fields</td></tr>
+<tr><td><code>ppm_proxy_hosts_update</code></td><td>Updates a proxy host; merges <code>data</code> onto the stored document and saves it in full</td></tr>
+<tr><td><code>ppm_proxy_hosts_delete</code></td><td>Deletes a proxy host</td></tr>
+<tr><td><code>ppm_proxy_hosts_toggle</code></td><td>Toggles a proxy host between enabled and disabled</td></tr>
+</tbody>
+</table>
+
+<h3>Redirection Hosts</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_redirection_hosts_list</code></td><td>Lists all redirection hosts</td></tr>
+<tr><td><code>ppm_redirection_hosts_get</code></td><td>One redirection host by ID</td></tr>
+<tr><td><code>ppm_redirection_hosts_create</code></td><td>Creates a redirection host from the <code>data</code> fields</td></tr>
+<tr><td><code>ppm_redirection_hosts_update</code></td><td>Updates a redirection host; merges <code>data</code> onto the stored document and saves it in full</td></tr>
+<tr><td><code>ppm_redirection_hosts_delete</code></td><td>Deletes a redirection host</td></tr>
+<tr><td><code>ppm_redirection_hosts_toggle</code></td><td>Toggles a redirection host between enabled and disabled</td></tr>
+</tbody>
+</table>
+
+<h3>Dead Hosts (404)</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_dead_hosts_list</code></td><td>Lists all dead hosts</td></tr>
+<tr><td><code>ppm_dead_hosts_get</code></td><td>One dead host by ID</td></tr>
+<tr><td><code>ppm_dead_hosts_create</code></td><td>Creates a dead host from the <code>data</code> fields</td></tr>
+<tr><td><code>ppm_dead_hosts_update</code></td><td>Updates a dead host; merges <code>data</code> onto the stored document and saves it in full</td></tr>
+<tr><td><code>ppm_dead_hosts_delete</code></td><td>Deletes a dead host</td></tr>
+<tr><td><code>ppm_dead_hosts_toggle</code></td><td>Toggles a dead host between enabled and disabled</td></tr>
+</tbody>
+</table>
+
+<h3>Streams</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_streams_list</code></td><td>Lists all streams</td></tr>
+<tr><td><code>ppm_streams_get</code></td><td>One stream by ID</td></tr>
+<tr><td><code>ppm_streams_create</code></td><td>Creates a stream from the <code>data</code> fields</td></tr>
+<tr><td><code>ppm_streams_update</code></td><td>Updates a stream; merges <code>data</code> onto the stored document and saves it in full</td></tr>
+<tr><td><code>ppm_streams_delete</code></td><td>Deletes a stream</td></tr>
+<tr><td><code>ppm_streams_toggle</code></td><td>Toggles a stream between enabled and disabled</td></tr>
+</tbody>
+</table>
+
+<h3>Access Lists</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_access_lists_list</code></td><td>Lists all access lists</td></tr>
+<tr><td><code>ppm_access_lists_get</code></td><td>One access list by ID</td></tr>
+<tr><td><code>ppm_access_lists_create</code></td><td>Creates an access list from the <code>data</code> fields</td></tr>
+<tr><td><code>ppm_access_lists_update</code></td><td>Updates an access list; merges <code>data</code> onto the stored document and saves it in full</td></tr>
+<tr><td><code>ppm_access_lists_delete</code></td><td>Deletes an access list</td></tr>
+</tbody>
+</table>
+
+<h3>Users</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_users_list</code></td><td>Lists all users</td></tr>
+<tr><td><code>ppm_users_get</code></td><td>One user by ID</td></tr>
+<tr><td><code>ppm_users_create</code></td><td>Creates a user from the <code>data</code> fields</td></tr>
+<tr><td><code>ppm_users_update</code></td><td>Updates a user; only the given fields are sent and the server merges them</td></tr>
+<tr><td><code>ppm_users_delete</code></td><td>Deletes a user</td></tr>
+<tr><td><code>ppm_users_toggle</code></td><td>Toggles a user between enabled and disabled</td></tr>
+</tbody>
+</table>
+
+<h3>Certificates</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_certificates_list</code></td><td>Lists all certificates</td></tr>
+<tr><td><code>ppm_certificates_get</code></td><td>One certificate by ID</td></tr>
+<tr><td><code>ppm_certificates_create</code></td><td>Creates a certificate from the <code>data</code> fields</td></tr>
+<tr><td><code>ppm_certificates_update</code></td><td>Updates a certificate; merges <code>data</code> onto the stored document; PEM fields that are not given keep the stored files</td></tr>
+<tr><td><code>ppm_certificates_delete</code></td><td>Deletes a certificate</td></tr>
+<tr><td><code>ppm_certificates_renew</code></td><td>Queues an ACME renewal for a Let's Encrypt certificate</td></tr>
+<tr><td><code>ppm_certificates_validate</code></td><td>Inspects the stored certificate file and reports the details read from it</td></tr>
+<tr><td><code>ppm_certificates_test_http</code></td><td>Probes all of the certificate's domains over plain HTTP and reports reachability</td></tr>
+<tr><td><code>ppm_certificates_download</code></td><td>Downloads a certificate (admin only); JSON output with the certificate and private key PEM fields</td></tr>
+<tr><td><code>ppm_certificates_acme_status</code></td><td>The latest ACME request and queue status of a certificate</td></tr>
+</tbody>
+</table>
+
+<h3>Logs and Audit</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_audit_log</code></td><td>Audit log records (who changed what), newest first; <code>limit</code> caps the output (server default 96, maximum 900)</td></tr>
+<tr><td><code>ppm_request_logs</code></td><td>Searches the request logs with optional host, status, method, and free-text filters, paginated</td></tr>
+<tr><td><code>ppm_request_log_stats</code></td><td>A request log summary: total, today, counts by status class, and average latency</td></tr>
+<tr><td><code>ppm_text_logs</code></td><td>Data-plane text log lines; <code>source</code> is <code>global</code> (the default) or a proxy host ID</td></tr>
+</tbody>
+</table>
+
+<h3>Cloudflare</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_cloudflare_status</code></td><td>The status of the Cloudflare account connection to the panel, with the masked token and the account email</td></tr>
+<tr><td><code>ppm_cloudflare_connect</code></td><td>Connects a Cloudflare API token (verified live before saving) and returns the connection status</td></tr>
+<tr><td><code>ppm_cloudflare_disconnect</code></td><td>Removes the stored token and disconnects the account from the panel</td></tr>
+<tr><td><code>ppm_cloudflare_zones</code></td><td>Lists the connected account's zones, with status and plan</td></tr>
+<tr><td><code>ppm_cloudflare_dns_list</code></td><td>Lists all DNS records of a zone</td></tr>
+<tr><td><code>ppm_cloudflare_dns_create</code></td><td>Creates a DNS record in a zone and returns the created record</td></tr>
+<tr><td><code>ppm_cloudflare_dns_update</code></td><td>Updates a DNS record; only the given fields change and the updated record is returned</td></tr>
+<tr><td><code>ppm_cloudflare_dns_delete</code></td><td>Deletes a DNS record from the zone</td></tr>
+<tr><td><code>ppm_cloudflare_settings_get</code></td><td>The zone's curated settings (SSL/TLS, security, speed, and cache)</td></tr>
+<tr><td><code>ppm_cloudflare_settings_set</code></td><td>Changes one curated zone setting and returns the applied key and value</td></tr>
+<tr><td><code>ppm_cloudflare_purge</code></td><td>Purges the zone cache: everything, or a specific list of URLs</td></tr>
+<tr><td><code>ppm_cloudflare_cache_get</code></td><td>The zone's Tiered Cache and Cache Reserve settings (the values are null when the plan does not include the feature)</td></tr>
+<tr><td><code>ppm_cloudflare_cache_set</code></td><td>Changes the zone's Tiered Cache and/or Cache Reserve and returns the final cache settings</td></tr>
+</tbody>
+</table>
+<div class="callout"><p>Delete and modify tools run without interactive confirmation, and all 72 tools are available with any valid token. If you connect the MCP server to a model, create a separate user with a separate token for it and do not put the main admin token in the client config.</p></div>

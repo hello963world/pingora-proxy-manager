@@ -1,0 +1,64 @@
+<h1>Profile and Two-Factor Authentication</h1>
+<p>The Profile page opens from the user menu at the bottom of the sidebar and has three sections: the account summary card, the user information form, and the security section (password change and two-factor authentication). Each user only sees and edits their own profile; creating and managing other people's accounts is done on the "Users" page.</p>
+
+<h2>Summary Card and User Information</h2>
+<p>The card at the top of the page shows the avatar, name, roles (admin / user / viewer), and the membership date. Two fields are edited in the "User Information" form:</p>
+<table>
+<thead>
+<tr><th>Field</th><th>Rule</th></tr>
+</thead>
+<tbody>
+<tr><td>Full Name</td><td>The display name; at most 120 characters</td></tr>
+<tr><td>Email</td><td>The login identifier; it must be valid and unique — a duplicate email is rejected with an error</td></tr>
+</tbody>
+</table>
+<p>After saving, the new name and email are immediately updated in the sidebar as well.</p>
+
+<h2>Changing Your Password</h2>
+<table>
+<thead>
+<tr><th>Field</th><th>Rule</th></tr>
+</thead>
+<tbody>
+<tr><td>Current Password</td><td>Must be correct; a wrong password is rejected with a specific message</td></tr>
+<tr><td>New Password</td><td>At least 9 characters</td></tr>
+<tr><td>Repeat New Password</td><td>Must be exactly the same as the new password</td></tr>
+</tbody>
+</table>
+
+<h2>Two-Factor Authentication (TOTP)</h2>
+<p>Two-factor authentication works on the basis of a time-based one-time password (TOTP, the RFC 6238 standard): a 6-digit code that changes every 30 seconds in the authenticator app. It is compatible with <span dir="ltr">Google Authenticator</span> or any other TOTP app. Your account's status is shown in the security section with an "Enabled" or "Not enabled" badge.</p>
+
+<h3>Enabling</h3>
+<ol>
+<li>In the security section, click "Enable Two-Factor Authentication".</li>
+<li>Scan the displayed QR code with the app, or enter the key manually. The issuer name is registered in the app as "Pingora Proxy Manager".</li>
+<li>Enter the app's current 6-digit code and click "Verify and Enable".</li>
+<li>After successful enabling, 8 recovery codes are displayed — save them in a safe place right there.</li>
+</ol>
+<div class="callout">
+<p>Until you verify the code in step 3, two-factor authentication is not enabled and the temporary key has no effect at login. The recovery codes are shown in full only that one time; after that, only their hashes remain on the server.</p>
+</div>
+
+<h3>Recovery Codes</h3>
+<p>8 codes are generated in the <code dir="ltr">xxxxx-xxxxx</code> format. Each code can be used only once and becomes invalid once consumed. If you have used up most of the codes, click "Generate New Recovery Codes" in the security section; this requires a valid code from the app, and all of the previous codes are invalidated.</p>
+
+<h3>Login Flow with Two-Factor Enabled</h3>
+<ol>
+<li>You enter your email and password on the login page.</li>
+<li>If two-factor authentication is enabled on your account, instead of logging in directly, the "Two-Factor Verification" page opens (the login token has not been issued yet).</li>
+<li>You enter the app's 6-digit code — or an unused recovery code.</li>
+<li>With the correct code, login completes and the token is issued. This step's challenge is valid for only 5 minutes.</li>
+</ol>
+<p>The code is accepted with a window of one step before and after (30 seconds of clock difference). After 5 failed attempts within 5 minutes, further attempts for the same user are temporarily limited (429). Failed second-step attempts are recorded in the audit log with the failed two-factor login attempt event, and they also appear in the panel notifications grouped with a count.</p>
+
+<h3>Disabling</h3>
+<p>In the security section, click "Disable" and enter a code from the app or a recovery code. Without a valid code, disabling is not possible; this means that someone who only has your password cannot turn two-factor authentication off.</p>
+
+<h2>Example</h2>
+<p>Full setup on an admin account:</p>
+<pre><code>1. Profile → Security → "Enable Two-Factor Authentication"
+2. Scan the QR code with Google Authenticator
+3. Enter the 6-digit code → "Verify and Enable"
+4. Save the 8 recovery codes in a password manager
+5. Log out and log in again: after the password, the two-factor verification page appears</code></pre>
