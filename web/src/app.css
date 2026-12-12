@@ -774,6 +774,57 @@ main[data-slot="sidebar-inset"] {
 	border-radius: 9px;
 }
 
+/* Loading indicator: login-page Cloudflare logo tile, upright and
+   centered; only the accent ring around it rotates. */
+.ppm-loading-logo-wrap {
+	position: relative;
+	width: 81px;
+	height: 81px;
+	display: grid;
+	place-items: center;
+}
+
+.ppm-loading-ring {
+	position: absolute;
+	inset: 0;
+	border-radius: 50%;
+	border: 3px solid var(--icon-tile-bg);
+	border-top-color: var(--icon);
+	animation: ppm-loading-spin 900ms linear infinite;
+}
+
+.ppm-loading-logo {
+	width: 54px;
+	height: 54px;
+	border-radius: 12px;
+	animation: ppm-loading-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes ppm-loading-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+@keyframes ppm-loading-pulse {
+	0%,
+	100% {
+		transform: scale(1);
+		opacity: 1;
+	}
+	50% {
+		transform: scale(0.94);
+		opacity: 0.82;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.ppm-loading-ring,
+	.ppm-loading-logo {
+		animation: none;
+	}
+}
+
 .ppm-auth-head {
 	display: flex;
 	flex-direction: column;

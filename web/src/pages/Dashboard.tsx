@@ -351,8 +351,8 @@ function GaugeCard({
 							100
 						</text>
 					</svg>
-					<div className="pointer-events-none absolute inset-x-0 bottom-[30px] text-center">
-						<span className="text-[24px] font-semibold leading-none tabular-nums" style={{ color }}>
+					<div className="pointer-events-none absolute inset-x-0 bottom-[18px] text-center">
+						<span className="text-[24px] font-semibold leading-none tabular-nums text-icon">
 							{formatPercent(value, intl)}
 						</span>
 					</div>

@@ -6,7 +6,6 @@ import { cn } from "@/lib/utils";
 import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
-import { Spinner as CossSpinner } from "@/components/ui/spinner";
 import { LOCALES, localeMeta, useLocale } from "../context/LocaleContext";
 import { BadgePill, Button, ConfirmDialog, ModalDialog } from "./primitives";
 import { assetUrl } from "../api/client";
@@ -49,17 +48,21 @@ export function PageHeader({
 	);
 }
 
+/* Panel loading indicator: the Cloudflare logo tile from the login
+   page, upright and centered, with a rotating accent ring around it
+   and a gentle pulse. The logo itself never rotates. (The previous
+   coss EmptyMedia icon tile sits on a decorative -rotate-10 back
+   tile, which read as crooked.) */
 export function Spinner() {
 	const { t } = useLocale();
 	return (
-		<Empty className="px-[18px] py-9 md:py-9">
-			<EmptyHeader>
-				<EmptyMedia variant="icon">
-					<CossSpinner />
-				</EmptyMedia>
-				<EmptyDescription>{t("loading")}</EmptyDescription>
-			</EmptyHeader>
-		</Empty>
+		<div className="flex flex-col items-center gap-[18px] px-[18px] py-9" role="status" aria-label={t("loading")}>
+			<div className="ppm-loading-logo-wrap">
+				<span className="ppm-loading-ring" aria-hidden="true" />
+				<img className="ppm-loading-logo" src={assetUrl("/logo.svg")} alt="" width="54" height="54" />
+			</div>
+			<p className="text-sm text-muted-foreground">{t("loading")}</p>
+		</div>
 	);
 }
 

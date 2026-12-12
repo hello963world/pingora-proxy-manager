@@ -21,7 +21,7 @@
 
 <br>
 
-<img src="docs/assets/screenshots/dashboard.png" alt="Pingora Proxy Manager dashboard — self-hosted reverse proxy panel with proxy hosts, certificates, streams and system status" width="920">
+<img src="docs/assets/screenshots/dashboard.png" alt="Pingora Proxy Manager dashboard — live resource gauges, traffic chart, security score and DDoS status in the self-hosted reverse proxy panel" width="920">
 
 <br>
 <br>
@@ -32,10 +32,11 @@
 manager built on [Pingora](https://github.com/cloudflare/pingora),
 Cloudflare's Rust proxy framework. It routes domains to your services
 with **load balancing**, **GeoIP country routing**, automatic
-**Let's Encrypt** certificates, full **Cloudflare** DNS, cache and
-Origin CA control, an in-panel **AI assistant**, and a **CLI** plus
-**MCP server** — managed from a web panel, with no config files to
-write or reload.
+**Let's Encrypt** certificates, **DDoS protection**, full
+**Cloudflare** DNS, cache and Origin CA control, guided
+**checklists** for security, performance, DNS and more, an in-panel
+**AI assistant**, and a **CLI** plus **MCP server** — managed from a
+web panel, with no config files to write or reload.
 
 Routes and certificates live in an in-memory snapshot that is swapped
 atomically, so changes apply instantly with no restart and no dropped
@@ -73,13 +74,15 @@ Cloudflare control and an AI assistant — in one self-hosted panel:
 |---|---|
 | **Proxy** | Proxy, redirection and 404 hosts; TCP streams; per-path locations; WebSocket; Force SSL and HSTS per host; common-exploit blocking; branded error pages for 19 status codes (English/Persian, suppressed behind the Cloudflare CDN where Cloudflare serves its own) |
 | **Load balancing** | Multiple weighted upstreams per host — round-robin, weighted, least-connections, IP-hash — with passive failure marking, active health probes and failover |
-| **Geo routing** | Country → upstream rules per host, backed by a GeoIP database that downloads and refreshes itself |
+| **Geo routing** | Country → upstream rules per host, backed by a GeoIP database that downloads and refreshes itself; a GeoDNS page shows every rule and the database status |
 | **TLS** | Let's Encrypt via built-in ACME (HTTP-01, queued issuance, automatic renewal); custom certificate upload; Cloudflare Origin CA certificates issued and installed from the panel; per-SNI certificate store |
 | **Panel domain** | Give the panel its own domain and it provisions the proxy host, certificate and HTTPS redirect itself |
 | **Cloudflare** | DNS record management, zone settings (SSL mode, TLS, cache, speed), cache purge and cache settings, Origin CA — without opening the Cloudflare dashboard |
-| **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; reads live panel state, proposes changes that apply only after you confirm in chat, navigates the panel on request, archives every conversation |
-| **Operations** | Monitoring (host/container CPU, memory, disk, network, live charts), request-log monitor with filters and retention, performance test page (latency percentiles, TTFB, history), audit log, notifications with sound |
-| **Security** | 30 live security checks with remediation; access lists (IP allow/deny + Basic Auth); TOTP two-factor authentication with recovery codes; SSRF guard on upstreams; role-based users |
+| **DDoS & bot protection** | Per-IP and per-host rate limiting with burst allowance, connection caps, automatic bans and sound alerts, IP whitelist; optional datacenter-IP bot challenge (proof-of-work plus puzzle) with verified Google/Bing/Cloudflare bot allowlist |
+| **Checklists** | 10 guided checklists — security, performance, SSL, DNS health, availability, Cloudflare, new-domain onboarding, panel hygiene, backup, incident response — 67 items evaluated against live state, with one-click fixes |
+| **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; 59 tools that read live panel state and propose changes that apply only after you confirm in chat; navigates the panel on request, archives every conversation, prompt-injection defenses fence tool data as untrusted |
+| **Operations** | Dashboard with live resource gauges and traffic chart; monitoring (host/container CPU, memory, disk, network) with 1-minute to 1-week ranges; request-log monitor with filters and retention; performance test page (latency percentiles, TTFB, history); audit log; notifications with sound |
+| **Security** | 30 live security checks with remediation; access lists (IP allow/deny + Basic Auth); TOTP two-factor authentication with recovery codes and OTP step-up for sensitive operations; AES-256-GCM encryption at rest with per-message HMAC integrity; CSP and security headers; SSRF guard on upstreams; optional secret panel path with decoy redirect; role-based users |
 | **Interfaces** | Web panel (English/Persian, light/dark), `ppm` CLI, MCP server with 72 tools, REST API |
 
 <br>
@@ -97,11 +100,22 @@ Cloudflare control and an AI assistant — in one self-hosted panel:
 
 <br>
 
+<div align="center">
+
+<img src="docs/assets/screenshots/checklists.png" alt="Pingora Proxy Manager checklists page — guided security, performance, SSL, DNS and onboarding checklists evaluated against live state with one-click fixes" width="920">
+
+<br>
+<sub>Checklists — 10 categories, 67 items, evaluated live with one-click fixes</sub>
+
+</div>
+
+<br>
+
 ## Architecture
 
 ```mermaid
 flowchart LR
-    client["Clients"] -->|"HTTP / HTTPS"| dp["Pingora data plane<br/>routes · TLS · load balancing<br/>geo routing · error pages"]
+    client["Clients"] -->|"HTTP / HTTPS"| dp["Pingora data plane<br/>routes · TLS · load balancing<br/>geo routing · DDoS · bot gate · error pages"]
     dp --> up["Your services"]
     dp -.->|"panel domain"| api
     subgraph bin["Single binary / container"]
@@ -121,7 +135,7 @@ flowchart LR
 
 The control plane writes state to SQLite and publishes a new snapshot;
 the data plane picks it up within seconds. Certificate files, the ACME
-account and the GeoIP database also live under `/data` — back up that one
+account, the GeoIP database and the encryption key also live under `/data` — back up that one
 volume and you have backed up the whole installation.
 
 ## Quick start
@@ -196,6 +210,7 @@ ppm proxy-hosts create --domain app.example.com \
 ppm proxy-hosts list
 ppm cloudflare dns list --zone example.com
 ppm logs requests --status 5xx
+ppm step-up                            # OTP confirmation for sensitive operations
 ppm --json system                      # machine-readable output everywhere
 ```
 
@@ -231,6 +246,8 @@ the panel and stored in `/data`.
 | `PPM_ACME_STAGING` | — | `1` uses the Let's Encrypt staging directory |
 | `PPM_ACME_DIRECTORY` | — | Explicit ACME directory URL (overrides staging) |
 | `PPM_ACME_ROOT_CA` | — | PEM root CA to trust, for private ACME servers |
+| `PPM_ENCRYPTION_KEY` | — | Base64 32-byte master key for encryption at rest; without it, a key file is generated in `/data` |
+| `PPM_PANEL_SECRET_PATH` | — | Forces the secret panel path (empty forces it off) — recovery override for the Settings value |
 
 ## Security notes
 
@@ -239,17 +256,26 @@ the panel and stored in `/data`.
 - Upstreams are SSRF-guarded: loopback, private and link-local targets
   are rejected unless you explicitly allow private upstreams in Settings.
 - Secrets never leave the server: Cloudflare tokens and AI provider keys
-  are stored server-side and only ever shown masked.
+  are stored server-side, encrypted at rest (AES-256-GCM, with
+  HMAC-SHA256 integrity on assistant messages), and only ever shown
+  masked.
 - The AI assistant cannot change anything on its own — every write is a
-  proposal you approve or reject in the chat, and every applied change
+  proposal you approve or reject in the chat, tool results are fenced as
+  untrusted data against prompt injection, and every applied change
   lands in the audit log.
-- Enable TOTP two-factor authentication for administrator accounts; the
+- Enable TOTP two-factor authentication for administrator accounts; it
+  also activates OTP step-up confirmation for sensitive operations. The
   security checks page will keep reminding you until you do.
+- Panel stealth (secret path, decoy redirect) and the datacenter bot
+  challenge are configurable in Settings and off by default; the IP
+  whitelist always bypasses them, so you cannot lock yourself out.
 
 ## Backup and upgrades
 
-All state — database, certificates, ACME account, GeoIP database — lives
-in the `/data` volume. Back it up as-is:
+All state — database, certificates, ACME account, GeoIP database and
+the encryption key — lives in the `/data` volume. Back it up as-is
+(without `encryption.key`, encrypted chats and secrets cannot be
+recovered):
 
 ```bash
 docker run --rm -v ppm-data:/data -v "$PWD":/backup alpine \
@@ -272,7 +298,7 @@ and renewal), [DEPLOY.md](DEPLOY.md) (deployment runbook).
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 146 tests
+cd server && source build-env.sh && cargo test   # 196 tests
 cd web && npm install && npm run build           # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios
