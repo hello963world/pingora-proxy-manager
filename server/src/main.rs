@@ -20,6 +20,7 @@ mod api;
 mod fixtures;
 mod auth;
 mod cloudflare;
+mod crypto;
 mod ddos;
 mod errpage;
 mod geoip;

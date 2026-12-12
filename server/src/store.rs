@@ -3,6 +3,7 @@
 //! login needs indexed lookup by email.
 
 use crate::auth::now_unix;
+use crate::crypto::Crypto;
 use crate::model::Snapshot;
 use rusqlite::{params, Connection};
 use serde_json::Value;
@@ -49,6 +50,7 @@ impl Kind {
 pub struct Store {
     conn: Mutex<Connection>,
     pub data_dir: PathBuf,
+    crypto: Crypto,
 }
 
 /// Settings-document keys for day-based log retention (the settings UI
@@ -288,6 +290,7 @@ pub struct AiProviderRow {
 pub struct AiConversationRow {
     pub id: i64,
     pub title: String,
+    pub title_integrity_ok: bool,
     pub provider_id: Option<i64>,
     pub provider_name: String,
     pub model: String,
@@ -308,6 +311,10 @@ pub struct AiMessageRow {
     /// tool-call id a tool result answers. Never contains API keys.
     pub meta: Option<Value>,
     pub created_at: i64,
+    /// False when the stored ciphertext/HMAC failed verification.
+    /// Content is then replaced with a placeholder and meta dropped,
+    /// so tampered rows are flagged, never silently trusted.
+    pub integrity_ok: bool,
 }
 
 const MIGRATION: &str = "
@@ -381,6 +388,7 @@ CREATE TABLE IF NOT EXISTS ai_providers (
     base_url TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     api_key TEXT NOT NULL DEFAULT '',
+    api_key_hmac TEXT,
     enabled INTEGER NOT NULL DEFAULT 0,
     is_default INTEGER NOT NULL DEFAULT 0,
     builtin INTEGER NOT NULL DEFAULT 0,
@@ -390,6 +398,7 @@ CREATE TABLE IF NOT EXISTS ai_providers (
 CREATE TABLE IF NOT EXISTS ai_conversations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL DEFAULT '',
+    title_hmac TEXT,
     provider_id INTEGER,
     provider_name TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
@@ -402,6 +411,7 @@ CREATE TABLE IF NOT EXISTS ai_messages (
     role TEXT NOT NULL,
     content TEXT NOT NULL DEFAULT '',
     meta TEXT,
+    integrity_hmac TEXT,
     created_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ai_messages_conversation ON ai_messages (conversation_id, id);
@@ -419,11 +429,593 @@ CREATE TABLE IF NOT EXISTS perf_runs (
 );
 ";
 
+
+// ---- Wave J at-rest encryption (see crypto.rs) ----
+
+pub const SETTINGS_CF_TOKEN_KEY: &str = "cf_api_token";
+const SETTINGS_CF_TOKEN_HMAC_KEY: &str = "cf_api_token_hmac";
+const SETTINGS_KEY_CHECK_KEY: &str = "__encryption_key_check";
+
+const CTX_TOTP_SECRET: &str = "users.totp_secret";
+const CTX_PROVIDER_KEY: &str = "ai_providers.api_key";
+const CTX_CONVERSATION_TITLE: &str = "ai_conversations.title";
+const CTX_MESSAGE_CONTENT: &str = "ai_messages.content";
+const CTX_MESSAGE_META: &str = "ai_messages.meta";
+const CTX_CF_TOKEN: &str = "settings.cf_api_token";
+
+fn id_part(id: i64) -> [u8; 8] {
+    id.to_be_bytes()
+}
+
+/// Encrypt a secret field and compute its row-bound integrity tag.
+/// Empty stays empty (no key configured) with no tag.
+fn encrypt_secret(
+    crypto: &Crypto,
+    context: &str,
+    id: i64,
+    plaintext: &str,
+) -> Result<(String, Option<String>), String> {
+    if plaintext.is_empty() {
+        return Ok((String::new(), None));
+    }
+    let cipher = crypto.encrypt(context, plaintext)?;
+    let tag = crypto.hmac(context, &[&id_part(id), cipher.as_bytes()]);
+    Ok((cipher, Some(tag)))
+}
+
+/// Verify + decrypt a secret field. Anything that is not a properly
+/// tagged `enc:v1:` value is an error: after the boot migration there
+/// is no legitimate plaintext left, and treating a tampered row as
+/// plaintext would silently defeat both layers.
+fn decrypt_secret(
+    crypto: &Crypto,
+    context: &str,
+    id: i64,
+    stored: &str,
+    tag: Option<&str>,
+) -> Result<String, String> {
+    if stored.is_empty() {
+        if tag.is_some() {
+            return Err(format!(
+                "integrity check failed for {context}: empty value carries a tag"
+            ));
+        }
+        return Ok(String::new());
+    }
+    if !Crypto::is_encrypted(stored) {
+        return Err(format!(
+            "integrity check failed for {context}: stored value is not encrypted"
+        ));
+    }
+    if !crypto.verify_hmac(context, &[&id_part(id), stored.as_bytes()], tag) {
+        return Err(format!(
+            "integrity check failed for {context}: HMAC mismatch (tampered row or wrong key)"
+        ));
+    }
+    crypto.decrypt(context, stored)
+}
+
+fn message_hmac(
+    crypto: &Crypto,
+    id: i64,
+    conversation_id: i64,
+    role: &str,
+    created_at: i64,
+    content_cipher: &str,
+    meta_cipher: Option<&str>,
+) -> String {
+    crypto.hmac(
+        "ai_messages",
+        &[
+            &id_part(id),
+            &id_part(conversation_id),
+            role.as_bytes(),
+            &created_at.to_be_bytes(),
+            content_cipher.as_bytes(),
+            meta_cipher.unwrap_or("").as_bytes(),
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn message_hmac_valid(
+    crypto: &Crypto,
+    id: i64,
+    conversation_id: i64,
+    role: &str,
+    created_at: i64,
+    content_cipher: &str,
+    meta_cipher: Option<&str>,
+    tag: Option<&str>,
+) -> bool {
+    crypto.verify_hmac(
+        "ai_messages",
+        &[
+            &id_part(id),
+            &id_part(conversation_id),
+            role.as_bytes(),
+            &created_at.to_be_bytes(),
+            content_cipher.as_bytes(),
+            meta_cipher.unwrap_or("").as_bytes(),
+        ],
+        tag,
+    )
+}
+
+fn raw_settings_doc(conn: &Connection) -> Value {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key = 'main'", [], |r| {
+            r.get(0)
+        })
+        .ok();
+    raw.and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// True when any encrypted value (or the key-check proof) already
+/// exists, in which case a missing key must never be regenerated.
+fn database_has_encrypted_data(conn: &Connection) -> Result<bool, String> {
+    let queries = [
+        "SELECT COUNT(*) FROM users WHERE instr(COALESCE(totp_secret,''), 'enc:v1:') = 1",
+        "SELECT COUNT(*) FROM ai_providers WHERE instr(api_key, 'enc:v1:') = 1",
+        "SELECT COUNT(*) FROM ai_conversations WHERE instr(title, 'enc:v1:') = 1",
+        "SELECT COUNT(*) FROM ai_messages WHERE instr(content, 'enc:v1:') = 1 \
+         OR instr(COALESCE(meta,''), 'enc:v1:') = 1",
+    ];
+    for sql in queries {
+        let n: i64 = conn
+            .query_row(sql, [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if n > 0 {
+            return Ok(true);
+        }
+    }
+    let doc = raw_settings_doc(conn);
+    Ok(doc.get(SETTINGS_KEY_CHECK_KEY).is_some()
+        || doc
+            .get(SETTINGS_CF_TOKEN_KEY)
+            .and_then(|v| v.as_str())
+            .map(Crypto::is_encrypted)
+            .unwrap_or(false))
+}
+
+/// Boot migration: encrypt legacy plaintext in place and add missing
+/// integrity tags. Idempotent — already-encrypted, validly tagged
+/// rows are untouched. Secret rows that fail verification abort the
+/// boot with a clear error; chat rows that fail are left as-is and
+/// surface later with `integrity_ok: false` instead of being
+/// "repaired" into trusted data.
+fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), String> {
+    // Key-check first: a wrong key fails here, before any writes.
+    let doc = raw_settings_doc(conn);
+    if let Some(check) = doc.get(SETTINGS_KEY_CHECK_KEY).and_then(|v| v.as_str()) {
+        if !crypto.verify_key_check(check) {
+            return Err(
+                "encryption key does not match this database (key-check failed): \
+                 restore the original encryption.key or correct PPM_ENCRYPTION_KEY"
+                    .to_string(),
+            );
+        }
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    // Settings: Cloudflare token + key-check proof.
+    {
+        let mut doc = raw_settings_doc(&tx);
+        if !doc.is_object() {
+            doc = serde_json::json!({});
+        }
+        let obj = doc.as_object_mut().expect("checked object above");
+        let token = obj
+            .get(SETTINGS_CF_TOKEN_KEY)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        match token {
+            Some(token) if !token.is_empty() => {
+                if Crypto::is_encrypted(&token) {
+                    let tag = obj
+                        .get(SETTINGS_CF_TOKEN_HMAC_KEY)
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    match tag {
+                        Some(tag) => {
+                            // Full verification (HMAC + decrypt).
+                            decrypt_secret(crypto, CTX_CF_TOKEN, 0, &token, Some(&tag))?;
+                        }
+                        None => {
+                            crypto.decrypt(CTX_CF_TOKEN, &token)?;
+                            let tag = crypto
+                                .hmac(CTX_CF_TOKEN, &[&id_part(0), token.as_bytes()]);
+                            obj.insert(
+                                SETTINGS_CF_TOKEN_HMAC_KEY.to_string(),
+                                Value::String(tag),
+                            );
+                        }
+                    }
+                } else {
+                    let (cipher, tag) = encrypt_secret(crypto, CTX_CF_TOKEN, 0, &token)?;
+                    obj.insert(SETTINGS_CF_TOKEN_KEY.to_string(), Value::String(cipher));
+                    obj.insert(
+                        SETTINGS_CF_TOKEN_HMAC_KEY.to_string(),
+                        Value::String(tag.expect("non-empty secret has a tag")),
+                    );
+                }
+            }
+            _ => {
+                obj.remove(SETTINGS_CF_TOKEN_KEY);
+                obj.remove(SETTINGS_CF_TOKEN_HMAC_KEY);
+            }
+        }
+        obj.insert(
+            SETTINGS_KEY_CHECK_KEY.to_string(),
+            Value::String(crypto.key_check()),
+        );
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('main', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![doc.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    // Users: TOTP secrets.
+    {
+        let rows: Vec<(i64, Option<String>, Option<String>)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, totp_secret, totp_secret_hmac FROM users")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        for (id, secret, tag) in rows {
+            match secret {
+                None => {
+                    if tag.is_some() {
+                        tx.execute(
+                            "UPDATE users SET totp_secret_hmac = NULL WHERE id = ?1",
+                            params![id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+                Some(secret) if secret.is_empty() => {
+                    tx.execute(
+                        "UPDATE users SET totp_secret = NULL, totp_secret_hmac = NULL \
+                         WHERE id = ?1",
+                        params![id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                Some(secret) if Crypto::is_encrypted(&secret) => {
+                    match tag {
+                        Some(tag) => {
+                            decrypt_secret(
+                                crypto,
+                                CTX_TOTP_SECRET,
+                                id,
+                                &secret,
+                                Some(&tag),
+                            )?;
+                        }
+                        None => {
+                            crypto.decrypt(CTX_TOTP_SECRET, &secret)?;
+                            let tag = crypto.hmac(
+                                CTX_TOTP_SECRET,
+                                &[&id_part(id), secret.as_bytes()],
+                            );
+                            tx.execute(
+                                "UPDATE users SET totp_secret_hmac = ?1 WHERE id = ?2",
+                                params![tag, id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                Some(secret) => {
+                    let (cipher, tag) = encrypt_secret(crypto, CTX_TOTP_SECRET, id, &secret)?;
+                    tx.execute(
+                        "UPDATE users SET totp_secret = ?1, totp_secret_hmac = ?2 \
+                         WHERE id = ?3",
+                        params![cipher, tag, id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+
+    // AI providers: API keys.
+    {
+        let rows: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, api_key, api_key_hmac FROM ai_providers")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        for (id, key, tag) in rows {
+            if key.is_empty() {
+                if tag.is_some() {
+                    tx.execute(
+                        "UPDATE ai_providers SET api_key_hmac = NULL WHERE id = ?1",
+                        params![id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            } else if Crypto::is_encrypted(&key) {
+                match tag {
+                    Some(tag) => {
+                        decrypt_secret(crypto, CTX_PROVIDER_KEY, id, &key, Some(&tag))?;
+                    }
+                    None => {
+                        crypto.decrypt(CTX_PROVIDER_KEY, &key)?;
+                        let tag =
+                            crypto.hmac(CTX_PROVIDER_KEY, &[&id_part(id), key.as_bytes()]);
+                        tx.execute(
+                            "UPDATE ai_providers SET api_key_hmac = ?1 WHERE id = ?2",
+                            params![tag, id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            } else {
+                let (cipher, tag) = encrypt_secret(crypto, CTX_PROVIDER_KEY, id, &key)?;
+                tx.execute(
+                    "UPDATE ai_providers SET api_key = ?1, api_key_hmac = ?2 WHERE id = ?3",
+                    params![cipher, tag, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    // Conversations: titles are derived from the first user message,
+    // so they are chat content and get the same treatment.
+    {
+        let rows: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, title, title_hmac FROM ai_conversations")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        for (id, title, tag) in rows {
+            if Crypto::is_encrypted(&title) {
+                let valid = crypto.verify_hmac(
+                    CTX_CONVERSATION_TITLE,
+                    &[&id_part(id), title.as_bytes()],
+                    tag.as_deref(),
+                );
+                if valid {
+                    continue;
+                }
+                if tag.is_none() && crypto.decrypt(CTX_CONVERSATION_TITLE, &title).is_ok() {
+                    let tag = crypto.hmac(
+                        CTX_CONVERSATION_TITLE,
+                        &[&id_part(id), title.as_bytes()],
+                    );
+                    tx.execute(
+                        "UPDATE ai_conversations SET title_hmac = ?1 WHERE id = ?2",
+                        params![tag, id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    log::warn!(
+                        "ai conversation {id}: title integrity check failed; leaving row flagged"
+                    );
+                }
+            } else {
+                // Titles encrypt even when empty so "is it migrated?"
+                // is never ambiguous.
+                let cipher = crypto.encrypt(CTX_CONVERSATION_TITLE, &title)?;
+                let tag = crypto.hmac(
+                    CTX_CONVERSATION_TITLE,
+                    &[&id_part(id), cipher.as_bytes()],
+                );
+                tx.execute(
+                    "UPDATE ai_conversations SET title = ?1, title_hmac = ?2 WHERE id = ?3",
+                    params![cipher, tag, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    // Messages: content + meta (meta carries pending-action args,
+    // which can contain passwords and keys).
+    {
+        type Row = (i64, i64, String, String, Option<String>, i64, Option<String>);
+        let rows: Vec<Row> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, conversation_id, role, content, meta, created_at, \
+                     integrity_hmac FROM ai_messages",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        for (id, conversation_id, role, content, meta, created_at, tag) in rows {
+            let content_enc = Crypto::is_encrypted(&content);
+            let meta_enc = meta.as_deref().map(Crypto::is_encrypted).unwrap_or(true);
+            if let Some(tag) = &tag {
+                let valid = message_hmac_valid(
+                    crypto,
+                    id,
+                    conversation_id,
+                    &role,
+                    created_at,
+                    &content,
+                    meta.as_deref(),
+                    Some(tag),
+                );
+                if !valid {
+                    log::warn!(
+                        "ai message {id}: integrity check failed at boot; leaving row flagged"
+                    );
+                    continue;
+                }
+                if content_enc && meta_enc {
+                    continue; // fully migrated and valid
+                }
+                // Tagged but partly plaintext cannot happen through the
+                // store; treat as tampering rather than laundering it.
+                log::warn!(
+                    "ai message {id}: tagged row holds plaintext; leaving row flagged"
+                );
+                continue;
+            }
+            if content_enc && meta_enc {
+                // Encrypted but untagged (interrupted migration):
+                // only add the tag after GCM proves the key is right.
+                let ok = crypto.decrypt(CTX_MESSAGE_CONTENT, &content).is_ok()
+                    && meta
+                        .as_deref()
+                        .map(|m| crypto.decrypt(CTX_MESSAGE_META, m).is_ok())
+                        .unwrap_or(true);
+                if ok {
+                    let tag = message_hmac(
+                        crypto,
+                        id,
+                        conversation_id,
+                        &role,
+                        created_at,
+                        &content,
+                        meta.as_deref(),
+                    );
+                    tx.execute(
+                        "UPDATE ai_messages SET integrity_hmac = ?1 WHERE id = ?2",
+                        params![tag, id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    log::warn!(
+                        "ai message {id}: cannot decrypt at boot; leaving row flagged"
+                    );
+                }
+                continue;
+            }
+            // Legacy plaintext (or mixed): decrypt any encrypted part
+            // first so nothing is ever double-encrypted.
+            let plain_content = match crypto.decrypt_or_legacy(CTX_MESSAGE_CONTENT, &content) {
+                Ok(v) => v,
+                Err(_) => {
+                    log::warn!(
+                        "ai message {id}: cannot decrypt at boot; leaving row flagged"
+                    );
+                    continue;
+                }
+            };
+            let plain_meta = match &meta {
+                None => None,
+                Some(m) => match crypto.decrypt_or_legacy(CTX_MESSAGE_META, m) {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        log::warn!(
+                            "ai message {id}: cannot decrypt meta at boot; leaving row flagged"
+                        );
+                        continue;
+                    }
+                },
+            };
+            let content_cipher = crypto.encrypt(CTX_MESSAGE_CONTENT, &plain_content)?;
+            let meta_cipher = match &plain_meta {
+                None => None,
+                Some(m) => Some(crypto.encrypt(CTX_MESSAGE_META, m)?),
+            };
+            let tag = message_hmac(
+                crypto,
+                id,
+                conversation_id,
+                &role,
+                created_at,
+                &content_cipher,
+                meta_cipher.as_deref(),
+            );
+            tx.execute(
+                "UPDATE ai_messages SET content = ?1, meta = ?2, integrity_hmac = ?3 \
+                 WHERE id = ?4",
+                params![content_cipher, meta_cipher, tag, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    tx.commit().map_err(|e| e.to_string())
+}
+
+
+/// Decrypt the Cloudflare token from a raw settings document for
+/// readers that hold no Store handle (the data plane's error-page
+/// suppression reads SQLite read-only). Returns `Ok(None)` when no
+/// token is configured; any integrity/key problem is an error so the
+/// caller keeps its last known state instead of trusting garbage.
+pub fn decrypt_stored_cf_token(
+    data_dir: &Path,
+    doc: &Value,
+) -> Result<Option<String>, String> {
+    let Some(token) = doc
+        .get(SETTINGS_CF_TOKEN_KEY)
+        .and_then(|v| v.as_str())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    else {
+        return Ok(None);
+    };
+    let crypto = Crypto::load_existing(data_dir)?.ok_or_else(|| {
+        "encryption key is missing but a Cloudflare token is stored encrypted".to_string()
+    })?;
+    let tag = doc
+        .get(SETTINGS_CF_TOKEN_HMAC_KEY)
+        .and_then(|v| v.as_str());
+    Ok(Some(decrypt_secret(
+        &crypto,
+        CTX_CF_TOKEN,
+        0,
+        &token,
+        tag,
+    )?))
+}
+
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Store, String> {
         std::fs::create_dir_all(data_dir.join("certs")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(data_dir.join("logs")).map_err(|e| e.to_string())?;
-        let conn = Connection::open(data_dir.join("database.sqlite"))
+        let mut conn = Connection::open(data_dir.join("database.sqlite"))
             .map_err(|e| e.to_string())?;
         conn.execute_batch(MIGRATION).map_err(|e| e.to_string())?;
         // Columns added after the original acme_requests CREATE TABLE;
@@ -486,9 +1078,43 @@ impl Store {
             "net_out_bps",
             "ALTER TABLE system_samples ADD COLUMN net_out_bps REAL NOT NULL DEFAULT 0",
         )?;
+        // Wave J at-rest encryption: HMAC integrity columns beside
+        // every encrypted field (see crypto.rs).
+        ensure_column(
+            &conn,
+            "users",
+            "totp_secret_hmac",
+            "ALTER TABLE users ADD COLUMN totp_secret_hmac TEXT",
+        )?;
+        ensure_column(
+            &conn,
+            "ai_providers",
+            "api_key_hmac",
+            "ALTER TABLE ai_providers ADD COLUMN api_key_hmac TEXT",
+        )?;
+        ensure_column(
+            &conn,
+            "ai_conversations",
+            "title_hmac",
+            "ALTER TABLE ai_conversations ADD COLUMN title_hmac TEXT",
+        )?;
+        ensure_column(
+            &conn,
+            "ai_messages",
+            "integrity_hmac",
+            "ALTER TABLE ai_messages ADD COLUMN integrity_hmac TEXT",
+        )?;
+        // Load (or, only when nothing is encrypted yet, generate) the
+        // at-rest key, then migrate legacy plaintext in place. A
+        // missing/wrong key for an already-encrypted database is a
+        // loud boot error, never a silent plaintext fallback.
+        let has_encrypted = database_has_encrypted_data(&conn)?;
+        let crypto = Crypto::load_or_create(data_dir, !has_encrypted)?;
+        migrate_encryption(&mut conn, &crypto)?;
         Ok(Store {
             conn: Mutex::new(conn),
             data_dir: data_dir.to_path_buf(),
+            crypto,
         })
     }
 
@@ -662,36 +1288,112 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
-    fn row_to_user(row: &rusqlite::Row) -> rusqlite::Result<UserRow> {
-        let roles_s: String = row.get(3)?;
+    #[allow(clippy::type_complexity)]
+    fn row_to_raw_user(
+        row: &rusqlite::Row,
+    ) -> rusqlite::Result<(
+        i64,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        i64,
+        String,
+        Option<String>,
+    )> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+            row.get(9)?,
+            row.get(10)?,
+            row.get(11)?,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn decode_user(
+        &self,
+        raw: (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+            i64,
+            String,
+            Option<String>,
+        ),
+    ) -> Result<UserRow, String> {
+        let (
+            id,
+            email,
+            name,
+            roles_s,
+            password_hash,
+            enabled,
+            created_at,
+            updated_at,
+            totp_secret,
+            totp_enabled,
+            recovery_codes,
+            totp_secret_hmac,
+        ) = raw;
+        // TOTP secret is encrypted at rest; a tampered/wrong-key row
+        // is a clear error, never a plaintext fallback.
+        let totp_secret = match totp_secret {
+            None => None,
+            Some(secret) if secret.is_empty() => None,
+            Some(secret) => Some(decrypt_secret(
+                &self.crypto,
+                CTX_TOTP_SECRET,
+                id,
+                &secret,
+                totp_secret_hmac.as_deref(),
+            )?),
+        };
         Ok(UserRow {
-            id: row.get(0)?,
-            email: row.get(1)?,
-            name: row.get(2)?,
-            password_hash: row.get(4)?,
+            id,
+            email,
+            name,
+            password_hash,
             roles: serde_json::from_str(&roles_s).unwrap_or_default(),
-            enabled: row.get::<_, i64>(5)? != 0,
-            created_at: row.get(6)?,
-            updated_at: row.get(7)?,
-            totp_secret: row.get(8)?,
-            totp_enabled: row.get::<_, i64>(9)? != 0,
-            recovery_codes: row.get(10)?,
+            enabled: enabled != 0,
+            created_at,
+            updated_at,
+            totp_secret,
+            totp_enabled: totp_enabled != 0,
+            recovery_codes,
         })
     }
 
     const USER_COLS: &'static str =
         "id, email, name, roles, password_hash, enabled, created_at, updated_at, \
-         totp_secret, totp_enabled, recovery_codes";
+         totp_secret, totp_enabled, recovery_codes, totp_secret_hmac";
 
     pub fn user_by_email(&self, email: &str) -> Result<Option<UserRow>, String> {
         let conn = self.conn.lock().unwrap();
         let r = conn.query_row(
             &format!("SELECT {} FROM users WHERE email = ?1", Self::USER_COLS),
             params![email],
-            Self::row_to_user,
+            Self::row_to_raw_user,
         );
         match r {
-            Ok(u) => Ok(Some(u)),
+            Ok(raw) => Ok(Some(self.decode_user(raw)?)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -702,10 +1404,10 @@ impl Store {
         let r = conn.query_row(
             &format!("SELECT {} FROM users WHERE id = ?1", Self::USER_COLS),
             params![id],
-            Self::row_to_user,
+            Self::row_to_raw_user,
         );
         match r {
-            Ok(u) => Ok(Some(u)),
+            Ok(raw) => Ok(Some(self.decode_user(raw)?)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -720,11 +1422,11 @@ impl Store {
             ))
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], Self::row_to_user)
+            .query_map([], Self::row_to_raw_user)
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+            out.push(self.decode_user(r.map_err(|e| e.to_string())?)?);
         }
         Ok(out)
     }
@@ -815,11 +1517,12 @@ impl Store {
     /// Store a pending TOTP secret (setup step). `totp_enabled` is left
     /// untouched: the secret cannot complete a login until enable.
     pub fn user_set_totp_pending(&self, id: i64, secret: &str) -> Result<bool, String> {
+        let (cipher, tag) = encrypt_secret(&self.crypto, CTX_TOTP_SECRET, id, secret)?;
         let conn = self.conn.lock().unwrap();
         let n = conn
             .execute(
-                "UPDATE users SET totp_secret = ?1, updated_at = ?2 WHERE id = ?3",
-                params![secret, now_unix(), id],
+                "UPDATE users SET totp_secret = ?1, totp_secret_hmac = ?2,                  updated_at = ?3 WHERE id = ?4",
+                params![cipher, tag, now_unix(), id],
             )
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
@@ -843,8 +1546,9 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let n = conn
             .execute(
-                "UPDATE users SET totp_enabled = 0, totp_secret = NULL, recovery_codes = '[]',
-                 updated_at = ?1 WHERE id = ?2",
+                "UPDATE users SET totp_enabled = 0, totp_secret = NULL, \
+                 totp_secret_hmac = NULL, recovery_codes = '[]', updated_at = ?1 \
+                 WHERE id = ?2",
                 params![now_unix(), id],
             )
             .map_err(|e| e.to_string())?;
@@ -1259,6 +1963,11 @@ impl Store {
         Ok(out)
     }
 
+    /// Settings document with secrets decrypted for internal callers.
+    /// The raw stored form holds the Cloudflare token as `enc:v1:`
+    /// ciphertext plus its HMAC and the encryption key-check; both
+    /// companion keys are stripped here and never leave the store.
+    /// (The API layer additionally strips the token itself.)
     pub fn settings_get(&self) -> Result<Value, String> {
         let conn = self.conn.lock().unwrap();
         let v: Option<String> = conn
@@ -1268,16 +1977,100 @@ impl Store {
                 |r| r.get(0),
             )
             .ok();
-        Ok(v.map(|s| serde_json::from_str(&s).unwrap_or(Value::Null))
-            .unwrap_or_else(|| serde_json::json!({})))
+        let mut doc = match v {
+            None => return Ok(serde_json::json!({})),
+            Some(s) => serde_json::from_str(&s).unwrap_or(Value::Null),
+        };
+        if let Some(obj) = doc.as_object_mut() {
+            let tag = obj
+                .remove(SETTINGS_CF_TOKEN_HMAC_KEY)
+                .and_then(|v| v.as_str().map(|s| s.to_string()));
+            obj.remove(SETTINGS_KEY_CHECK_KEY);
+            if let Some(token) = obj.get(SETTINGS_CF_TOKEN_KEY).cloned() {
+                match token.as_str() {
+                    Some(token) if !token.is_empty() => {
+                        let plain = decrypt_secret(
+                            &self.crypto,
+                            CTX_CF_TOKEN,
+                            0,
+                            token,
+                            tag.as_deref(),
+                        )?;
+                        obj.insert(
+                            SETTINGS_CF_TOKEN_KEY.to_string(),
+                            Value::String(plain),
+                        );
+                    }
+                    Some(_) => {
+                        obj.remove(SETTINGS_CF_TOKEN_KEY);
+                    }
+                    None => {
+                        return Err(
+                            "integrity check failed for settings.cf_api_token: not a string"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(doc)
     }
 
+    /// Persist the settings document, encrypting the Cloudflare token
+    /// (callers pass it in plaintext, as `settings_get` returned it)
+    /// and preserving the encryption key-check across the
+    /// get-modify-put cycle every caller uses.
     pub fn settings_put(&self, value: &Value) -> Result<(), String> {
+        let mut doc = value.clone();
+        let obj = doc
+            .as_object_mut()
+            .ok_or_else(|| "settings document must be a JSON object".to_string())?;
+        // Caller-supplied companion keys are never trusted.
+        obj.remove(SETTINGS_CF_TOKEN_HMAC_KEY);
+        obj.remove(SETTINGS_KEY_CHECK_KEY);
+        match obj.get(SETTINGS_CF_TOKEN_KEY).cloned() {
+            None => {}
+            Some(Value::Null) => {
+                obj.remove(SETTINGS_CF_TOKEN_KEY);
+            }
+            Some(Value::String(token)) if token.is_empty() => {
+                obj.remove(SETTINGS_CF_TOKEN_KEY);
+            }
+            Some(Value::String(token)) => {
+                let (cipher, tag) = encrypt_secret(&self.crypto, CTX_CF_TOKEN, 0, &token)?;
+                obj.insert(SETTINGS_CF_TOKEN_KEY.to_string(), Value::String(cipher));
+                obj.insert(
+                    SETTINGS_CF_TOKEN_HMAC_KEY.to_string(),
+                    Value::String(tag.expect("non-empty secret has a tag")),
+                );
+            }
+            Some(_) => {
+                return Err("settings cf_api_token must be a string".to_string());
+            }
+        }
         let conn = self.conn.lock().unwrap();
+        let existing = raw_settings_doc(&conn);
+        if let Some(check) = existing
+            .get(SETTINGS_KEY_CHECK_KEY)
+            .and_then(|v| v.as_str())
+        {
+            if !self.crypto.verify_key_check(check) {
+                return Err(
+                    "encryption key does not match this database (key-check failed)"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert(
+                SETTINGS_KEY_CHECK_KEY.to_string(),
+                Value::String(self.crypto.key_check()),
+            );
+        }
         conn.execute(
             "INSERT INTO settings (key, value) VALUES ('main', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![value.to_string()],
+            params![doc.to_string()],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -1285,24 +2078,94 @@ impl Store {
 
     // ---- AI assistant (providers / conversations / messages) ----
 
-    fn row_to_ai_provider(row: &rusqlite::Row) -> rusqlite::Result<AiProviderRow> {
+    #[allow(clippy::type_complexity)]
+    fn row_to_raw_ai_provider(
+        row: &rusqlite::Row,
+    ) -> rusqlite::Result<(
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+    )> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+            row.get(9)?,
+            row.get(10)?,
+            row.get(11)?,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn decode_ai_provider(
+        &self,
+        raw: (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+        ),
+    ) -> Result<AiProviderRow, String> {
+        let (
+            id,
+            name,
+            kind,
+            base_url,
+            model,
+            api_key,
+            enabled,
+            is_default,
+            builtin,
+            created_at,
+            updated_at,
+            api_key_hmac,
+        ) = raw;
         Ok(AiProviderRow {
-            id: row.get(0)?,
-            name: row.get(1)?,
-            kind: row.get(2)?,
-            base_url: row.get(3)?,
-            model: row.get(4)?,
-            api_key: row.get(5)?,
-            enabled: row.get::<_, i64>(6)? != 0,
-            is_default: row.get::<_, i64>(7)? != 0,
-            builtin: row.get::<_, i64>(8)? != 0,
-            created_at: row.get(9)?,
-            updated_at: row.get(10)?,
+            id,
+            name,
+            kind,
+            base_url,
+            model,
+            api_key: decrypt_secret(
+                &self.crypto,
+                CTX_PROVIDER_KEY,
+                id,
+                &api_key,
+                api_key_hmac.as_deref(),
+            )?,
+            enabled: enabled != 0,
+            is_default: is_default != 0,
+            builtin: builtin != 0,
+            created_at,
+            updated_at,
         })
     }
 
     const AI_PROVIDER_COLS: &'static str = "id, name, kind, base_url, model, api_key, \
-         enabled, is_default, builtin, created_at, updated_at";
+         enabled, is_default, builtin, created_at, updated_at, api_key_hmac";
 
     /// Seed the builtin provider presets on first use (no builtin rows
     /// yet). Presets start keyless and disabled; the admin adds a key
@@ -1343,11 +2206,11 @@ impl Store {
             ))
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], Self::row_to_ai_provider)
+            .query_map([], Self::row_to_raw_ai_provider)
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+            out.push(self.decode_ai_provider(r.map_err(|e| e.to_string())?)?);
         }
         Ok(out)
     }
@@ -1360,10 +2223,10 @@ impl Store {
                 Self::AI_PROVIDER_COLS
             ),
             params![id],
-            Self::row_to_ai_provider,
+            Self::row_to_raw_ai_provider,
         );
         match r {
-            Ok(p) => Ok(Some(p)),
+            Ok(raw) => Ok(Some(self.decode_ai_provider(raw)?)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -1381,29 +2244,42 @@ impl Store {
     ) -> Result<i64, String> {
         let conn = self.conn.lock().unwrap();
         let now = now_unix();
+        // Insert keyless first: the integrity tag binds the row id,
+        // which only exists after the insert. Both writes happen
+        // under the store lock, so no reader sees the interim state.
         conn.execute(
             "INSERT INTO ai_providers
              (name, kind, base_url, model, api_key, enabled, is_default, builtin, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?8)",
+             VALUES (?1, ?2, ?3, ?4, '', ?5, 0, ?6, ?7, ?7)",
             params![
                 name,
                 kind,
                 base_url,
                 model,
-                api_key,
                 enabled as i64,
                 builtin as i64,
                 now
             ],
         )
         .map_err(|e| e.to_string())?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        if !api_key.is_empty() {
+            let (cipher, tag) = encrypt_secret(&self.crypto, CTX_PROVIDER_KEY, id, api_key)?;
+            conn.execute(
+                "UPDATE ai_providers SET api_key = ?1, api_key_hmac = ?2 WHERE id = ?3",
+                params![cipher, tag, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(id)
     }
 
     /// Persist a whole provider row. When the row is marked default,
     /// every other row's default flag is cleared in the same lock, so
     /// there is never more than one default.
     pub fn ai_provider_update(&self, p: &AiProviderRow) -> Result<bool, String> {
+        let (api_key_cipher, api_key_tag) =
+            encrypt_secret(&self.crypto, CTX_PROVIDER_KEY, p.id, &p.api_key)?;
         let conn = self.conn.lock().unwrap();
         if p.is_default {
             conn.execute(
@@ -1415,14 +2291,15 @@ impl Store {
         let n = conn
             .execute(
                 "UPDATE ai_providers SET name = ?1, kind = ?2, base_url = ?3, model = ?4,
-                 api_key = ?5, enabled = ?6, is_default = ?7, updated_at = ?8
-                 WHERE id = ?9",
+                 api_key = ?5, api_key_hmac = ?6, enabled = ?7, is_default = ?8,
+                 updated_at = ?9 WHERE id = ?10",
                 params![
                     p.name,
                     p.kind,
                     p.base_url,
                     p.model,
-                    p.api_key,
+                    api_key_cipher,
+                    api_key_tag,
                     p.enabled as i64,
                     p.is_default as i64,
                     now_unix(),
@@ -1450,31 +2327,113 @@ impl Store {
     ) -> Result<i64, String> {
         let conn = self.conn.lock().unwrap();
         let now = now_unix();
+        // Title is derived from the first user message: chat content,
+        // encrypted like the messages. Insert first so the integrity
+        // tag can bind the row id (same lock, no interim reader).
+        let cipher = self.crypto.encrypt(CTX_CONVERSATION_TITLE, title)?;
         conn.execute(
             "INSERT INTO ai_conversations (title, provider_id, provider_name, model, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![title, provider_id, provider_name, model, now],
+            params![cipher, provider_id, provider_name, model, now],
         )
         .map_err(|e| e.to_string())?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        let tag = self
+            .crypto
+            .hmac(CTX_CONVERSATION_TITLE, &[&id_part(id), cipher.as_bytes()]);
+        conn.execute(
+            "UPDATE ai_conversations SET title_hmac = ?1 WHERE id = ?2",
+            params![tag, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(id)
     }
 
-    fn row_to_ai_conversation(row: &rusqlite::Row) -> rusqlite::Result<AiConversationRow> {
-        Ok(AiConversationRow {
-            id: row.get(0)?,
-            title: row.get(1)?,
-            provider_id: row.get(2)?,
-            provider_name: row.get(3)?,
-            model: row.get(4)?,
-            message_count: row.get(5)?,
-            created_at: row.get(6)?,
-            updated_at: row.get(7)?,
-        })
+    #[allow(clippy::type_complexity)]
+    fn row_to_raw_ai_conversation(
+        row: &rusqlite::Row,
+    ) -> rusqlite::Result<(
+        i64,
+        String,
+        Option<i64>,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+    )> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+        ))
+    }
+
+    fn decode_ai_conversation(
+        &self,
+        raw: (
+            i64,
+            String,
+            Option<i64>,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+        ),
+    ) -> AiConversationRow {
+        let (
+            id,
+            title_cipher,
+            provider_id,
+            provider_name,
+            model,
+            message_count,
+            created_at,
+            updated_at,
+            title_hmac,
+        ) = raw;
+        let verified = self.crypto.verify_hmac(
+            CTX_CONVERSATION_TITLE,
+            &[&id_part(id), title_cipher.as_bytes()],
+            title_hmac.as_deref(),
+        );
+        let (title, title_integrity_ok) = if verified {
+            match self.crypto.decrypt(CTX_CONVERSATION_TITLE, &title_cipher) {
+                Ok(title) => (title, true),
+                Err(_) => {
+                    log::warn!("ai conversation {id}: title decrypt failed");
+                    ("[integrity check failed]".to_string(), false)
+                }
+            }
+        } else {
+            log::warn!("ai conversation {id}: title integrity check failed");
+            ("[integrity check failed]".to_string(), false)
+        };
+        AiConversationRow {
+            id,
+            title,
+            title_integrity_ok,
+            provider_id,
+            provider_name,
+            model,
+            message_count,
+            created_at,
+            updated_at,
+        }
     }
 
     const AI_CONVERSATION_COLS: &'static str = "c.id, c.title, c.provider_id, c.provider_name, \
          c.model, (SELECT COUNT(*) FROM ai_messages m WHERE m.conversation_id = c.id), \
-         c.created_at, c.updated_at";
+         c.created_at, c.updated_at, c.title_hmac";
 
     pub fn ai_conversations_list(&self) -> Result<Vec<AiConversationRow>, String> {
         let conn = self.conn.lock().unwrap();
@@ -1485,11 +2444,11 @@ impl Store {
             ))
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], Self::row_to_ai_conversation)
+            .query_map([], Self::row_to_raw_ai_conversation)
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+            out.push(self.decode_ai_conversation(r.map_err(|e| e.to_string())?));
         }
         Ok(out)
     }
@@ -1502,10 +2461,10 @@ impl Store {
                 Self::AI_CONVERSATION_COLS
             ),
             params![id],
-            Self::row_to_ai_conversation,
+            Self::row_to_raw_ai_conversation,
         );
         match r {
-            Ok(c) => Ok(Some(c)),
+            Ok(raw) => Ok(Some(self.decode_ai_conversation(raw))),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -1550,6 +2509,12 @@ impl Store {
         content: &str,
         meta: Option<&Value>,
     ) -> Result<i64, String> {
+        let content_cipher = self.crypto.encrypt(CTX_MESSAGE_CONTENT, content)?;
+        let meta_cipher = match meta {
+            None => None,
+            Some(m) => Some(self.crypto.encrypt(CTX_MESSAGE_META, &m.to_string())?),
+        };
+        let created_at = now_unix();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO ai_messages (conversation_id, role, content, meta, created_at)
@@ -1557,41 +2522,126 @@ impl Store {
             params![
                 conversation_id,
                 role,
-                content,
-                meta.map(|m| m.to_string()),
-                now_unix()
+                content_cipher,
+                meta_cipher,
+                created_at
             ],
         )
         .map_err(|e| e.to_string())?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        let tag = message_hmac(
+            &self.crypto,
+            id,
+            conversation_id,
+            role,
+            created_at,
+            &content_cipher,
+            meta_cipher.as_deref(),
+        );
+        conn.execute(
+            "UPDATE ai_messages SET integrity_hmac = ?1 WHERE id = ?2",
+            params![tag, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(id)
     }
 
-    fn row_to_ai_message(row: &rusqlite::Row) -> rusqlite::Result<AiMessageRow> {
-        let meta_s: Option<String> = row.get(4)?;
-        Ok(AiMessageRow {
-            id: row.get(0)?,
-            conversation_id: row.get(1)?,
-            role: row.get(2)?,
-            content: row.get(3)?,
-            meta: meta_s.and_then(|s| serde_json::from_str(&s).ok()),
-            created_at: row.get(5)?,
-        })
+    #[allow(clippy::type_complexity)]
+    fn row_to_raw_ai_message(
+        row: &rusqlite::Row,
+    ) -> rusqlite::Result<(i64, i64, String, String, Option<String>, i64, Option<String>)>
+    {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+        ))
+    }
+
+    /// Verify HMAC, then decrypt. A row that fails either check is
+    /// returned flagged (`integrity_ok: false`) with placeholder
+    /// content and no meta, so tampered text is never fed back to
+    /// the model and tampered pending actions can never execute.
+    fn decode_ai_message(
+        &self,
+        raw: (i64, i64, String, String, Option<String>, i64, Option<String>),
+    ) -> AiMessageRow {
+        let (id, conversation_id, role, content_cipher, meta_cipher, created_at, tag) = raw;
+        let verified = message_hmac_valid(
+            &self.crypto,
+            id,
+            conversation_id,
+            &role,
+            created_at,
+            &content_cipher,
+            meta_cipher.as_deref(),
+            tag.as_deref(),
+        );
+        let decoded = if verified {
+            let content = self.crypto.decrypt(CTX_MESSAGE_CONTENT, &content_cipher);
+            let meta = match &meta_cipher {
+                None => Ok(None),
+                Some(m) => self
+                    .crypto
+                    .decrypt(CTX_MESSAGE_META, m)
+                    .and_then(|plain| {
+                        serde_json::from_str(&plain)
+                            .map(Some)
+                            .map_err(|e| format!("ai message meta is not valid JSON: {e}"))
+                    }),
+            };
+            match (content, meta) {
+                (Ok(content), Ok(meta)) => Some((content, meta)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match decoded {
+            Some((content, meta)) => AiMessageRow {
+                id,
+                conversation_id,
+                role,
+                content,
+                meta,
+                created_at,
+                integrity_ok: true,
+            },
+            None => {
+                log::warn!(
+                    "ai message {id} (conversation {conversation_id}): integrity check failed"
+                );
+                AiMessageRow {
+                    id,
+                    conversation_id,
+                    role,
+                    content: "[message integrity check failed]".to_string(),
+                    meta: None,
+                    created_at,
+                    integrity_ok: false,
+                }
+            }
+        }
     }
 
     pub fn ai_messages_list(&self, conversation_id: i64) -> Result<Vec<AiMessageRow>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, conversation_id, role, content, meta, created_at
+                "SELECT id, conversation_id, role, content, meta, created_at, integrity_hmac
                  FROM ai_messages WHERE conversation_id = ?1 ORDER BY id",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![conversation_id], Self::row_to_ai_message)
+            .query_map(params![conversation_id], Self::row_to_raw_ai_message)
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+            out.push(self.decode_ai_message(r.map_err(|e| e.to_string())?));
         }
         Ok(out)
     }
@@ -1610,7 +2660,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, conversation_id, role, content, meta, created_at
+                "SELECT id, conversation_id, role, content, meta, created_at, integrity_hmac
                  FROM ai_messages
                  WHERE conversation_id = ?1 AND (?2 IS NULL OR id < ?2)
                  ORDER BY id DESC LIMIT ?3",
@@ -1619,12 +2669,12 @@ impl Store {
         let rows = stmt
             .query_map(
                 params![conversation_id, before, limit + 1],
-                Self::row_to_ai_message,
+                Self::row_to_raw_ai_message,
             )
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+            out.push(self.decode_ai_message(r.map_err(|e| e.to_string())?));
         }
         let has_more = out.len() > limit as usize;
         if has_more {
@@ -1644,23 +2694,35 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, conversation_id, role, content, meta, created_at
+                "SELECT id, conversation_id, role, content, meta, created_at, integrity_hmac
                  FROM ai_messages
                  WHERE conversation_id = ?1 AND meta IS NOT NULL
-                   AND EXISTS (
-                       SELECT 1
-                       FROM json_each(json_extract(meta, '$.pending_actions'))
-                       WHERE json_extract(value, '$.status') = 'pending'
-                   )
                  ORDER BY id",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![conversation_id], Self::row_to_ai_message)
+            .query_map(params![conversation_id], Self::row_to_raw_ai_message)
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+            let message = self.decode_ai_message(r.map_err(|e| e.to_string())?);
+            // Meta is ciphertext at rest, so the pending filter runs
+            // here, after HMAC verification — a tampered meta decodes
+            // to None and its actions can never surface as pending.
+            let has_pending = message
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("pending_actions"))
+                .and_then(|v| v.as_array())
+                .map(|actions| {
+                    actions
+                        .iter()
+                        .any(|a| a.get("status").and_then(|s| s.as_str()) == Some("pending"))
+                })
+                .unwrap_or(false);
+            if has_pending {
+                out.push(message);
+            }
         }
         Ok(out)
     }
@@ -1669,10 +2731,48 @@ impl Store {
     /// transitions: pending -> approved/rejected after confirmation).
     pub fn ai_message_update_meta(&self, id: i64, meta: &Value) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap();
+        let raw = conn.query_row(
+            "SELECT id, conversation_id, role, content, meta, created_at, integrity_hmac
+             FROM ai_messages WHERE id = ?1",
+            params![id],
+            Self::row_to_raw_ai_message,
+        );
+        let (id, conversation_id, role, content_cipher, meta_cipher, created_at, tag) =
+            match raw {
+                Ok(raw) => raw,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
+                Err(e) => return Err(e.to_string()),
+            };
+        // Never re-tag a row that does not verify: that would launder
+        // tampering into trusted state.
+        if !message_hmac_valid(
+            &self.crypto,
+            id,
+            conversation_id,
+            &role,
+            created_at,
+            &content_cipher,
+            meta_cipher.as_deref(),
+            tag.as_deref(),
+        ) {
+            return Err(format!(
+                "ai message {id}: integrity check failed; refusing to update meta"
+            ));
+        }
+        let new_meta_cipher = self.crypto.encrypt(CTX_MESSAGE_META, &meta.to_string())?;
+        let new_tag = message_hmac(
+            &self.crypto,
+            id,
+            conversation_id,
+            &role,
+            created_at,
+            &content_cipher,
+            Some(&new_meta_cipher),
+        );
         let n = conn
             .execute(
-                "UPDATE ai_messages SET meta = ?1 WHERE id = ?2",
-                params![meta.to_string(), id],
+                "UPDATE ai_messages SET meta = ?1, integrity_hmac = ?2 WHERE id = ?3",
+                params![new_meta_cipher, new_tag, id],
             )
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
@@ -2203,6 +3303,7 @@ mod tests {
         Store {
             conn: Mutex::new(conn),
             data_dir: std::env::temp_dir(),
+            crypto: Crypto::from_master([7u8; 32]),
         }
     }
 
@@ -2407,6 +3508,212 @@ mod tests {
             .settings_put(&serde_json::json!({ "allow_private_upstreams": true }))
             .unwrap();
         assert!(store.build_snapshot().allow_private_upstreams);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn raw_column(dir: &Path, sql: &str) -> Option<String> {
+        let conn = Connection::open(dir.join("database.sqlite")).unwrap();
+        conn.query_row(sql, [], |r| r.get::<_, Option<String>>(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn encryption_at_rest_round_trip_and_tamper_flag() {
+        let (store, dir) = temp_store("enc-roundtrip");
+        // Key file generated on boot, 32 raw bytes, mode 600.
+        let key = std::fs::read(dir.join("encryption.key")).unwrap();
+        assert_eq!(key.len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("encryption.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let user_id = store
+            .create_user("a@example.com", "A", "hash", &["admin".to_string()])
+            .unwrap();
+        store.user_set_totp_pending(user_id, "JBSWY3DPEHPK3PXP").unwrap();
+        let provider_id = store
+            .ai_provider_insert(
+                "Mock",
+                "openai",
+                "http://127.0.0.1:9/v1",
+                "m",
+                "sk-secret-key",
+                true,
+                false,
+            )
+            .unwrap();
+        store
+            .settings_put(&serde_json::json!({ "cf_api_token": "cf-secret-token" }))
+            .unwrap();
+        let conv_id = store
+            .ai_conversation_insert("hello secret title", Some(provider_id), "Mock", "m")
+            .unwrap();
+        let msg_id = store
+            .ai_message_insert(
+                conv_id,
+                "assistant",
+                "secret chat content",
+                Some(&serde_json::json!({
+                    "pending_actions": [{
+                        "action_id": "act_1",
+                        "status": "pending",
+                        "args": { "password": "hunter2-hunter2" }
+                    }]
+                })),
+            )
+            .unwrap();
+
+        // Everything sensitive is ciphertext in the raw database.
+        for (label, sql) in [
+            ("totp", "SELECT totp_secret FROM users"),
+            ("provider key", "SELECT api_key FROM ai_providers"),
+            ("title", "SELECT title FROM ai_conversations"),
+            ("content", "SELECT content FROM ai_messages"),
+            ("meta", "SELECT meta FROM ai_messages"),
+        ] {
+            let raw = raw_column(&dir, sql).expect(label);
+            assert!(raw.starts_with("enc:v1:"), "{label} not encrypted: {raw}");
+            assert!(!raw.contains("secret"), "{label} leaks plaintext");
+        }
+        let settings_raw = raw_column(&dir, "SELECT value FROM settings WHERE key='main'")
+            .unwrap();
+        assert!(settings_raw.contains("enc:v1:"), "cf token not encrypted");
+        assert!(!settings_raw.contains("cf-secret-token"));
+
+        // Reads decrypt transparently.
+        assert_eq!(
+            store.user_by_id(user_id).unwrap().unwrap().totp_secret.as_deref(),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+        assert_eq!(
+            store.ai_provider_get(provider_id).unwrap().unwrap().api_key,
+            "sk-secret-key"
+        );
+        let settings = store.settings_get().unwrap();
+        assert_eq!(settings["cf_api_token"], "cf-secret-token");
+        assert!(settings.get("cf_api_token_hmac").is_none());
+        assert!(settings.get("__encryption_key_check").is_none());
+        let conv = store.ai_conversation_get(conv_id).unwrap().unwrap();
+        assert_eq!(conv.title, "hello secret title");
+        assert!(conv.title_integrity_ok);
+        let messages = store.ai_messages_list(conv_id).unwrap();
+        assert_eq!(messages[0].content, "secret chat content");
+        assert!(messages[0].integrity_ok);
+        assert_eq!(store.ai_messages_pending(conv_id).unwrap().len(), 1);
+
+        // Tamper with the stored ciphertext: flagged, meta dropped,
+        // pending action can no longer surface.
+        {
+            let conn = Connection::open(dir.join("database.sqlite")).unwrap();
+            conn.execute(
+                "UPDATE ai_messages SET content = 'enc:v1:AAAAAAAAAAAAAAAAAAAAAAAA' \
+                 WHERE id = ?1",
+                params![msg_id],
+            )
+            .unwrap();
+        }
+        let messages = store.ai_messages_list(conv_id).unwrap();
+        assert!(!messages[0].integrity_ok);
+        assert_eq!(messages[0].content, "[message integrity check failed]");
+        assert!(messages[0].meta.is_none());
+        assert!(store.ai_messages_pending(conv_id).unwrap().is_empty());
+        // Re-tagging a tampered row through meta update is refused.
+        assert!(store
+            .ai_message_update_meta(msg_id, &serde_json::json!({}))
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_migration_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "ppm-store-test-enc-legacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Build a pre-Wave-J database: schema + plaintext rows, no key.
+        {
+            let conn = Connection::open(dir.join("database.sqlite")).unwrap();
+            conn.execute_batch(MIGRATION).unwrap();
+            ensure_column(&conn, "users", "totp_secret", "ALTER TABLE users ADD COLUMN totp_secret TEXT").unwrap();
+            ensure_column(&conn, "users", "totp_enabled", "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0").unwrap();
+            ensure_column(&conn, "users", "recovery_codes", "ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]'").unwrap();
+            conn.execute(
+                "INSERT INTO users (email, name, password_hash, roles, enabled, created_at, updated_at, totp_secret, totp_enabled) \
+                 VALUES ('a@example.com', 'A', 'hash', '[\"admin\"]', 1, 1, 1, 'JBSWY3DPEHPK3PXP', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ai_providers (name, kind, base_url, model, api_key, enabled, is_default, builtin, created_at, updated_at) \
+                 VALUES ('Mock', 'openai', 'http://x/v1', 'm', 'sk-legacy', 1, 1, 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ai_conversations (title, provider_id, provider_name, model, created_at, updated_at) \
+                 VALUES ('legacy title', 1, 'Mock', 'm', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ai_messages (conversation_id, role, content, meta, created_at) \
+                 VALUES (1, 'user', 'legacy chat', '{\"tool_calls\":[]}', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('main', '{\"cf_api_token\":\"cf-legacy\"}')",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(
+            store.user_by_email("a@example.com").unwrap().unwrap().totp_secret.as_deref(),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+        assert_eq!(store.ai_providers_list().unwrap()[0].api_key, "sk-legacy");
+        assert_eq!(store.settings_get().unwrap()["cf_api_token"], "cf-legacy");
+        assert_eq!(
+            store.ai_conversation_get(1).unwrap().unwrap().title,
+            "legacy title"
+        );
+        let messages = store.ai_messages_list(1).unwrap();
+        assert_eq!(messages[0].content, "legacy chat");
+        assert!(messages[0].integrity_ok);
+        let raw_after_first = raw_column(&dir, "SELECT content FROM ai_messages").unwrap();
+        assert!(raw_after_first.starts_with("enc:v1:"));
+        drop(store);
+
+        // Second boot: migration is a no-op, ciphertext unchanged.
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(
+            raw_column(&dir, "SELECT content FROM ai_messages").unwrap(),
+            raw_after_first
+        );
+        assert_eq!(store.ai_messages_list(1).unwrap()[0].content, "legacy chat");
+        drop(store);
+
+        // Wrong key: loud boot error, never plaintext fallback.
+        std::fs::write(dir.join("encryption.key"), [9u8; 32]).unwrap();
+        let err = Store::open(&dir).err().expect("wrong key must fail");
+        assert!(err.contains("key-check"), "unexpected error: {err}");
+
+        // Missing key for an encrypted database: also a loud error,
+        // and no replacement key is generated.
+        std::fs::remove_file(dir.join("encryption.key")).unwrap();
+        let err = Store::open(&dir).err().expect("missing key must fail");
+        assert!(err.contains("missing"), "unexpected error: {err}");
+        assert!(!dir.join("encryption.key").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -410,11 +410,9 @@ fn read_token(data_dir: &Path) -> Result<Option<String>, String> {
         return Ok(None);
     };
     let doc: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    Ok(doc
-        .get(crate::cloudflare::TOKEN_KEY)
-        .and_then(|v| v.as_str())
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty()))
+    // The token is encrypted at rest (Wave J); decrypt + verify via
+    // the store helper. Failure keeps the last known proxied set.
+    crate::store::decrypt_stored_cf_token(data_dir, &doc)
 }
 
 /// Zones -> DNS records, collecting proxied A/AAAA/CNAME names. Any

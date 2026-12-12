@@ -22,6 +22,8 @@ bcrypt = "0.19"
 # codes, SHA-256 for recovery-code hashes, base32 for the shared secret,
 # and QR rendering (SVG) for authenticator enrollment.
 hmac = "0.12"
+# At-rest encryption for assistant chats and stored secrets (see crypto.rs).
+aes-gcm = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
 data-encoding = "2"

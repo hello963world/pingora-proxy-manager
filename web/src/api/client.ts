@@ -622,6 +622,8 @@ export interface DdosBan {
 
 export interface DdosEvent {
 	time: number | string;
+	/** Backend event timestamp (unix seconds). */
+	at?: number | string;
 	ip: string;
 	host: string;
 	kind: string;
@@ -630,6 +632,11 @@ export interface DdosEvent {
 
 export interface DdosStatus {
 	enabled: boolean;
+	settings?: {
+		enabled?: boolean;
+		whitelist?: string[];
+		[key: string]: unknown;
+	};
 	active_bans: DdosBan[];
 	events: DdosEvent[];
 	counters: {
