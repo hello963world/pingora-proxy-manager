@@ -1566,6 +1566,18 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    fn row_to_ai_message(row: &rusqlite::Row) -> rusqlite::Result<AiMessageRow> {
+        let meta_s: Option<String> = row.get(4)?;
+        Ok(AiMessageRow {
+            id: row.get(0)?,
+            conversation_id: row.get(1)?,
+            role: row.get(2)?,
+            content: row.get(3)?,
+            meta: meta_s.and_then(|s| serde_json::from_str(&s).ok()),
+            created_at: row.get(5)?,
+        })
+    }
+
     pub fn ai_messages_list(&self, conversation_id: i64) -> Result<Vec<AiMessageRow>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
@@ -1575,17 +1587,76 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![conversation_id], |r| {
-                let meta_s: Option<String> = r.get(4)?;
-                Ok(AiMessageRow {
-                    id: r.get(0)?,
-                    conversation_id: r.get(1)?,
-                    role: r.get(2)?,
-                    content: r.get(3)?,
-                    meta: meta_s.and_then(|s| serde_json::from_str(&s).ok()),
-                    created_at: r.get(5)?,
-                })
-            })
+            .query_map(params![conversation_id], Self::row_to_ai_message)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// One newest-first page of a conversation, returned in ascending
+    /// display order. `before` is an exclusive message-id cursor.
+    /// Fetches one extra row so callers know whether older history
+    /// remains without a second count query.
+    pub fn ai_messages_page(
+        &self,
+        conversation_id: i64,
+        limit: i64,
+        before: Option<i64>,
+    ) -> Result<(Vec<AiMessageRow>, bool), String> {
+        let limit = limit.clamp(1, 100);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, conversation_id, role, content, meta, created_at
+                 FROM ai_messages
+                 WHERE conversation_id = ?1 AND (?2 IS NULL OR id < ?2)
+                 ORDER BY id DESC LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![conversation_id, before, limit + 1],
+                Self::row_to_ai_message,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        let has_more = out.len() > limit as usize;
+        if has_more {
+            out.truncate(limit as usize);
+        }
+        out.reverse();
+        Ok((out, has_more))
+    }
+
+    /// Messages carrying unresolved confirmation actions. Kept
+    /// separate from history pagination so a pending action remains
+    /// confirmable even when its message is outside the loaded page.
+    pub fn ai_messages_pending(
+        &self,
+        conversation_id: i64,
+    ) -> Result<Vec<AiMessageRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, conversation_id, role, content, meta, created_at
+                 FROM ai_messages
+                 WHERE conversation_id = ?1 AND meta IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1
+                       FROM json_each(json_extract(meta, '$.pending_actions'))
+                       WHERE json_extract(value, '$.status') = 'pending'
+                   )
+                 ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![conversation_id], Self::row_to_ai_message)
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
@@ -1958,6 +2029,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (Store::open(&dir).unwrap(), dir)
+    }
+
+    #[test]
+    fn ai_message_pagination_and_pending_lookup() {
+        let (store, dir) = temp_store("ai-pagination");
+        let conv = store
+            .ai_conversation_insert("Long", None, "Mock", "mock")
+            .unwrap();
+        let mut ids = Vec::new();
+        for i in 0..80 {
+            let meta = if i == 2 {
+                Some(serde_json::json!({
+                    "pending_actions": [{
+                        "action_id": "act_old",
+                        "tool": "settings_set",
+                        "summary": "Old pending",
+                        "args": {},
+                        "status": "pending"
+                    }]
+                }))
+            } else {
+                None
+            };
+            ids.push(
+                store
+                    .ai_message_insert(
+                        conv,
+                        if i % 2 == 0 { "user" } else { "assistant" },
+                        &format!("message {i}"),
+                        meta.as_ref(),
+                    )
+                    .unwrap(),
+            );
+        }
+
+        let (latest, has_more) = store.ai_messages_page(conv, 30, None).unwrap();
+        assert!(has_more);
+        assert_eq!(latest.len(), 30);
+        assert_eq!(latest.first().unwrap().id, ids[50]);
+        assert_eq!(latest.last().unwrap().id, ids[79]);
+
+        let (middle, has_more) = store
+            .ai_messages_page(conv, 30, Some(latest.first().unwrap().id))
+            .unwrap();
+        assert!(has_more);
+        assert_eq!(middle.first().unwrap().id, ids[20]);
+        assert_eq!(middle.last().unwrap().id, ids[49]);
+
+        let (oldest, has_more) = store
+            .ai_messages_page(conv, 30, Some(middle.first().unwrap().id))
+            .unwrap();
+        assert!(!has_more);
+        assert_eq!(oldest.len(), 20);
+        assert_eq!(oldest.first().unwrap().id, ids[0]);
+        assert_eq!(oldest.last().unwrap().id, ids[19]);
+
+        // The pending action is outside the newest page but remains
+        // independently discoverable for confirmation after reload.
+        let pending = store.ai_messages_pending(conv).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, ids[2]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

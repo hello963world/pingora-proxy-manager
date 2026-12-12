@@ -5,7 +5,7 @@ package main
 import (
 	"bufio"
 	"crypto/sha1"
-	_ "embed"
+	"embed"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -22,8 +22,11 @@ import (
 //go:embed index.html
 var indexHTML []byte
 
-//go:embed iransans.woff2
-var iransansFont []byte
+// Full IRANSans weight set (Light/Regular/Medium/Bold), same files
+// the panel bundles. Embedded so the page has zero external requests.
+//
+//go:embed fonts/*.woff2
+var fontFS embed.FS
 
 func withCommonHeaders(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +50,9 @@ func handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// The page itself must never be served stale (font preloads and
+	// markup change together); the font files are immutable instead.
+	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = w.Write(indexHTML)
 }
 
@@ -72,9 +78,27 @@ func handleEcho(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleFont(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/fonts/")
+	if name == "iransans.woff2" { // legacy single-weight URL
+		name = "IRANSans-Regular.woff2"
+	}
+	// Whitelist: only the four embedded weights, no path traversal.
+	switch name {
+	case "IRANSans-Light.woff2", "IRANSans-Regular.woff2",
+		"IRANSans-Medium.woff2", "IRANSans-Bold.woff2":
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fontFS.ReadFile("fonts/" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "font/woff2")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	_, _ = w.Write(iransansFont)
+	_, _ = w.Write(data)
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -352,7 +376,7 @@ func wsWriteFrame(conn net.Conn, op byte, payload []byte) error {
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", withCommonHeaders(handleIndex))
-	mux.HandleFunc("/fonts/iransans.woff2", withCommonHeaders(handleFont))
+	mux.HandleFunc("/fonts/", withCommonHeaders(handleFont))
 	mux.HandleFunc("/echo", withCommonHeaders(handleEcho))
 	mux.HandleFunc("/health", withCommonHeaders(handleHealth))
 	mux.HandleFunc("/status/", withCommonHeaders(handleStatus))

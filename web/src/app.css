@@ -2,7 +2,15 @@
 
 /* Inter (variable) + Geist Mono — bundled locally (Fontsource packages).
    The panel previously loaded both from Google Fonts, which failed in
-   restricted networks and broke the self-contained rule. */
+   restricted networks and broke the self-contained rule.
+   font-display stays `swap` on every face, deliberately: `optional`
+   would leave a slow first load in the fallback font for the whole
+   session (unacceptable for Persian text) and `block` hides text for
+   up to 3s. The late-swap fix is the <link rel="preload"> set in
+   index.html (IRANSans Regular+Bold, Inter variable): the SPA's first
+   text paint waits for the JS bundle, so preloaded fonts land before
+   first paint and no swap is visible; on a truly slow network the
+   text is at least readable immediately and swaps once. */
 @font-face {
 	font-family: "Inter";
 	src: url("/fonts/inter/Inter-var.woff2") format("woff2");

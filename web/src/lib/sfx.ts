@@ -13,7 +13,7 @@ import { getToken } from "@/api/client";
  * default ON); it is not part of the server settings payload.
  */
 
-export type SfxName = "unlock" | "lock" | "error" | "success" | "delete" | "copy" | "alert" | "notice";
+export type SfxName = "unlock" | "lock" | "error" | "success" | "delete" | "copy" | "alert" | "notice" | "healthAlert";
 
 const STORAGE_KEY = "ppm-sfx";
 const MASTER_GAIN = 0.12;
@@ -183,6 +183,16 @@ const presets: Record<SfxName, () => void> = {
 	/* Warning-level notification arrived: one soft high tick. */
 	notice() {
 		tone({ freq: 987.77, dur: 0.16, gain: 0.26 });
+	},
+	/* Panel health check found a new problem: a low alternating
+	   two-tone siren (D5 <-> A4, three cycles, square-ish edge) —
+	   deliberately unlike the rising "alert" call and every UI tick,
+	   so it reads as "the panel itself needs attention". */
+	healthAlert() {
+		for (let i = 0; i < 3; i++) {
+			tone({ freq: 587.33, type: "square", at: i * 0.36, dur: 0.17, gain: 0.22, lowpass: 2400 });
+			tone({ freq: 440, type: "square", at: i * 0.36 + 0.18, dur: 0.17, gain: 0.22, lowpass: 2400 });
+		}
 	},
 };
 

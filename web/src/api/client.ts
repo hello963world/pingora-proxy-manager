@@ -344,7 +344,13 @@ export const api = {
 	aiTestProvider: (id: number) =>
 		request<AiProviderTest>(`/ai/providers/${id}/test`, { method: "POST" }),
 	aiConversations: () => request<AiConversationSummary[]>("/ai/conversations"),
-	aiConversation: (id: number) => request<AiConversation>(`/ai/conversations/${id}`),
+	aiConversation: (id: number, page?: { limit?: number; before?: number }) => {
+		const params = new URLSearchParams();
+		if (page?.limit != null) params.set("limit", String(page.limit));
+		if (page?.before != null) params.set("before", String(page.before));
+		const query = params.toString();
+		return request<AiConversation>(`/ai/conversations/${id}${query ? `?${query}` : ""}`);
+	},
 	aiDeleteConversation: async (id: number) => {
 		await request(`/ai/conversations/${id}`, { method: "DELETE" });
 	},
@@ -483,14 +489,22 @@ export interface AiMessage {
 	role: string;
 	content: string;
 	created_at: number | string;
+	pending_actions?: AiPendingAction[];
 }
 
 export interface AiConversation {
 	id: number;
 	title: string;
 	provider_id: number;
+	provider_name?: string;
 	model: string;
+	message_count?: number;
+	created_at?: number | string;
+	updated_at?: number | string;
 	messages: AiMessage[];
+	pending_actions: AiPendingAction[];
+	has_more: boolean;
+	oldest_id: number | null;
 }
 
 /** A mutating tool call the assistant wants to run. It applies only
@@ -507,6 +521,7 @@ export interface AiChatReply {
 	title: string;
 	reply: string;
 	pending_actions: AiPendingAction[];
+	navigate_to?: string;
 }
 
 /* ---------- GeoIP database ---------- */

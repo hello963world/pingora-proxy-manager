@@ -12,7 +12,15 @@ import {
 	IconTrash,
 	IconWorld,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import {
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useRef,
+	useState,
+	type ReactNode,
+} from "react";
+import { useNavigate } from "react-router-dom";
 import { Frame, FrameDescription, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -22,7 +30,14 @@ import {
 	type AiConversationSummary,
 	type AiProvider,
 } from "../api/client";
-import { AssistantChatMessage } from "../components/AssistantWidget";
+import {
+	AssistantChatMessage,
+	AssistantLoadingOlder,
+	AssistantPendingActionCard,
+	isVisibleAssistantMessage,
+	useAssistantSmoothScroll,
+	type AssistantPendingState,
+} from "../components/AssistantWidget";
 import { Button, ConfirmDialog, FieldLabel, Input, SelectField, Switch } from "../components/primitives";
 import { EmptyState, ErrorState, PageHeader } from "../components/ui";
 import { localeMeta, useLocale } from "../context/LocaleContext";
@@ -57,7 +72,9 @@ function FrameHeading({ icon, children }: { icon: ReactNode; children: ReactNode
 
 export function AssistantPage() {
 	const { t, lang } = useLocale();
+	const dir = localeMeta(lang)?.dir ?? "ltr";
 	const toast = useToast();
+	const navigate = useNavigate();
 	const [state, setState] = useState<"loading" | "error" | "ready">("loading");
 	const [conversations, setConversations] = useState<AiConversationSummary[]>([]);
 	const [providers, setProviders] = useState<AiProvider[]>([]);
@@ -65,6 +82,18 @@ export function AssistantPage() {
 	const [transcript, setTranscript] = useState<AiConversation | null>(null);
 	const [transcriptLoading, setTranscriptLoading] = useState(false);
 	const [deleteTarget, setDeleteTarget] = useState<AiConversationSummary | null>(null);
+	const [pending, setPending] = useState<AssistantPendingState[]>([]);
+	const [hasMore, setHasMore] = useState(false);
+	const [oldestId, setOldestId] = useState<number | null>(null);
+	const [loadingOlder, setLoadingOlder] = useState(false);
+	const loadingOlderRef = useRef(false);
+	const prependAnchorRef = useRef<{ height: number; top: number } | null>(null);
+	const initialScrollForRef = useRef<number | null>(null);
+	const transcriptScrollRef = useRef<HTMLDivElement>(null);
+	const smoothScroll = useAssistantSmoothScroll(
+		transcriptScrollRef,
+		Boolean(transcript) && !transcriptLoading,
+	);
 
 	const load = useCallback(async () => {
 		setState("loading");
@@ -82,18 +111,183 @@ export function AssistantPage() {
 		void load();
 	}, [load]);
 
-	const openConversation = useCallback(async (id: number) => {
-		setSelectedId(id);
-		setTranscriptLoading(true);
-		try {
-			setTranscript(await api.aiConversation(id));
-		} catch (e) {
-			toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
-			setTranscript(null);
-		} finally {
-			setTranscriptLoading(false);
+	const openConversation = useCallback(
+		async (id: number) => {
+			setSelectedId(id);
+			setTranscriptLoading(true);
+			try {
+				const conv = await api.aiConversation(id, { limit: 30 });
+				initialScrollForRef.current = null;
+				setTranscript(conv);
+				setPending(
+					(conv.pending_actions ?? []).map((action) => ({
+						action,
+						status: "pending" as const,
+					})),
+				);
+				setHasMore(Boolean(conv.has_more));
+				setOldestId(conv.oldest_id ?? conv.messages[0]?.id ?? null);
+			} catch (e) {
+				toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
+				setTranscript(null);
+				setPending([]);
+				setHasMore(false);
+				setOldestId(null);
+			} finally {
+				setTranscriptLoading(false);
+			}
+		},
+		[t, toast],
+	);
+
+	const loadOlder = useCallback(async () => {
+		if (!transcript || !hasMore || oldestId == null || loadingOlderRef.current)
+			return;
+		const viewport = transcriptScrollRef.current;
+		if (viewport) {
+			prependAnchorRef.current = {
+				height: viewport.scrollHeight,
+				top: viewport.scrollTop,
+			};
 		}
-	}, [t, toast]);
+		loadingOlderRef.current = true;
+		setLoadingOlder(true);
+		try {
+			const conv = await api.aiConversation(transcript.id, {
+				limit: 30,
+				before: oldestId,
+			});
+			setTranscript((prev) => {
+				if (!prev || prev.id !== conv.id) return prev;
+				const seen = new Set(prev.messages.map((m) => m.id));
+				return {
+					...prev,
+					messages: [
+						...conv.messages.filter((m) => !seen.has(m.id)),
+						...prev.messages,
+					],
+					pending_actions: conv.pending_actions,
+					has_more: conv.has_more,
+					oldest_id: conv.oldest_id,
+				};
+			});
+			setPending((prev) => {
+				const seen = new Set(prev.map((entry) => entry.action.action_id));
+				return [
+					...prev,
+					...(conv.pending_actions ?? [])
+						.filter((action) => !seen.has(action.action_id))
+						.map((action) => ({ action, status: "pending" as const })),
+				];
+			});
+			setHasMore(Boolean(conv.has_more));
+			setOldestId(conv.oldest_id ?? conv.messages[0]?.id ?? null);
+		} catch {
+			prependAnchorRef.current = null;
+			toast.push("error", t("assistantError"));
+		} finally {
+			loadingOlderRef.current = false;
+			setLoadingOlder(false);
+		}
+	}, [hasMore, oldestId, t, toast, transcript]);
+
+	// A newly opened archive transcript starts at its newest page.
+	useLayoutEffect(() => {
+		if (!transcript || transcriptLoading) return;
+		if (initialScrollForRef.current === transcript.id) return;
+		const viewport = transcriptScrollRef.current;
+		if (!viewport) return;
+		initialScrollForRef.current = transcript.id;
+		smoothScroll.scrollToImmediate(viewport.scrollHeight);
+	}, [smoothScroll, transcript, transcriptLoading]);
+
+	// Keep the reader anchored on the same message after prepending.
+	useLayoutEffect(() => {
+		const anchor = prependAnchorRef.current;
+		const viewport = transcriptScrollRef.current;
+		if (!anchor || !viewport || loadingOlder) return;
+		prependAnchorRef.current = null;
+		smoothScroll.scrollToImmediate(
+			anchor.top + (viewport.scrollHeight - anchor.height),
+		);
+	}, [loadingOlder, smoothScroll, transcript?.messages.length]);
+
+	useEffect(() => {
+		if (!transcript || !hasMore || transcriptLoading) return;
+		const viewport = transcriptScrollRef.current;
+		if (!viewport) return;
+		const onScroll = () => {
+			if (viewport.scrollTop <= 96) void loadOlder();
+		};
+		viewport.addEventListener("scroll", onScroll, { passive: true });
+		return () => viewport.removeEventListener("scroll", onScroll);
+	}, [hasMore, loadOlder, transcript, transcriptLoading]);
+
+	const decidePending = async (entry: AssistantPendingState, approve: boolean) => {
+		if (!transcript || entry.status !== "pending") return;
+		setPending((prev) =>
+			prev.map((item) =>
+				item.action.action_id === entry.action.action_id
+					? { ...item, status: "busy" }
+					: item,
+			),
+		);
+		try {
+			const reply = await api.aiChatConfirm({
+				conversation_id: transcript.id,
+				action_id: entry.action.action_id,
+				approve,
+			});
+			setPending((prev) => {
+				const decided = prev.map((item) =>
+					item.action.action_id === entry.action.action_id
+						? { ...item, status: approve ? ("approved" as const) : ("rejected" as const) }
+						: item,
+				);
+				const seen = new Set(decided.map((item) => item.action.action_id));
+				return [
+					...decided,
+					...(reply.pending_actions ?? [])
+						.filter((action) => !seen.has(action.action_id))
+						.map((action) => ({ action, status: "pending" as const })),
+				];
+			});
+			if (reply.reply.trim()) {
+				setTranscript((prev) =>
+					prev
+						? {
+								...prev,
+								messages: [
+									...prev.messages,
+									{
+										id: -Date.now(),
+										role: "assistant",
+										content: reply.reply,
+										created_at: Math.floor(Date.now() / 1000),
+									},
+								],
+							}
+						: prev,
+				);
+			}
+			if (
+				reply.navigate_to &&
+				reply.navigate_to.startsWith("/") &&
+				!reply.navigate_to.startsWith("//")
+			) {
+				navigate(reply.navigate_to);
+			}
+		} catch (e) {
+			setPending((prev) =>
+				prev.map((item) =>
+					item.action.action_id === entry.action.action_id
+						? { ...item, status: "pending" }
+						: item,
+				),
+			);
+			toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
+		}
+	};
 
 	const removeConversation = async () => {
 		if (!deleteTarget) return;
@@ -105,6 +299,9 @@ export function AssistantPage() {
 			if (selectedId === id) {
 				setSelectedId(null);
 				setTranscript(null);
+				setPending([]);
+				setHasMore(false);
+				setOldestId(null);
 			}
 			if (localStorage.getItem("ppm-ai-conversation") === String(id))
 				localStorage.removeItem("ppm-ai-conversation");
@@ -226,27 +423,50 @@ export function AssistantPage() {
 									) : !transcript ? (
 										<EmptyState text={t("assistantSelectConversation")} />
 									) : (
-										<>
-										<div className="flex flex-col gap-3">
-											{transcript.messages
-												.filter((m) => m.role === "user" || m.role === "assistant")
-												.map((m, i, arr) => (
-													<AssistantChatMessage
-														key={m.id}
-														role={m.role as "user" | "assistant"}
-														content={m.content}
-														author={t("assistant")}
-														grouped={i > 0 && arr[i - 1].role === m.role}
-													/>
-												))}
-										</div>
-											<div className="mt-4 flex justify-end">
-												<Button variant="primary" size="sm" onClick={() => continueInWidget(transcript.id)}>
-													<IconMessages size={15} stroke={1.5} />
-													{t("assistantContinue")}
-												</Button>
+									<>
+										<div className="relative">
+											{loadingOlder && <AssistantLoadingOlder />}
+											<div
+												ref={transcriptScrollRef}
+												dir={dir}
+												data-lenis-prevent
+												data-testid="assistant-archive-scroll"
+												className="max-h-[min(648px,72dvh)] overflow-y-auto overscroll-y-contain pe-1"
+											>
+												<div className="flex flex-col gap-3 py-1">
+													{transcript.messages
+														.filter(isVisibleAssistantMessage)
+														.map((m, i, arr) => (
+															<AssistantChatMessage
+																key={m.id}
+																role={m.role as "user" | "assistant"}
+																content={m.content}
+																author={t("assistant")}
+																grouped={i > 0 && arr[i - 1].role === m.role}
+																createdAt={m.created_at}
+																timestampWithDate
+															/>
+														))}
+													{pending.map((entry) => (
+														<AssistantPendingActionCard
+															key={entry.action.action_id}
+															entry={entry}
+															author={t("assistant")}
+															onDecide={(item, approve) =>
+																void decidePending(item, approve)
+															}
+														/>
+													))}
+												</div>
 											</div>
-										</>
+										</div>
+										<div className="mt-4 flex justify-end">
+											<Button variant="primary" size="sm" onClick={() => continueInWidget(transcript.id)}>
+												<IconMessages size={15} stroke={1.5} />
+												{t("assistantContinue")}
+											</Button>
+										</div>
+									</>
 									)}
 								</FramePanel>
 							</Frame>

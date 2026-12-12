@@ -4,6 +4,19 @@
 		<meta charset="UTF-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 		<link rel="icon" href="/favicon.ico" sizes="any" />
+		<!-- Font preloads: above-the-fold weights only, hrefs exactly
+		     matching the @font-face srcs in app.css (same-origin stable
+		     /fonts/ paths) so the preload is reused, never double-fetched.
+		     IRANSans Regular 47,316 B + Bold 45,864 B (Persian UI text +
+		     headings), Inter variable 48,256 B (all English weights in
+		     one file). Total 141,436 B unconditional — the SPA's first
+		     text paint is gated on the JS bundle, so starting these at
+		     HTML parse means the right font is ready before first paint
+		     and the swap is not visible. crossorigin is required: font
+		     fetches are CORS-mode even same-origin. -->
+		<link rel="preload" href="/fonts/iransans/IRANSans-Regular.woff2" as="font" type="font/woff2" crossorigin />
+		<link rel="preload" href="/fonts/iransans/IRANSans-Bold.woff2" as="font" type="font/woff2" crossorigin />
+		<link rel="preload" href="/fonts/inter/Inter-var.woff2" as="font" type="font/woff2" crossorigin />
 		<style>
 			/* Boot paint: match the app background before the bundle's
 			   stylesheet arrives, so there is no flash of unstyled

@@ -4,6 +4,7 @@ import {
 	IconCertificate,
 	IconEraser,
 	IconFileText,
+	IconHeartbeat,
 	IconRoute,
 	IconTrash,
 	IconX,
@@ -318,6 +319,11 @@ export function NotificationsBell() {
 	const { t } = useLocale();
 	const navigate = useNavigate();
 	const [items, setItems] = useState<Notif[]>([]);
+	/* Danger items from the 5-minute panel health check (below),
+	   merged ahead of the 60s-polled sources for rendering. Kept in
+	   separate state so the generic alert/notice sound logic never
+	   double-plays for them — health problems have their own sound. */
+	const [healthItems, setHealthItems] = useState<Notif[]>([]);
 	const loadMap = (key: string): Record<string, string> => {
 		try {
 			return JSON.parse(localStorage.getItem(key) ?? "{}") as Record<string, string>;
@@ -334,7 +340,8 @@ export function NotificationsBell() {
 			/* storage unavailable */
 		}
 	};
-	const visible = items.filter((n) => dismissedMap[n.id] !== n.sig);
+	const allItems = [...healthItems, ...items];
+	const visible = allItems.filter((n) => dismissedMap[n.id] !== n.sig);
 	const unreadCount = visible.filter((n) => readMap[n.id] !== n.sig).length;
 	const markRead = (n: Notif) => {
 		setReadMap((prev) => {
@@ -450,6 +457,180 @@ export function NotificationsBell() {
 		const id = setInterval(() => void refresh(), 60_000);
 		return () => clearInterval(id);
 	}, [refresh]);
+
+	/* Panel health check every 5 minutes (first run 30s after mount):
+	   GET /api/health (status + ACME failed-request count),
+	   GET /api/security/checks fail count (admin-only; a 403 for
+	   non-admins is skipped silently), GET /api/system thresholds
+	   (disk >90%, host/container memory >90%). Three small requests
+	   per 5 minutes, nothing else polls.
+	   Alerting rules: a problem that is NEW or WORSENED (disk crossing
+	   90% then 95%, ACME failures growing, security fail count rising)
+	   adds a danger bell item and plays the distinct healthAlert
+	   sound (respecting the sound toggle, and read/dismissed state).
+	   A persisting problem never re-alerts. Recovery removes the item
+	   silently. Baseline: health/disk/memory/ACME already failing at
+	   the first check DO alert (that is the point of a health check),
+	   but the security fail count is baselined silently — pre-existing
+	   known fails (e.g. admin 2FA off) must not siren on every load;
+	   only an increase above the baseline alerts, and the item clears
+	   when the count returns to the baseline. Pauses while the tab is
+	   hidden; on return, an overdue check runs immediately.
+	   Test hook: ?ppm-health-interval-ms=NNN (>=1000) shortens the
+	   interval (and the first delay) for headless verification. */
+	const readMapRef = useRef(readMap);
+	readMapRef.current = readMap;
+	const dismissedMapRef = useRef(dismissedMap);
+	dismissedMapRef.current = dismissedMap;
+	useEffect(() => {
+		const param = Number(new URLSearchParams(window.location.search).get("ppm-health-interval-ms"));
+		const intervalMs = Number.isFinite(param) && param >= 1000 ? param : 5 * 60_000;
+		let cancelled = false;
+		let timer: number | undefined;
+		let running = false;
+		let lastRun = 0;
+		const prevSigs = new Map<string, string>();
+		let securityBaseline: number | null = null;
+		let prevFail: number | null = null;
+		const icon = <IconHeartbeat size={18} stroke={1.5} />;
+
+		const run = async () => {
+			if (cancelled || running || document.hidden) return;
+			running = true;
+			lastRun = Date.now();
+			const problems: Notif[] = [];
+			const worsened = new Set<string>();
+			const consider = (n: Notif, isWorse: boolean) => {
+				problems.push(n);
+				if (isWorse) worsened.add(n.id);
+			};
+			const apiDown = () =>
+				consider(
+					{ id: "health:api", severity: "danger", title: t("healthProblemApi"), sig: "down", to: "/monitoring", icon },
+					prevSigs.get("health:api") === undefined,
+				);
+			try {
+				const res = await fetch("/api/health");
+				const body = (await res.json().catch(() => null)) as {
+					status?: string;
+					acme?: { requests?: Record<string, number> };
+				} | null;
+				if (!res.ok || body?.status !== "ok") {
+					apiDown();
+				} else {
+					const failed = Number(body.acme?.requests?.failed ?? 0);
+					if (failed > 0) {
+						consider(
+							{
+								id: "health:acme",
+								severity: "danger",
+								title: t("healthProblemAcme"),
+								sig: String(failed),
+								badge: String(failed),
+								to: "/certificates",
+								icon,
+							},
+							failed > Number(prevSigs.get("health:acme") ?? 0),
+						);
+					}
+				}
+			} catch {
+				apiDown();
+			}
+			try {
+				const sc = await api.securityChecks();
+				const fail = sc.checks.filter((c) => c.status === "fail").length;
+				if (securityBaseline === null) {
+					securityBaseline = fail;
+					prevFail = fail;
+				} else {
+					if (fail > securityBaseline) {
+						consider(
+							{
+								id: "health:security",
+								severity: "danger",
+								title: t("healthProblemSecurity"),
+								sig: String(fail),
+								badge: String(fail),
+								to: "/security",
+								icon,
+							},
+							prevFail !== null && fail > prevFail,
+						);
+					}
+					prevFail = fail;
+				}
+			} catch {
+				/* non-admin (403) or transient: skip silently */
+			}
+			try {
+				const sys = await api.getSystem();
+				const bucket = (pct: number) => (pct > 95 ? "95" : "90");
+				const disk = sys.host.disk_percent;
+				if (disk > 90) {
+					consider(
+						{
+							id: "health:disk",
+							severity: "danger",
+							title: t("healthProblemDisk"),
+							sig: bucket(disk),
+							subtitle: `${disk.toFixed(1)}%`,
+							to: "/monitoring",
+							icon,
+						},
+						prevSigs.get("health:disk") !== bucket(disk),
+					);
+				}
+				const mem = Math.max(sys.host.mem_percent, sys.container.mem_percent ?? 0);
+				if (mem > 90) {
+					consider(
+						{
+							id: "health:memory",
+							severity: "danger",
+							title: t("healthProblemMemory"),
+							sig: bucket(mem),
+							subtitle: `${mem.toFixed(1)}%`,
+							to: "/monitoring",
+							icon,
+						},
+						prevSigs.get("health:memory") !== bucket(mem),
+					);
+				}
+			} catch {
+				/* transient: skip silently */
+			}
+			running = false;
+			if (cancelled) return;
+			prevSigs.clear();
+			for (const p of problems) prevSigs.set(p.id, p.sig);
+			setHealthItems(problems);
+			const shouldSound = problems.some(
+				(p) =>
+					worsened.has(p.id) &&
+					readMapRef.current[p.id] !== p.sig &&
+					dismissedMapRef.current[p.id] !== p.sig,
+			);
+			if (shouldSound) sfx.play("healthAlert");
+		};
+
+		const schedule = (delay: number) => {
+			timer = window.setTimeout(() => {
+				void run().finally(() => {
+					if (!cancelled) schedule(intervalMs);
+				});
+			}, delay);
+		};
+		schedule(Math.min(30_000, intervalMs));
+		const onVisible = () => {
+			if (!document.hidden && lastRun !== 0 && Date.now() - lastRun >= intervalMs) void run();
+		};
+		document.addEventListener("visibilitychange", onVisible);
+		return () => {
+			cancelled = true;
+			if (timer !== undefined) window.clearTimeout(timer);
+			document.removeEventListener("visibilitychange", onVisible);
+		};
+	}, [t]);
 
 	/* Audible important reports. An item's identity is `id:sig`, so a
 	   genuinely new arrival is either a new id or the same id with new

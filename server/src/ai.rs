@@ -25,7 +25,7 @@ use crate::auth::{hash_password, now_unix};
 use crate::store::{AiConversationRow, AiMessageRow, AiProviderRow, Kind};
 use crate::validate;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -452,10 +452,17 @@ pub async fn conversations_list_h(
         .collect::<Vec<_>>())))
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct ConversationPageQuery {
+    pub limit: Option<i64>,
+    pub before: Option<i64>,
+}
+
 pub async fn conversation_get_h(
     State(st): State<Arc<AppState>>,
     auth: AuthUser,
     Path(id): Path<i64>,
+    Query(query): Query<ConversationPageQuery>,
 ) -> ApiResult {
     require_admin(&auth)?;
     let conv = st
@@ -463,8 +470,17 @@ pub async fn conversation_get_h(
         .ai_conversation_get(id)
         .map_err(|e| bad(&e))?
         .ok_or_else(not_found)?;
-    let messages = st.store.ai_messages_list(id).map_err(|e| bad(&e))?;
-    let pending = all_pending(&messages);
+    let limit = query.limit.unwrap_or(30).clamp(1, 100);
+    let (messages, has_more) = st
+        .store
+        .ai_messages_page(id, limit, query.before)
+        .map_err(|e| bad(&e))?;
+    // Pending confirmations are intentionally independent of the
+    // history page: an unresolved action must stay actionable after
+    // reload even if newer messages pushed it out of the first page.
+    let pending_messages = st.store.ai_messages_pending(id).map_err(|e| bad(&e))?;
+    let pending = all_pending(&pending_messages);
+    let oldest_id = messages.first().map(|m| m.id);
     let msgs: Vec<Value> = messages
         .iter()
         .map(|m| {
@@ -492,6 +508,8 @@ pub async fn conversation_get_h(
         "updated_at": conv.updated_at,
         "messages": msgs,
         "pending_actions": pending,
+        "has_more": has_more,
+        "oldest_id": oldest_id,
     })))
 }
 
@@ -506,6 +524,43 @@ pub async fn conversation_delete_h(
     }
     st.store.audit(auth.id, "ai_conversation_delete", "ai", id);
     Ok(Json(json!({ "deleted": true })))
+}
+
+/// SPA routes the assistant may open for the admin. This mirrors the
+/// authenticated routes registered in `web/src/App.tsx`; anything
+/// outside this list is refused before it can reach the browser.
+pub const NAVIGATE_ROUTES: &[&str] = &[
+    "/",
+    "/monitoring",
+    "/hosts/proxy",
+    "/hosts/redirection",
+    "/hosts/404",
+    "/hosts/streams",
+    "/certificates",
+    "/access",
+    "/users",
+    "/audit-log",
+    "/logs",
+    "/settings",
+    "/security",
+    "/performance",
+    "/cloudflare",
+    "/assistant",
+    "/profile",
+];
+
+pub fn validated_navigate_route(args: &Value) -> Result<&'static str, String> {
+    let route = args["route"].as_str().unwrap_or("");
+    NAVIGATE_ROUTES
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == route)
+        .ok_or_else(|| {
+            format!(
+                "route must be one of: {}",
+                NAVIGATE_ROUTES.join(", ")
+            )
+        })
 }
 
 // ---------- tool registry ----------
@@ -688,6 +743,21 @@ pub fn tools() -> Vec<ToolDef> {
                 "page_size": { "type": "integer", "description": "1..200, default 20" },
             }),
             &[],
+        ),
+        false,
+    );
+    push(
+        "navigate",
+        "Open a panel page for the user in the browser. Use this when the user asks to open, go to, switch to, or show a panel page. No confirmation is needed.".into(),
+        obj_schema(
+            json!({
+                "route": {
+                    "type": "string",
+                    "enum": NAVIGATE_ROUTES,
+                    "description": "Panel route to open"
+                }
+            }),
+            &["route"],
         ),
         false,
     );
@@ -1626,6 +1696,10 @@ async fn execute_tool(
         return execute_cloudflare(st, auth_id, tool, args).await;
     }
     match tool {
+        "navigate" => {
+            let route = validated_navigate_route(args)?;
+            return Ok(json!({ "navigate_to": route, "opened": true }));
+        }
         "dashboard" => return dashboard_value(st),
         "system" => {
             return Ok(
@@ -1853,6 +1927,9 @@ marketing, no corporate tone. Use a small table or short list only when \
 the data is genuinely tabular; otherwise plain sentences.
 
 Rules:
+- When the user asks to open, go to, switch to, or show a panel page, call \
+the navigate tool with the matching route and confirm in one short \
+sentence. Navigation needs no confirmation.
 - Use the tools to read real panel state before answering questions about \
 it; never invent hosts, ids, or values.
 - Before proposing any change, say briefly what you intend to do and why. \
@@ -2161,6 +2238,7 @@ fn history_to_chat(messages: &[AiMessageRow]) -> Vec<ChatMsg> {
 struct LoopOutcome {
     reply: String,
     pending: Vec<Value>,
+    navigate_to: Option<&'static str>,
 }
 
 /// Run the agent loop for one turn. Persists assistant and tool
@@ -2172,6 +2250,7 @@ async fn run_loop(
     conversation_id: i64,
     provider: &AiProviderRow,
 ) -> Result<LoopOutcome, (StatusCode, Json<Value>)> {
+    let mut navigate_to: Option<&'static str> = None;
     for _round in 0..MAX_TOOL_ROUNDS {
         let messages = st
             .store
@@ -2194,6 +2273,7 @@ async fn run_loop(
                 return Ok(LoopOutcome {
                     reply: text,
                     pending: Vec::new(),
+                    navigate_to,
                 });
             }
         };
@@ -2204,6 +2284,7 @@ async fn run_loop(
             return Ok(LoopOutcome {
                 reply: reply.text,
                 pending: Vec::new(),
+                navigate_to,
             });
         }
         // Partition: reads execute now; writes become pending actions.
@@ -2244,7 +2325,14 @@ async fn run_loop(
                 continue;
             }
             let content = match execute_tool(st, auth_id, &call.name, &call.args).await {
-                Ok(v) => v.to_string(),
+                Ok(v) => {
+                    if call.name == "navigate" {
+                        if let Ok(route) = validated_navigate_route(&call.args) {
+                            navigate_to = Some(route);
+                        }
+                    }
+                    v.to_string()
+                }
                 Err(e) => json!({ "error": e }).to_string(),
             };
             let meta = json!({ "tool_call_id": call.id, "tool": call.name });
@@ -2268,6 +2356,7 @@ async fn run_loop(
             return Ok(LoopOutcome {
                 reply: text,
                 pending: pending_wire,
+                navigate_to,
             });
         }
         // Read-only batch: loop so the model can answer from results.
@@ -2281,6 +2370,7 @@ async fn run_loop(
     Ok(LoopOutcome {
         reply: text,
         pending: Vec::new(),
+        navigate_to,
     })
 }
 
@@ -2393,12 +2483,16 @@ fn chat_response(
     conv: &AiConversationRow,
     outcome: LoopOutcome,
 ) -> Value {
-    json!({
+    let mut response = json!({
         "conversation_id": conv.id,
         "title": conv.title,
         "reply": outcome.reply,
         "pending_actions": outcome.pending,
-    })
+    });
+    if let Some(route) = outcome.navigate_to {
+        response["navigate_to"] = json!(route);
+    }
+    response
 }
 
 pub async fn chat_h(
@@ -2636,6 +2730,7 @@ mod tests {
             "cloudflare_zones",
             "cloudflare_dns_list",
             "cloudflare_settings_get",
+            "navigate",
         ] {
             assert!(!tool_is_write(read), "{read} must be a read tool");
         }
@@ -2679,6 +2774,37 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(names.len(), sorted.len());
+    }
+
+    #[test]
+    fn navigate_whitelist_matches_panel_routes() {
+        assert_eq!(NAVIGATE_ROUTES.len(), 17);
+        for route in NAVIGATE_ROUTES {
+            assert_eq!(
+                validated_navigate_route(&json!({ "route": route })).unwrap(),
+                *route
+            );
+        }
+        for route in [
+            "/login",
+            "/setup",
+            "/hosts/streams/extra",
+            "https://example.com",
+            "//example.com",
+            "/settings?x=1",
+            "",
+        ] {
+            assert!(
+                validated_navigate_route(&json!({ "route": route })).is_err(),
+                "{route} must be refused"
+            );
+        }
+        let def = tool_def("navigate").expect("navigate tool registered");
+        assert!(!def.write);
+        assert_eq!(
+            def.schema["properties"]["route"]["enum"],
+            json!(NAVIGATE_ROUTES)
+        );
     }
 
     #[test]

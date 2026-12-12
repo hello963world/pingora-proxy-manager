@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>سایت تست — Pingora Proxy Manager</title>
+<!-- Preload the weights used above the fold so the first paint is
+     already IRANSans (no late swap / FOUT). -->
+<link rel="preload" href="/fonts/IRANSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/IRANSans-Medium.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/IRANSans-Bold.woff2" as="font" type="font/woff2" crossorigin>
 <script>
   /* Theme boot (no FOUC): stored choice wins, else the OS scheme. */
   (function () {
@@ -16,12 +21,48 @@
   })();
 </script>
 <style>
+  /* Full IRANSans set, same files + metric overrides as the panel.
+     font-display: block (with the preloads above) keeps the first
+     paint in IRANSans instead of flashing a fallback font. */
   @font-face {
     font-family: IRANSans;
-    src: url("/fonts/iransans.woff2") format("woff2");
+    src: url("/fonts/IRANSans-Light.woff2") format("woff2");
+    font-weight: 300;
+    font-style: normal;
+    font-display: block;
+    ascent-override: 96.88%;
+    descent-override: 24.12%;
+    line-gap-override: 0%;
+  }
+  @font-face {
+    font-family: IRANSans;
+    src: url("/fonts/IRANSans-Regular.woff2") format("woff2");
     font-weight: 400;
     font-style: normal;
-    font-display: swap;
+    font-display: block;
+    ascent-override: 96.88%;
+    descent-override: 24.12%;
+    line-gap-override: 0%;
+  }
+  @font-face {
+    font-family: IRANSans;
+    src: url("/fonts/IRANSans-Medium.woff2") format("woff2");
+    font-weight: 500;
+    font-style: normal;
+    font-display: block;
+    ascent-override: 96.88%;
+    descent-override: 24.12%;
+    line-gap-override: 0%;
+  }
+  @font-face {
+    font-family: IRANSans;
+    src: url("/fonts/IRANSans-Bold.woff2") format("woff2");
+    font-weight: 700;
+    font-style: normal;
+    font-display: block;
+    ascent-override: 96.88%;
+    descent-override: 24.12%;
+    line-gap-override: 0%;
   }
   :root {
     --bg: #FDFDFC;
@@ -54,8 +95,13 @@
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 9px 27px -12px rgba(0, 0, 0, 0.55);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
+  /* IRANSans on every text element, form controls included. */
+  body, button, input, select, textarea, option {
     font-family: IRANSans, "Segoe UI", Tahoma, sans-serif;
+  }
+  ::selection { background: rgba(255, 94, 31, 0.22); }
+  :focus-visible { outline: 2px solid var(--icon); outline-offset: 2px; }
+  body {
     background: var(--bg);
     color: var(--fg);
     min-height: 100vh;
@@ -90,6 +136,7 @@
     gap: 18px;
   }
   .logo { width: 54px; height: 54px; flex: none; }
+  .head-text { flex: 1 1 auto; min-width: 0; }
   h1 { font-size: 21px; font-weight: 700; line-height: 1.5; }
   .subtitle { color: var(--muted); font-size: 13px; line-height: 1.9; margin-top: 3px; }
   .head .spacer { margin-inline-start: auto; flex: none; display: flex; align-items: center; gap: 9px; }
@@ -102,7 +149,8 @@
     border-radius: 999px;
     padding: 3px 12px;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
+    line-height: 1.8;
   }
   .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--success); flex: none; }
   /* Panel header control: 36x36, radius 9, orange icon. */
@@ -130,9 +178,21 @@
     gap: 18px;
     align-items: stretch;
   }
-  @media (max-width: 900px) {
+  @media (max-width: 1023px) {
+    .grid { grid-template-columns: repeat(2, 1fr); }
+    .grid .card:last-child { grid-column: span 2; }
+  }
+  @media (max-width: 640px) {
+    body { padding: 18px 12px; }
     .grid { grid-template-columns: 1fr; }
-    .head { flex-wrap: wrap; }
+    .grid .card:last-child { grid-column: auto; }
+    .card { padding: 18px; }
+    .logo { width: 45px; height: 45px; }
+    h1 { font-size: 18px; }
+    .head { gap: 12px; flex-wrap: wrap; }
+    .head .spacer { order: 2; }
+    .head-text { order: 3; flex: 1 1 100%; }
+    th { width: 96px; }
   }
   .grid .card { padding: 18px; display: flex; flex-direction: column; }
   .card h2 {
@@ -157,19 +217,24 @@
     vertical-align: top;
   }
   tr:last-child th, tr:last-child td { border-bottom: none; }
-  th { color: var(--muted); font-weight: 500; white-space: nowrap; width: 126px; }
-  td { color: var(--fg); }
+  th { color: var(--muted); font-weight: 500; white-space: nowrap; width: 108px; }
+  td { color: var(--fg); overflow-wrap: anywhere; }
   td a { color: var(--icon); text-decoration: none; }
   td a:hover { text-decoration: underline; }
-  .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: auto; padding-top: 18px; }
+  .actions { display: flex; gap: 12px; margin-top: auto; padding-top: 18px; align-items: stretch; }
+  .actions .btn { flex: 1 1 0; display: block; }
   .btn {
-    display: inline-block;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    text-align: center;
     text-decoration: none;
     border-radius: 9px;
     padding: 9px 18px;
     font-size: 14px;
-    font-weight: 600;
-    font-family: inherit;
+    font-weight: 500;
+    line-height: 1.8;
     border: 1px solid transparent;
     cursor: pointer;
   }
@@ -179,7 +244,11 @@
   .btn-secondary:hover { border-color: var(--icon); color: var(--icon); }
   .en { direction: ltr; unicode-bidi: embed; }
   .note { font-size: 13px; color: var(--muted); line-height: 1.9; }
-  code { font-family: Consolas, "Courier New", monospace; font-size: 12px; }
+  /* Equalize note height only on test cards so result boxes align. */
+  @media (min-width: 1024px) {
+    .grid .card:has(.result) .note { min-height: 3.8em; }
+  }
+  code { font-family: IRANSans, Tahoma, sans-serif; font-weight: 500; font-size: 12.5px; white-space: nowrap; }
   .test-controls { display: flex; gap: 9px; align-items: center; margin-top: auto; padding-top: 18px; }
   .test-controls select,
   .test-controls input {
@@ -188,18 +257,20 @@
     border-radius: 9px;
     background: var(--result-bg);
     color: var(--fg);
-    font-family: inherit;
     font-size: 13px;
+    font-weight: 500;
     padding: 0 9px;
     direction: ltr;
     text-align: center;
+    flex: 1 1 0;
+    min-width: 0;
   }
-  .test-controls input { width: 90px; }
-  .test-controls .btn { height: 36px; padding: 0 18px; }
+  .test-controls .btn { height: 36px; padding: 0 18px; flex: 0 0 108px; }
+  .test-controls .btn:only-child { flex: 1 1 0; }
   .result {
     direction: ltr;
     text-align: left;
-    font-family: Consolas, "Courier New", monospace;
+    font-family: ui-monospace, Consolas, "Courier New", IRANSans, monospace;
     font-size: 12px;
     line-height: 1.7;
     background: var(--result-bg);
@@ -229,15 +300,14 @@
         <rect x="3" y="3" width="42" height="42" rx="9" fill="url(#ppm-g)"/>
         <path transform="translate(7 7) scale(1.416667)" fill="#FFFFFF" d="M16.5088 16.8447c.1475-.5068.0908-.9707-.1553-1.3154-.2246-.3164-.6045-.499-1.0615-.5205l-8.6592-.1123a.1559.1559 0 0 1-.1333-.0713c-.0283-.042-.0351-.0986-.021-.1553.0278-.084.1123-.1484.2036-.1562l8.7359-.1123c1.0351-.0489 2.1601-.8868 2.5537-1.9136l.499-1.3013c.0215-.0561.0293-.1128.0147-.168-.5625-2.5463-2.835-4.4453-5.5499-4.4453-2.5039 0-4.6284 1.6177-5.3876 3.8614-.4927-.3658-1.1187-.5625-1.794-.499-1.2026.119-2.1665 1.083-2.2861 2.2856-.0283.31-.0069.6128.0635.894C1.5683 13.171 0 14.7754 0 16.752c0 .1748.0142.3515.0352.5273.0141.083.0844.1475.1689.1475h15.9814c.0909 0 .1758-.0645.2032-.1553l.12-.4268zm2.7568-5.5634c-.0771 0-.1611 0-.2383.0112-.0566 0-.1054.0415-.127.0976l-.3378 1.1744c-.1475.5068-.0918.9707.1543 1.3164.2256.3164.6055.498 1.0625.5195l1.8437.1133c.0557 0 .1055.0263.1329.0703.0283.043.0351.1074.0214.1562-.0283.084-.1132.1485-.204.1553l-1.921.1123c-1.041.0488-2.1582.8867-2.5527 1.914l-.1406.3585c-.0283.0713.0215.1416.0986.1416h6.5977c.0771 0 .1474-.0489.169-.126.1122-.4082.1757-.837.1757-1.2803 0-2.6025-2.125-4.727-4.7344-4.727"/>
       </svg>
-      <div>
+      <div class="head-text">
         <h1>سایت تست — <span class="en">Pingora Proxy Manager</span></h1>
         <p class="subtitle">
-          این سایت هیچ وب‌سرور داخلی ندارد؛ یک برنامهٔ ساده است که خودش روی پورت
-          <code>8080</code> گوش می‌دهد و فقط از طریق پنل
+          این سایت هیچ وب‌سرور داخلی ندارد؛ یک برنامهٔ ساده و مستقل است که فقط از طریق پنل
           <span class="en">Pingora Proxy Manager</span>
           به اینترنت سرو می‌شود.
           <br>
-          <span class="en">This site has no built-in web server. It is a single small program listening on port 8080, published only through the Pingora Proxy Manager panel.</span>
+          <span class="en">A single small standalone program with no built-in web server, published only through the panel.</span>
         </p>
       </div>
       <div class="spacer">
@@ -257,8 +327,16 @@
             <td>دامنه ← <span class="en">PPM</span> ← این برنامه</td>
           </tr>
           <tr>
-            <th>پورت سرویس‌دهی</th>
-            <td><code>8080</code></td>
+            <th>نوع سرویس</th>
+            <td>برنامهٔ مستقل، بدون وب‌سرور داخلی</td>
+          </tr>
+          <tr>
+            <th>انتشار</th>
+            <td>فقط از طریق پنل <span class="en">Pingora Proxy Manager</span></td>
+          </tr>
+          <tr>
+            <th>وضعیت</th>
+            <td>فعال و پاسخ‌گو</td>
           </tr>
         </table>
       </section>
@@ -275,13 +353,27 @@
           </tr>
         </table>
         <div class="actions">
-          <a class="btn btn-primary" href="/echo">مشاهدهٔ هدرهای دریافتی <span class="en">/echo</span></a>
+          <a class="btn btn-primary" href="/echo">هدرهای دریافتی <span class="en">/echo</span></a>
           <a class="btn btn-secondary" href="/health">سلامت سرویس <span class="en">/health</span></a>
         </div>
       </section>
       <section class="card">
         <h2><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg>هدرهای پاس‌شده</h2>
-        <p class="note">در صفحهٔ <span class="en">/echo</span> هدرهای <span class="en">X-Forwarded-For / Proto / Host</span> که PPM پاس کرده دیده می‌شود.</p>
+        <p class="note">در صفحهٔ <span class="en">/echo</span> هدرهایی که <span class="en">PPM</span> پاس کرده دیده می‌شود:</p>
+        <table>
+          <tr>
+            <th><span class="en">X-Forwarded-For</span></th>
+            <td>آی‌پی واقعی بازدیدکننده</td>
+          </tr>
+          <tr>
+            <th><span class="en">X-Forwarded-Proto</span></th>
+            <td>پروتکل درخواست اصلی</td>
+          </tr>
+          <tr>
+            <th><span class="en">X-Forwarded-Host</span></th>
+            <td>دامنهٔ درخواست‌شده</td>
+          </tr>
+        </table>
       </section>
 
       <section class="card">
@@ -513,7 +605,8 @@
       var n = document.getElementById("in-redirect").value;
       show("res-redirect", "…");
       timedFetch("/redirect/" + n).then(function (r) {
-        show("res-redirect", n + " redirects → " + r.res.url +
+        /* Path only: never print host/port in the page. */
+        show("res-redirect", n + " redirects → " + new URL(r.res.url).pathname +
           "\nHTTP " + r.res.status + "  ·  " + r.ms + " ms\n" + r.body.trim());
       }).catch(function (e) { show("res-redirect", "error: " + e.message); });
     },
