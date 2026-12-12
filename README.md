@@ -15,25 +15,60 @@
 [Documentation](https://hello963world.github.io/pingora-proxy-manager/) ·
 [Quick start](#quick-start) ·
 [Features](#features) ·
+[Architecture](#architecture) ·
 [CLI and MCP](#cli-and-mcp) ·
 [Configuration](#configuration)
 
-<img src="docs/assets/screenshots/dashboard.png" alt="Pingora Proxy Manager dashboard" width="920">
+<br>
+
+<img src="docs/assets/screenshots/dashboard.png" alt="Pingora Proxy Manager dashboard — self-hosted reverse proxy panel with proxy hosts, certificates, streams and system status" width="920">
+
+<br>
+<br>
 
 </div>
 
-Pingora Proxy Manager routes domains to your services and terminates TLS,
-managed entirely from a web panel — no config files to write or reload.
-The data plane is [Pingora](https://github.com/cloudflare/pingora),
-Cloudflare's Rust proxy framework: routes and certificates live in an
-in-memory snapshot that is swapped atomically, so changes apply instantly
-with no restart and no dropped connections.
+**Pingora Proxy Manager** is a self-hosted **reverse proxy** and TLS
+manager built on [Pingora](https://github.com/cloudflare/pingora),
+Cloudflare's Rust proxy framework. It routes domains to your services
+with **load balancing**, **GeoIP country routing**, automatic
+**Let's Encrypt** certificates, full **Cloudflare** DNS, cache and
+Origin CA control, an in-panel **AI assistant**, and a **CLI** plus
+**MCP server** — managed from a web panel, with no config files to
+write or reload.
 
-Everything ships as a single binary in a single container: Pingora data
-plane (80/443), axum admin API and React panel (81), SQLite state in one
-`/data` volume.
+Routes and certificates live in an in-memory snapshot that is swapped
+atomically, so changes apply instantly with no restart and no dropped
+connections. Everything ships as a single binary in a single Docker
+container: Pingora data plane (80/443), axum admin API and React panel
+(81), SQLite state in one `/data` volume.
+
+<br>
+
+<p align="center">
+  <sub><b>Built with</b></sub>
+  <br>
+  <br>
+  <a href="https://www.rust-lang.org"><img src="docs/assets/icons/rust.svg" alt="Rust" title="Rust" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
+  <a href="https://github.com/cloudflare/pingora"><img src="docs/assets/icons/cloudflare.svg" alt="Cloudflare Pingora" title="Cloudflare Pingora" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
+  <a href="https://react.dev"><img src="docs/assets/icons/react.svg" alt="React" title="React" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
+  <a href="https://www.typescriptlang.org"><img src="docs/assets/icons/typescript.svg" alt="TypeScript" title="TypeScript" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
+  <a href="https://tailwindcss.com"><img src="docs/assets/icons/tailwindcss.svg" alt="Tailwind CSS" title="Tailwind CSS" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
+  <a href="https://vite.dev"><img src="docs/assets/icons/vite.svg" alt="Vite" title="Vite" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
+  <a href="https://www.sqlite.org"><img src="docs/assets/icons/sqlite.svg" alt="SQLite" title="SQLite" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
+  <a href="https://www.docker.com"><img src="docs/assets/icons/docker.svg" alt="Docker" title="Docker" width="36" height="36"></a>
+  <br>
+  <sub>Rust · Cloudflare Pingora · React · TypeScript · Tailwind CSS · Vite · SQLite · Docker</sub>
+</p>
+
+<br>
 
 ## Features
+
+Reverse proxying, load balancing, GeoIP routing, automatic HTTPS,
+Cloudflare control and an AI assistant — in one self-hosted panel:
+
+<br>
 
 | Area | What you get |
 |---|---|
@@ -48,16 +83,20 @@ plane (80/443), axum admin API and React panel (81), SQLite state in one
 | **Security** | 30 live security checks with remediation; access lists (IP allow/deny + Basic Auth); TOTP two-factor authentication with recovery codes; SSRF guard on upstreams; role-based users |
 | **Interfaces** | Web panel (English/Persian, light/dark), `ppm` CLI, MCP server with 72 tools, REST API |
 
+<br>
+
 <table>
   <tr>
-    <td><img src="docs/assets/screenshots/monitoring.png" alt="Monitoring page"></td>
-    <td><img src="docs/assets/screenshots/security-checks.png" alt="Security checks page"></td>
+    <td><img src="docs/assets/screenshots/monitoring.png" alt="Pingora Proxy Manager monitoring page — live host and container CPU, memory, disk and network charts"></td>
+    <td><img src="docs/assets/screenshots/security-checks.png" alt="Pingora Proxy Manager security checks page — 30 live security checks with pass, warning and fail status"></td>
   </tr>
   <tr>
     <td align="center"><sub>Monitoring — host and container resources, live</sub></td>
     <td align="center"><sub>Security checks — 30 checks, evaluated live</sub></td>
   </tr>
 </table>
+
+<br>
 
 ## Architecture
 
@@ -88,32 +127,52 @@ volume and you have backed up the whole installation.
 
 ## Quick start
 
-The image is built from this repository (there is no registry image yet).
-The frontend is built first; the Docker image contains only the Rust
-binary and the prebuilt panel.
+One command — Docker is the only requirement. The installer clones the
+repository, builds the panel and the image, starts the container with a
+named data volume, and waits for the panel to answer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hello963world/pingora-proxy-manager/main/install.sh | sh
+```
+
+Set `PPM_ACME_EMAIL` in the same command to enable Let's Encrypt
+issuance from the first boot:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hello963world/pingora-proxy-manager/main/install.sh \
+  | PPM_ACME_EMAIL=you@example.com sh
+```
+
+<br>
+
+Prefer doing it by hand? The image is built from this repository (there
+is no registry image yet) and contains only the Rust binary plus the
+prebuilt panel, so build the frontend first:
 
 ```bash
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
-
-# 1. Build the panel frontend
-cd web && npm ci && npm run build && cd ..
-
-# 2. Build and start the container
+cd web && npm install && npm run build && cd ..
 docker compose up -d --build
 ```
 
-The compose file binds the admin panel to localhost only. Open
-`http://127.0.0.1:81`, create the first administrator account, then:
+<br>
+
+The admin panel is bound to localhost only. Open `http://127.0.0.1:81`
+(on a remote server, tunnel first: `ssh -L 81:127.0.0.1:81 <server>`),
+create the first administrator account, then:
 
 1. Point a domain's DNS at the server.
 2. Add a proxy host for it in the panel.
-3. Attach a Let's Encrypt certificate — issuance and renewal are automatic
-   once `PPM_ACME_EMAIL` is set (see [Configuration](#configuration)).
-4. Optionally set a **panel domain** in Settings so the panel itself is
-   served over HTTPS.
+3. Attach a Let's Encrypt certificate — issuance and renewal are
+   automatic once `PPM_ACME_EMAIL` is set
+   (see [Configuration](#configuration)).
+4. Optionally set a **panel domain** in Settings so the panel itself
+   is served over HTTPS.
 
-Plain `docker run` works too:
+<br>
+
+Plain `docker run` works too, once the image is built:
 
 ```bash
 docker build -t pingora-proxy-manager:0.1.0 .
@@ -215,7 +274,7 @@ and renewal), [DEPLOY.md](DEPLOY.md) (deployment runbook).
 
 ```bash
 cd server && source build-env.sh && cargo test   # 146 tests
-cd web && npm ci && npm run build                # panel frontend
+cd web && npm install && npm run build           # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios
 ```
