@@ -9,6 +9,7 @@ import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { Spinner as CossSpinner } from "@/components/ui/spinner";
 import { LOCALES, localeMeta, useLocale } from "../context/LocaleContext";
 import { BadgePill, Button, ConfirmDialog, ModalDialog } from "./primitives";
+import { assetUrl } from "../api/client";
 
 /**
  * Page header with the TeamPlus anatomy: an optional 40px icon tile
@@ -202,7 +203,7 @@ export function CountryFlag({ iso2, size = 16 }: { iso2: string; size?: 16 | 18 
 			className="shrink-0 ring-1 ring-border"
 			style={{ "--avatar-size": `${size}px` } as CSSProperties}
 		>
-			<AvatarImage src={`/flags/1x1/${iso2.toLowerCase()}.svg`} alt="" />
+			<AvatarImage src={assetUrl(`/flags/1x1/${iso2.toLowerCase()}.svg`)} alt="" />
 		</Avatar>
 	);
 }

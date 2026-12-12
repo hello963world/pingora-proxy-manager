@@ -187,7 +187,7 @@ fn spawn_download(data_dir: PathBuf) {
 
 /// Civil (year, month) for a unix timestamp — Howard Hinnant's
 /// days-from-civil inverse; avoids a chrono dependency for one URL.
-fn year_month(unix: i64) -> (i64, u32) {
+pub(crate) fn year_month(unix: i64) -> (i64, u32) {
     let days = unix.div_euclid(86_400) + 719_468;
     let era = days.div_euclid(146_097);
     let doe = days.rem_euclid(146_097);

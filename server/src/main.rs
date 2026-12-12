@@ -30,6 +30,7 @@ mod panel;
 mod perf;
 mod proxy;
 mod reqlog;
+mod stealth;
 mod stepup;
 mod store;
 mod streams;
@@ -78,6 +79,11 @@ fn main() {
     // applies changes immediately.
     ddos::init(&data_dir);
 
+    // Panel stealth + bot protection (Wave L): secret path, decoy,
+    // ASN/good-bot data. Init after the store so the encryption
+    // key exists for signing bot cookies.
+    stealth::init(&data_dir);
+
     // Snapshot poller: the API rewrites snapshot.json after every mutation;
     // swap it in when its content changes (poll interval: 5 seconds).
     // The same cadence drives the load-balancer health-probe
@@ -93,6 +99,7 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(5));
                 proxy::health_supervisor_tick(&snapshot);
                 ddos::maintenance_tick();
+                stealth::maintenance_tick();
                 geoip::maybe_maintain(&data_dir, false);
                 if let Ok(body) = std::fs::read_to_string(&path) {
                     if body != last {
@@ -149,7 +156,8 @@ fn main() {
 
     // System-resource sampler: persist one sysstat sample every 10s
     // for the Monitoring page's history graphs; prune samples older
-    // than 48h once an hour. Sampling is total by design (missing
+    // than 8 days once an hour (the 1-week chart range plus slack;
+    // ~69k rows at the 10s cadence). Sampling is total by design (missing
     // /proc sources degrade to zeros), and the whole step is wrapped
     // in catch_unwind + error logging so it can never take the
     // process down.
@@ -187,7 +195,7 @@ fn main() {
                     Err(_) => log::warn!("system sampler: sampling panicked; continuing"),
                 }
                 if tick.is_multiple_of(360) {
-                    let cutoff = auth::now_unix() - 48 * 3600;
+                    let cutoff = auth::now_unix() - 8 * 24 * 3600;
                     if let Err(e) = store.system_samples_prune(cutoff) {
                         log::warn!("system sampler: prune failed: {e}");
                     }

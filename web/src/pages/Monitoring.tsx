@@ -246,8 +246,16 @@ function AreaChart({
 
 	const pctFmt = (v: number, digits = 0) => formatPercent(v, intl, digits);
 	const timeFmt = useMemo(
-		() => new Intl.DateTimeFormat(intl, { hour: "2-digit", minute: "2-digit" }),
-		[intl],
+		() =>
+			new Intl.DateTimeFormat(
+				intl,
+				geom && geom.span > 86_400
+					? { day: "numeric", month: "short" }
+					: geom && geom.span <= 360
+						? { hour: "2-digit", minute: "2-digit", second: "2-digit" }
+						: { hour: "2-digit", minute: "2-digit" },
+			),
+		[intl, geom],
 	);
 	const tooltipTimeFmt = useMemo(
 		() =>
@@ -555,13 +563,13 @@ function ChartCard({
 
 /* ---------- page ---------- */
 
-type RangeKey = "5" | "10" | "30" | "180" | "1440";
+type RangeKey = "1" | "5" | "60" | "10080";
 
 export function MonitoringPage() {
 	const { t, lang } = useLocale();
 	const intl = localeMeta(lang)?.intl ?? "en-US";
 	const [sys, setSys] = useState<SystemInfo | null>(null);
-	const [range, setRange] = useState<RangeKey>("30");
+	const [range, setRange] = useState<RangeKey>("5");
 	const [live, setLive] = useState(false);
 	const [history, setHistory] = useState<SystemHistoryPoint[] | null>(null);
 	/* Ticking clock while Live is on: anchors the charts' x-domain to
@@ -574,7 +582,13 @@ export function MonitoringPage() {
 		const id = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
 		return () => window.clearInterval(id);
 	}, [live]);
-	const rangeSec = ({ "5": 300, "10": 600, "30": 1800, "180": 10800, "1440": 86400 })[range];
+	const rangeSec = ({ "1": 60, "5": 300, "60": 3600, "10080": 604800 })[range];
+	/* Live scrolling only makes sense on the short ranges; on 1h/1w the
+	   toggle is disabled and any active live mode is dropped. */
+	const liveAllowed = range === "1" || range === "5";
+	useEffect(() => {
+		if (!liveAllowed && live) setLive(false);
+	}, [liveAllowed, live]);
 	const clockFmt = useMemo(
 		() => new Intl.DateTimeFormat(intl, { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
 		[intl],
@@ -686,6 +700,7 @@ export function MonitoringPage() {
 							variant={live ? "primary" : "default"}
 							size="sm"
 							aria-pressed={live}
+							disabled={!liveAllowed}
 							onClick={() => setLive((v) => !v)}
 						>
 							<span
@@ -704,11 +719,10 @@ export function MonitoringPage() {
 							onChange={setRange}
 							ariaLabel={t("monitoring")}
 							options={[
-								{ value: "5", label: t("range5m") },
-								{ value: "10", label: t("range10m") },
-								{ value: "30", label: t("range30m") },
-								{ value: "180", label: t("range3h") },
-								{ value: "1440", label: t("range24h") },
+								{ value: "1", label: t("range1mShort") },
+								{ value: "5", label: t("range5mShort") },
+								{ value: "60", label: t("range1hShort") },
+								{ value: "10080", label: t("range1wShort") },
 							]}
 						/>
 					</div>

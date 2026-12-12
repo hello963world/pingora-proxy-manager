@@ -41,7 +41,7 @@ import {
 	SidebarTrigger,
 	useSidebar,
 } from "@/components/ui/sidebar";
-import { api, ApiError, getToken, setToken } from "./api/client";
+import { api, ApiError, assetUrl, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
 import { AppBackground } from "./components/AppBackground";
 import { CfIcon } from "./components/CfIcon";
@@ -276,7 +276,7 @@ function Shell({
 			<Sidebar side={side}>
 				<SidebarHeader>
 					<div className="flex items-center gap-[9px] px-[9px] py-[6px]">
-						<img src="/logo.svg" alt="" width="30" height="30" className="size-[30px] shrink-0 rounded-[9px]" />
+						<img src={assetUrl("/logo.svg")} alt="" width="30" height="30" className="size-[30px] shrink-0 rounded-[9px]" />
 						<div className="flex min-w-0 flex-col leading-[1.35]">
 							<span className="truncate text-sm font-semibold">{t("appName")}</span>
 							{version && (
@@ -363,7 +363,7 @@ function NotFoundPage() {
 	return (
 		<Empty>
 			<EmptyHeader>
-				<img className="ppm-auth-logo" src="/logo.svg" alt="" width="36" height="36" />
+				<img className="ppm-auth-logo" src={assetUrl("/logo.svg")} alt="" width="36" height="36" />
 				<div className="ppm-notfound-code" dir="ltr">
 					404
 				</div>

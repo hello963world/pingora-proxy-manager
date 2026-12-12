@@ -1322,6 +1322,21 @@ async fn system_h(State(_st): State<Arc<AppState>>, _auth: AuthUser) -> ApiResul
 /// Resource history for the Monitoring page: samples persisted by the
 /// background sampler (see main.rs), averaged into time buckets for
 /// longer ranges so the payload stays small.
+/// Bucket width for `GET /api/system/history`: raw 10s samples for the
+/// 1m/5m chart ranges, 1-minute averages up to an hour, 5-minute up to
+/// a day, hourly averages for the 1-week range (168 points).
+fn history_bucket_seconds(minutes: i64) -> i64 {
+    if minutes <= 5 {
+        0
+    } else if minutes <= 60 {
+        60
+    } else if minutes <= 1440 {
+        300
+    } else {
+        3600
+    }
+}
+
 async fn system_history_h(
     State(st): State<Arc<AppState>>,
     _auth: AuthUser,
@@ -1331,16 +1346,8 @@ async fn system_history_h(
         .get("minutes")
         .and_then(|v| v.parse().ok())
         .unwrap_or(30)
-        .clamp(5, 1440);
-    // Raw 10s samples up to an hour, 1-minute buckets up to 6 hours,
-    // 5-minute buckets beyond that.
-    let bucket_seconds: i64 = if minutes <= 60 {
-        0
-    } else if minutes <= 360 {
-        60
-    } else {
-        300
-    };
+        .clamp(1, 10_080);
+    let bucket_seconds = history_bucket_seconds(minutes);
     let since = now_unix() - minutes * 60;
     let rows = st
         .store
@@ -2447,10 +2454,15 @@ async fn settings_put_h(
     // stored value, explicit null resets to the default, explicit
     // values validated/clamped (whitelist entries must be IP/CIDR).
     crate::ddos::normalize_settings_keys(obj, &existing_doc).map_err(|e| bad(&e))?;
+    // Wave L stealth/bot keys: same merge semantics. Note this
+    // whole PUT is step-up gated (stepup.rs), which is what makes
+    // changing panel_secret_path a step-up operation.
+    crate::stealth::normalize_settings_keys(obj, &existing_doc).map_err(|e| bad(&e))?;
     st.store.settings_put(&body).map_err(|e| bad(&e))?;
     // Apply to the data plane immediately (it also re-reads the
     // settings document behind a 5s gate for out-of-band changes).
     crate::ddos::apply_settings(&body);
+    crate::stealth::apply_settings(&body);
     st.store.audit(auth.id, "update", "settings", 0);
     // Return the document as the client sees it: without the token
     // or internal session-revocation state.
@@ -4172,6 +4184,7 @@ pub(crate) mod security_checks {
                 geo_rules: Vec::new(),
             ddos_protection: true,
             ddos_rate_per_minute: None,
+                bot_protection: false,
                 enabled: true,
                 created_at: 0,
                 updated_at: 0,
@@ -4594,7 +4607,7 @@ fn request_timeout(path: &str) -> Duration {
     match path {
         "/api/ai/chat" | "/api/ai/chat/confirm" => Duration::from_secs(600),
         "/api/perf/test" => Duration::from_secs(45),
-        "/api/geoip/update" => Duration::from_secs(120),
+        "/api/geoip/update" | "/api/bot/update" => Duration::from_secs(120),
         _ if path.starts_with("/api/cloudflare/") => Duration::from_secs(60),
         // Checklist evaluation carries its own 10s budget; apply may
         // patch several Cloudflare settings in sequence.
@@ -4844,6 +4857,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/cache/clear", post(crate::perf::cache_clear_h))
         .route("/api/geoip/status", get(crate::geoip::status_h))
         .route("/api/geoip/update", post(crate::geoip::update_h))
+        .route("/api/bot/status", get(crate::stealth::status_h))
+        .route("/api/bot/update", post(crate::stealth::update_h))
         .route("/api/ddos/status", get(crate::ddos::status_h))
         .route("/api/ddos/unban", post(crate::ddos::unban_h))
         .route(
@@ -5020,6 +5035,62 @@ fn static_variant_path(file: &std::path::Path, suffix: &str) -> std::path::PathB
     std::path::PathBuf::from(os)
 }
 
+/// Inline script injected into index.html when a secret panel path
+/// is active: tells the SPA its URL prefix (client.ts PPM_BASE,
+/// router basename). The secret charset is validated to
+/// [a-z0-9-] (stealth::validate_secret_path), so interpolation is
+/// injection-safe. Its CSP hash is added per-secret by
+/// secret_path_middleware.
+fn ppm_base_script(secret: &str) -> String {
+    format!("window.__PPM_BASE__=\"/{secret}\";")
+}
+
+fn ppm_base_script_csp_hash(secret: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(ppm_base_script(secret).as_bytes());
+    format!(
+        "'sha256-{}'",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    )
+}
+
+/// Rewrite index.html for serving under /<secret>/: prefix every
+/// absolute src/href (assets, font preloads, favicon) and inject
+/// the __PPM_BASE__ script before </head> (ahead of the module
+/// bundle). Only called when a secret path is active; with none,
+/// index.html is served byte-identical to disk.
+fn rewrite_index_for_secret(html: &str, secret: &str) -> String {
+    let prefixed = html
+        .replace("src=\"/", &format!("src=\"/{secret}/"))
+        .replace("href=\"/", &format!("href=\"/{secret}/"));
+    let inject = format!("<script>{}</script>", ppm_base_script(secret));
+    match prefixed.find("</head>") {
+        Some(at) => format!("{}{}{}", &prefixed[..at], inject, &prefixed[at..]),
+        None => format!("{inject}{prefixed}"),
+    }
+}
+
+/// Rewrite a stylesheet for serving under /<secret>/: @font-face
+/// srcs are absolute url("/fonts/...") in the bundle; prefix them
+/// (quoted and unquoted forms). The CSS URL itself already carries
+/// the secret prefix, so the immutable cache entry is per-secret.
+/// Rewrite a JS bundle for serving under /<secret>/: Vite's lazy
+/// chunk preload table holds "assets/<chunk>.js" strings and the
+/// preload helper prefixes "/" — rewriting to "<secret>/assets/..."
+/// lands the preload under the secret (the dynamic import() itself
+/// is relative and already resolves correctly). Without this the
+/// preloads 404 outside the secret (console noise, wasted bytes).
+fn rewrite_js_for_secret(js: &str, secret: &str) -> String {
+    js.replace("\"assets/", &format!("\"{secret}/assets/"))
+}
+
+fn rewrite_css_for_secret(css: &str, secret: &str) -> String {
+    css.replace("url(\"/", &format!("url(\"/{secret}/"))
+        .replace("url('/", &format!("url('/{secret}/"))
+        .replace("url(/", &format!("url(/{secret}/"))
+}
+
 /// Static panel UI (the built frontend in `PPM_WEB_DIR`, default
 /// `/app/frontend`). Everything not under `/api/` is served from disk;
 /// unknown paths fall back to `index.html` so SPA routes work. This was
@@ -5081,12 +5152,28 @@ async fn static_fallback(uri: Uri, headers: HeaderMap) -> Response {
     };
     let compressible = static_compressible(ext);
     let served_index = target.file_name().and_then(|n| n.to_str()) == Some("index.html");
+    // Secret panel path: index.html and stylesheets are rewritten
+    // to carry the /<secret> prefix (see rewrite_*_for_secret), so
+    // they must be read plain — a precompressed sibling holds the
+    // unprefixed bytes. Everything else serves as before.
+    let secret = crate::stealth::current_config().secret_path;
+    let rewrite_secret = if secret.is_empty() {
+        None
+    } else if served_index {
+        Some("index")
+    } else if ext == Some("css") {
+        Some("css")
+    } else if ext == Some("js") {
+        Some("js")
+    } else {
+        None
+    };
     // Negotiate a precompressed sibling when one exists and the client
     // accepts it. The Content-Type stays the ORIGINAL file's; only the
     // transfer encoding changes.
     let mut served = target.clone();
     let mut content_encoding: Option<&'static str> = None;
-    if compressible {
+    if compressible && rewrite_secret.is_none() {
         let accept = headers
             .get(header::ACCEPT_ENCODING)
             .and_then(|v| v.to_str().ok());
@@ -5114,6 +5201,20 @@ async fn static_fallback(uri: Uri, headers: HeaderMap) -> Response {
     };
     match read {
         Ok(bytes) => {
+            let bytes = match rewrite_secret {
+                Some(kind) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let rewritten = if kind == "index" {
+                        rewrite_index_for_secret(&text, &secret)
+                    } else if kind == "css" {
+                        rewrite_css_for_secret(&text, &secret)
+                    } else {
+                        rewrite_js_for_secret(&text, &secret)
+                    };
+                    rewritten.into_bytes()
+                }
+                None => bytes,
+            };
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
             resp_headers.insert(
@@ -5132,25 +5233,166 @@ async fn static_fallback(uri: Uri, headers: HeaderMap) -> Response {
     }
 }
 
+/// Secret panel path (Wave L, stealth.rs): when set, the SPA and
+/// API exist only under /<secret>/... — direct :81 and the panel
+/// domain (which proxies here) alike. The prefix is stripped
+/// before routing; outside paths are a plain 404 that reveals
+/// nothing (the panel-domain decoy redirect lives in the data
+/// plane, proxy.rs). The bare prefix redirects to the slashed
+/// form so relative asset/API resolution has a base.
+///
+/// This wraps the Router from OUTSIDE (serve()): axum matches
+/// routes before Router::layer middleware runs, so a rewrite
+/// inside the router would fall through to the static fallback
+/// instead of re-routing (verified live, Wave L).
+async fn secret_path_middleware(req: Request, next: Next) -> Response {
+    let secret = crate::stealth::current_config().secret_path;
+    if secret.is_empty() {
+        return next.run(req).await;
+    }
+    let raw_path = req.uri().path().to_string();
+    let https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    match crate::stealth::strip_secret_prefix(&raw_path, &secret) {
+        None => {
+            let mut resp = err(StatusCode::NOT_FOUND, "not found").into_response();
+            add_security_headers(&mut resp, raw_path.starts_with("/api/"), https);
+            resp
+        }
+        Some(stripped) => {
+            if raw_path == format!("/{secret}") {
+                let query = req
+                    .uri()
+                    .query()
+                    .map(|q| format!("?{q}"))
+                    .unwrap_or_default();
+                let mut resp = (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, format!("/{secret}/{query}"))],
+                )
+                    .into_response();
+                add_security_headers(&mut resp, false, https);
+                return resp;
+            }
+            let mut req = req;
+            let new_uri = match req.uri().query() {
+                Some(q) => format!("{stripped}?{q}"),
+                None => stripped,
+            };
+            if let Ok(uri) = new_uri.parse::<Uri>() {
+                *req.uri_mut() = uri;
+            }
+            let mut resp = next.run(req).await;
+            // The index.html served under the secret carries the
+            // injected __PPM_BASE__ inline script; allow exactly it
+            // (per-secret hash) alongside the boot-script hash.
+            if let Some(csp) = resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+            {
+                let amended = csp.replacen(
+                    "script-src 'self'",
+                    &format!("script-src 'self' {}", ppm_base_script_csp_hash(&secret)),
+                    1,
+                );
+                if let Ok(value) = HeaderValue::from_str(&amended) {
+                    resp.headers_mut()
+                        .insert(header::CONTENT_SECURITY_POLICY, value);
+                }
+            }
+            resp
+        }
+    }
+}
+
 pub async fn serve(state: Arc<AppState>, addr: &str) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| e.to_string())?;
     log::info!("admin api listening on {addr}");
-    // ConnectInfo supplies the client address for the login rate limiter.
-    axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .map_err(|e| e.to_string())
+    // Secret-path strip wraps the router (see above). The make
+    // service inserts ConnectInfo (client address for the login
+    // rate limiter) the way Router::into_make_service_with_connect_info
+    // would, since that constructor is Router-only.
+    let app = tower::ServiceBuilder::new()
+        .layer(middleware::from_fn(secret_path_middleware))
+        .service(router(state));
+    let make_service = tower::service_fn(
+        move |stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>| {
+            let app = app.clone();
+            let addr = *stream.remote_addr();
+            async move {
+                Ok::<_, std::convert::Infallible>(
+                    tower::ServiceBuilder::new()
+                        .layer(middleware::from_fn(
+                            move |mut req: Request, next: Next| async move {
+                                req.extensions_mut().insert(ConnectInfo(addr));
+                                next.run(req).await
+                            },
+                        ))
+                        .service(app),
+                )
+            }
+        },
+    );
+    axum::serve(listener, make_service)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn history_bucket_widths_match_chart_ranges() {
+        assert_eq!(history_bucket_seconds(1), 0);
+        assert_eq!(history_bucket_seconds(5), 0);
+        assert_eq!(history_bucket_seconds(60), 60);
+        assert_eq!(history_bucket_seconds(1440), 300);
+        assert_eq!(history_bucket_seconds(10_080), 3600);
+    }
+
     // ---------- static asset serving (perf: precompression + caching) ----------
+
+    #[test]
+    fn secret_path_index_and_css_rewrite() {
+        let html = "<head><link rel=\"icon\" href=\"/favicon.ico\">\
+            <link rel=\"preload\" href=\"/fonts/x.woff2\"></head>\
+            <body><script type=\"module\" src=\"/assets/index-abc.js\"></script></body>";
+        let out = rewrite_index_for_secret(html, "x7k2-panel");
+        assert!(out.contains("href=\"/x7k2-panel/favicon.ico\""));
+        assert!(out.contains("href=\"/x7k2-panel/fonts/x.woff2\""));
+        assert!(out.contains("src=\"/x7k2-panel/assets/index-abc.js\""));
+        assert!(out.contains(
+            "<script>window.__PPM_BASE__=\"/x7k2-panel\";</script></head>"
+        ));
+        assert!(!out.contains("src=\"/assets/"));
+        // CSP hash is over the exact injected script body.
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let expect = format!(
+            "'sha256-{}'",
+            base64::engine::general_purpose::STANDARD
+                .encode(Sha256::digest(b"window.__PPM_BASE__=\"/x7k2-panel\";"))
+        );
+        assert_eq!(ppm_base_script_csp_hash("x7k2-panel"), expect);
+        let css = "@font-face{src:url(/fonts/a.woff2)}b{src:url(\"/fonts/b.woff2\")}";
+        let out = rewrite_css_for_secret(css, "x7k2-panel");
+        assert!(out.contains("url(/x7k2-panel/fonts/a.woff2)"));
+        assert!(out.contains("url(\"/x7k2-panel/fonts/b.woff2\")"));
+        let js = "m.f=[\"assets/Hosts-abc.js\",\"assets/table-def.js\"]";
+        assert_eq!(
+            rewrite_js_for_secret(js, "x7k2-panel"),
+            "m.f=[\"x7k2-panel/assets/Hosts-abc.js\",\"x7k2-panel/assets/table-def.js\"]"
+        );
+    }
 
     #[test]
     fn static_cache_policy() {

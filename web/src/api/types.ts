@@ -46,6 +46,7 @@ export interface ProxyHost {
 	/** Branded error pages for upstream failures; absent on hosts created
 	    before the field existed, where it defaults to on. */
 	error_pages?: boolean;
+	bot_protection?: boolean;
 	access_list_id: number | null;
 	/** Load-balancer upstreams; empty/absent = legacy single
 	    forward_host/forward_port destination. */

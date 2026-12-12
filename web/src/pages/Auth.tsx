@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Card, CardPanel } from "@/components/ui/card";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
-import { api, ApiError, setToken } from "../api/client";
+import { api, ApiError, assetUrl, setToken } from "../api/client";
 import { AsciiCloud } from "../components/AsciiCloud";
 import { Alert, Button, Input } from "../components/primitives";
 import { GitHubButton, LangSwitch, ThemeSwitch } from "../components/ui";
@@ -58,7 +58,7 @@ function AuthShell({ title, children }: { title: string; children: React.ReactNo
 			</aside>
 			<div className="ppm-auth-main">
 				<div className="flex w-full max-w-[400px] flex-col items-center">
-					<img className="ppm-auth-logo" src="/logo.svg" alt="" width="36" height="36" />
+					<img className="ppm-auth-logo" src={assetUrl("/logo.svg")} alt="" width="36" height="36" />
 					<h1 className="ppm-auth-title mt-[12px]">{title}</h1>
 					<div className="ppm-auth-subtitle mt-[3px]">{t("appName")}</div>
 					<Card className="mt-[18px] w-full">

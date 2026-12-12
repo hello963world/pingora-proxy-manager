@@ -17,7 +17,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogPopup } from "@/components/ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { cn } from "@/lib/utils";
-import { api, getToken, resource } from "../api/client";
+import { api, getToken, PPM_BASE, resource } from "../api/client";
 import { CfIcon } from "./CfIcon";
 import type { AuditLogEntry, Certificate, DeadHost, ProxyHost, RedirectionHost, Stream } from "../api/types";
 import { useLocale } from "../context/LocaleContext";
@@ -589,7 +589,7 @@ export function NotificationsBell() {
 					prevSigs.get("health:api") === undefined,
 				);
 			try {
-				const res = await fetch("/api/health");
+				const res = await fetch(`${PPM_BASE}/api/health`);
 				const body = (await res.json().catch(() => null)) as {
 					status?: string;
 					acme?: { requests?: Record<string, number> };
@@ -911,7 +911,7 @@ function ClearCacheButton() {
 		setBusy(true);
 		try {
 			const token = getToken();
-			const res = await fetch("/api/cache/clear", {
+			const res = await fetch(`${PPM_BASE}/api/cache/clear`, {
 				method: "POST",
 				headers: token ? { Authorization: `Bearer ${token}` } : {},
 			});

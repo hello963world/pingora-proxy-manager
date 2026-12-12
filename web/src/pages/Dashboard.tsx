@@ -59,6 +59,7 @@ import type {
 	SystemInfo,
 	User,
 } from "../api/types";
+import { Segmented } from "../components/primitives";
 import { PageHeader } from "../components/ui";
 import { localeMeta, useLocale, type Dict } from "../context/LocaleContext";
 
@@ -305,7 +306,7 @@ function GaugeCard({
 					/>
 				</div>
 
-				<div className="relative mx-auto mt-[6px] w-full max-w-[216px]" dir="ltr">
+				<div className="relative mx-auto mt-[6px] w-full max-w-[180px]" dir="ltr">
 					<svg viewBox="0 0 180 108" className="block w-full" role="img" aria-label={`${label}: ${formatPercent(value, intl)}`}>
 						<path
 							d="M 18 90 A 72 72 0 0 1 162 90"
@@ -343,17 +344,6 @@ function GaugeCard({
 								/>
 							);
 						})}
-						<g
-							style={{
-								transform: `rotate(${clamped * 1.8}deg)`,
-								transformOrigin: "90px 90px",
-								transition: "transform 700ms ease",
-							}}
-						>
-							<line x1="90" y1="90" x2="42" y2="90" stroke="var(--foreground)" strokeWidth="3" strokeLinecap="round" />
-						</g>
-						<circle cx="90" cy="90" r="7" fill="var(--foreground)" />
-						<circle cx="90" cy="90" r="3" fill="var(--card)" />
 						<text x="18" y="106" textAnchor="middle" fontSize="10" fill="var(--muted-foreground)">
 							0
 						</text>
@@ -361,8 +351,8 @@ function GaugeCard({
 							100
 						</text>
 					</svg>
-					<div className="pointer-events-none absolute inset-x-0 bottom-[33px] text-center">
-						<span className="text-[27px] font-semibold leading-none tabular-nums" style={{ color }}>
+					<div className="pointer-events-none absolute inset-x-0 bottom-[30px] text-center">
+						<span className="text-[24px] font-semibold leading-none tabular-nums" style={{ color }}>
 							{formatPercent(value, intl)}
 						</span>
 					</div>
@@ -420,7 +410,19 @@ interface NetworkPoint {
 	outBps: number;
 }
 
-function NetworkChart({ history, intl }: { history: SystemHistory; intl: string }) {
+type NetRange = "1" | "5" | "60" | "10080";
+
+function NetworkChart({
+	history,
+	intl,
+	range,
+	onRangeChange,
+}: {
+	history: SystemHistory;
+	intl: string;
+	range: NetRange;
+	onRangeChange: (range: NetRange) => void;
+}) {
 	const { t } = useLocale();
 	const wrapRef = useRef<HTMLDivElement>(null);
 	const [width, setWidth] = useState(0);
@@ -496,7 +498,15 @@ function NetworkChart({ history, intl }: { history: SystemHistory; intl: string 
 		return <EmptyPanel icon={<IconActivity size={18} stroke={1.5} />} title={t("empty")} description={t("emptyHint")} />;
 	}
 
-	const timeFormat = new Intl.DateTimeFormat(intl, { hour: "2-digit", minute: "2-digit" });
+	const spanSec = points.length > 1 ? points[points.length - 1].t - points[0].t : 0;
+	const timeFormat = new Intl.DateTimeFormat(
+		intl,
+		spanSec > 86_400
+			? { day: "numeric", month: "short" }
+			: spanSec <= 360
+				? { hour: "2-digit", minute: "2-digit", second: "2-digit" }
+				: { hour: "2-digit", minute: "2-digit" },
+	);
 	return (
 		<div className="flex flex-1 flex-col">
 			<div className="mb-[9px] flex flex-wrap items-center gap-x-[18px] gap-y-[6px] text-xs text-muted-foreground">
@@ -515,6 +525,19 @@ function NetworkChart({ history, intl }: { history: SystemHistory; intl: string 
 					<strong className="font-semibold text-foreground tabular-nums" dir="ltr">
 						{formatBytesPerSecond(latest?.outBps, intl)}
 					</strong>
+				</span>
+				<span className="ms-auto">
+					<Segmented
+						value={range}
+						onChange={onRangeChange}
+						ariaLabel={t("networkTraffic")}
+						options={[
+							{ value: "1", label: t("range1mShort") },
+							{ value: "5", label: t("range5mShort") },
+							{ value: "60", label: t("range1hShort") },
+							{ value: "10080", label: t("range1wShort") },
+						]}
+					/>
 				</span>
 			</div>
 			<div ref={wrapRef} dir="ltr" className="relative min-h-[180px] w-full flex-1">
@@ -1035,7 +1058,7 @@ function DashboardSkeleton() {
 					<Card key={index} className="h-full">
 						<CardPanel className="flex h-full flex-col items-center p-[18px]">
 							<Skeleton className="h-3 w-24 self-start" />
-							<Skeleton className="mt-[18px] h-[108px] w-full max-w-[216px] rounded-t-full" />
+							<Skeleton className="mt-[18px] h-[90px] w-full max-w-[180px] rounded-t-full" />
 							<Skeleton className="mt-[12px] h-3 w-32" />
 						</CardPanel>
 					</Card>
@@ -1081,6 +1104,9 @@ export function DashboardPage() {
 	const [dashboard, setDashboard] = useState<Source<DashboardData>>(loadingSource);
 	const [system, setSystem] = useState<Source<SystemInfo>>(loadingSource);
 	const [history, setHistory] = useState<Source<SystemHistory>>(loadingSource);
+	const [netRange, setNetRange] = useState<NetRange>("5");
+	const netRangeRef = useRef(netRange);
+	netRangeRef.current = netRange;
 	const [requestStats, setRequestStats] = useState<Source<RequestLogStats>>(loadingSource);
 	const [hosts, setHosts] = useState<Source<ProxyHost[]>>(loadingSource);
 	const [certificates, setCertificates] = useState<Source<Certificate[]>>(loadingSource);
@@ -1127,7 +1153,7 @@ export function DashboardPage() {
 					api.me(),
 					api.dashboard(),
 					api.getSystem(),
-					api.getSystemHistory(30),
+					api.getSystemHistory(Number(netRangeRef.current)),
 					api.getRequestLogStats(),
 					proxyRes.list(),
 					certRes.list(),
@@ -1164,6 +1190,20 @@ export function DashboardPage() {
 	useEffect(() => {
 		void loadDashboard(true);
 	}, [loadDashboard]);
+
+	const loadHistory = useCallback(async () => {
+		const result = await Promise.allSettled([api.getSystemHistory(Number(netRangeRef.current))]);
+		setHistory((previous) => keepLastGood(previous, result[0]));
+	}, []);
+
+	useEffect(() => {
+		void loadHistory();
+		if (netRange !== "1" && netRange !== "5") return;
+		const timer = window.setInterval(() => {
+			if (!document.hidden) void loadHistory();
+		}, 30_000);
+		return () => window.clearInterval(timer);
+	}, [netRange, loadHistory]);
 
 	useEffect(() => {
 		const systemTimer = window.setInterval(() => {
@@ -1398,13 +1438,23 @@ export function DashboardPage() {
 						>
 							<PanelShell
 								title={t("networkTraffic")}
-								description={t("dashLast30Minutes")}
+								description={t(
+									netRange === "1"
+										? "range1m"
+										: netRange === "5"
+											? "range5m"
+											: netRange === "60"
+												? "range1h"
+												: "range1w",
+								)}
 								icon={<IconActivity size={18} stroke={1.5} />}
 								action={<ViewAllLink to="/monitoring" />}
 								state={history.status}
-								onRetry={() => void loadDashboard(false)}
+								onRetry={() => void loadHistory()}
 							>
-								{history.data ? <NetworkChart history={history.data} intl={intl} /> : null}
+								{history.data ? (
+									<NetworkChart history={history.data} intl={intl} range={netRange} onRangeChange={setNetRange} />
+								) : null}
 							</PanelShell>
 
 							{adminView ? (

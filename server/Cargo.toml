@@ -10,6 +10,12 @@ http = "1"
 log = "0.4"
 env_logger = "0.11"
 axum = "0.8"
+# Already in the tree via axum; declared directly so api.rs can wrap
+# the router with the secret-path middleware OUTSIDE axum routing
+# (axum matches routes before Router::layer middleware runs, so a
+# prefix rewrite inside the router would never re-route). No new
+# crates enter the lock.
+tower = "0.5"
 tokio = { version = "1.54", features = ["full"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

@@ -1498,6 +1498,375 @@ function DdosSettingsSection({
 	);
 }
 
+/* ---------- Panel stealth + bot protection settings ---------- */
+
+const DECOY_CHOICES = [
+	{ value: "google", url: "https://www.google.com", label: "decoyGoogle" },
+	{ value: "fbi", url: "https://www.fbi.gov", label: "decoyFbi" },
+] as const;
+
+function randomSecretPath(): string {
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+	const bytes = new Uint8Array(16);
+	crypto.getRandomValues(bytes);
+	return [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
+}
+
+function StealthSettingsSection({
+	data,
+	setData,
+	submitting,
+}: {
+	data: SettingsData;
+	setData: React.Dispatch<React.SetStateAction<SettingsData>>;
+	submitting: boolean;
+}) {
+	const { t } = useLocale();
+	const toast = useToast();
+	const secretPath = String(data.panel_secret_path ?? "").trim().replace(/^\/+|\/+$/g, "");
+	const decoy = String(data.decoy_redirect_url ?? "");
+	const decoyChoice = DECOY_CHOICES.find((c) => c.url === decoy.trim())?.value ?? "custom";
+	const panelUrl = secretPath ? `${window.location.origin}/${secretPath}/` : "";
+
+	const copyUrl = async () => {
+		try {
+			await navigator.clipboard.writeText(panelUrl);
+			sfx.play("copy");
+			toast.push("success", t("copied"));
+		} catch {
+			toast.push("error", t("serverError"));
+		}
+	};
+
+	return (
+		<Frame>
+			<FrameHeader className="flex-row flex-wrap items-center justify-between gap-3">
+				<div>
+					<FrameTitle className="flex items-center gap-2">
+						<IconEyeOff size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("stealthTitle")}
+					</FrameTitle>
+					<FrameDescription>{t("stealthDesc")}</FrameDescription>
+				</div>
+				<CossBadge variant={secretPath ? "success" : "secondary"} className="rounded-full">
+					<span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+					{secretPath ? t("enabled") : t("disabled")}
+				</CossBadge>
+			</FrameHeader>
+			<FramePanel>
+				<div className="divide-y divide-border">
+					<div className="py-[12px]">
+						<FieldLabel htmlFor="panel-secret-path">{t("secretPath")}</FieldLabel>
+						<div className="flex items-center gap-[9px]">
+							<Input
+								id="panel-secret-path"
+								className="flex-1 tabular-nums"
+								dir="ltr"
+								value={String(data.panel_secret_path ?? "")}
+								placeholder="x7k2-panel-9f3a"
+								invalid={Boolean(secretPath) && !/^[A-Za-z0-9_-]{8,64}$/.test(secretPath)}
+								onChange={(e) => setData((p) => ({ ...p, panel_secret_path: e.target.value }))}
+							/>
+							<Button
+								type="button"
+								size="sm"
+								onClick={() => setData((p) => ({ ...p, panel_secret_path: randomSecretPath() }))}
+							>
+								<IconDice size={15} stroke={1.5} />
+								{t("secretPathGenerate")}
+							</Button>
+						</div>
+						<div className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">
+							{t("secretPathDesc")}
+						</div>
+					</div>
+					<SettingRow
+						title={
+							<span className="flex items-center gap-2">
+								<IconWorldWww size={16} stroke={1.5} className="shrink-0 text-icon" />
+								{t("panelUrlPreview")}
+							</span>
+						}
+						desc={secretPath ? undefined : t("secretPathOff")}
+					>
+						{secretPath ? (
+							<span className="flex items-center gap-[9px]">
+								<span dir="ltr" className="max-w-[270px] truncate font-mono text-[12.5px]">
+									{panelUrl}
+								</span>
+								<Button type="button" size="sm" title={t("copyPanelUrl")} aria-label={t("copyPanelUrl")} onClick={() => void copyUrl()}>
+									<IconCopy size={15} stroke={1.5} />
+									{t("copy")}
+								</Button>
+							</span>
+						) : (
+							<span dir="ltr" className="font-mono text-[12.5px] text-muted-foreground">
+								{window.location.origin}/
+							</span>
+						)}
+					</SettingRow>
+					<div className="py-[12px]">
+						<FieldLabel htmlFor="decoy-redirect-url">{t("decoyUrl")}</FieldLabel>
+						<div className="flex flex-wrap items-center gap-[9px]">
+							<Segmented
+								ariaLabel={t("decoyUrl")}
+								value={decoyChoice}
+								onChange={(choice) => {
+									const found = DECOY_CHOICES.find((c) => c.value === choice);
+									if (found) setData((p) => ({ ...p, decoy_redirect_url: found.url }));
+								}}
+								options={[
+									...DECOY_CHOICES.map((c) => ({ value: c.value as string, label: t(c.label) })),
+									{ value: "custom", label: t("decoyCustom") },
+								]}
+							/>
+							<Input
+								id="decoy-redirect-url"
+								className="min-w-[216px] flex-1 tabular-nums"
+								dir="ltr"
+								inputMode="url"
+								value={decoy}
+								placeholder="https://www.google.com"
+								onChange={(e) => setData((p) => ({ ...p, decoy_redirect_url: e.target.value }))}
+							/>
+						</div>
+						<div className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">
+							{t("decoyUrlDesc")}
+						</div>
+						<div className="mt-[9px] flex items-start gap-2 rounded-[9px] border border-border bg-muted/35 p-[12px] text-[12.5px] leading-[1.5]">
+							<IconAlertTriangle size={16} stroke={1.5} className="mt-[1px] shrink-0 text-icon" />
+							<span>{t("decoyNote")}</span>
+						</div>
+					</div>
+				</div>
+			</FramePanel>
+			<FrameFooter className="flex justify-end">
+				<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
+					{submitting ? t("loading") : t("save")}
+				</Button>
+			</FrameFooter>
+		</Frame>
+	);
+}
+
+function BotSettingsSection({
+	data,
+	setData,
+	submitting,
+}: {
+	data: SettingsData;
+	setData: React.Dispatch<React.SetStateAction<SettingsData>>;
+	submitting: boolean;
+}) {
+	const { t, lang } = useLocale();
+	const [status, setStatus] = useState<BotStatus | null>(null);
+	const [statusState, setStatusState] = useState<"loading" | "error" | "ready">("loading");
+	const whitelist = Array.isArray(data.ip_whitelist)
+		? data.ip_whitelist.filter((item): item is string => typeof item === "string")
+		: [];
+
+	const loadStatus = useCallback(async () => {
+		setStatusState("loading");
+		try {
+			setStatus(await api.botStatus());
+			setStatusState("ready");
+		} catch {
+			setStatusState("error");
+		}
+	}, []);
+	useEffect(() => {
+		void loadStatus();
+	}, [loadStatus]);
+
+	const ranges = status?.good_bot_ranges;
+	const rangesTotal = ranges ? ranges.google + ranges.bing + ranges.cloudflare : 0;
+
+	return (
+		<Frame>
+			<FrameHeader className="flex-row flex-wrap items-center justify-between gap-3">
+				<div>
+					<FrameTitle className="flex items-center gap-2">
+						<IconRobot size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("botProtection")}
+					</FrameTitle>
+					<FrameDescription>{t("botProtectionDesc")}</FrameDescription>
+				</div>
+				<CossBadge variant={data.bot_protection_enabled ? "success" : "secondary"} className="rounded-full">
+					<span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+					{data.bot_protection_enabled ? t("enabled") : t("disabled")}
+				</CossBadge>
+			</FrameHeader>
+			<FramePanel>
+				<div className="divide-y divide-border">
+					<SettingRow
+						title={
+							<span className="flex items-center gap-2">
+								<IconRobot size={16} stroke={1.5} className="shrink-0 text-icon" />
+								{t("botEnabled")}
+							</span>
+						}
+						desc={t("botEnabledDesc")}
+					>
+						<Switch
+							checked={Boolean(data.bot_protection_enabled)}
+							onChange={(checked) => setData((prev) => ({ ...prev, bot_protection_enabled: checked }))}
+						/>
+					</SettingRow>
+					<SettingRow
+						title={
+							<span className="flex items-center gap-2">
+								<IconFingerprint size={16} stroke={1.5} className="shrink-0 text-icon" />
+								{t("botDifficulty")}
+							</span>
+						}
+						desc={t("botDifficultyDesc")}
+					>
+						<Segmented
+							ariaLabel={t("botDifficulty")}
+							value={data.bot_challenge_difficulty === "hard" ? "hard" : "standard"}
+							onChange={(value) => setData((prev) => ({ ...prev, bot_challenge_difficulty: value }))}
+							options={[
+								{ value: "standard", label: t("botDifficultyStandard") },
+								{ value: "hard", label: t("botDifficultyHard") },
+							]}
+						/>
+					</SettingRow>
+					<div className="py-[12px]">
+						<div className="flex items-center gap-2 text-[13.5px] font-medium">
+							<IconCheck size={16} stroke={1.5} className="shrink-0 text-icon" />
+							{t("ipWhitelist")}
+						</div>
+						<div className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">
+							{t("ipWhitelistDesc")}
+						</div>
+						<div className="mt-[9px] space-y-[9px]">
+							{whitelist.map((entry, index) => (
+								<div key={index} className="flex items-center gap-[9px]">
+									<Input
+										className="flex-1 tabular-nums"
+										dir="ltr"
+										value={entry}
+										placeholder="203.0.113.10/32"
+										invalid={Boolean(entry.trim()) && !validIpOrCidr(entry)}
+										onChange={(event) =>
+											setData((prev) => ({
+												...prev,
+												ip_whitelist: whitelist.map((item, i) =>
+													i === index ? event.target.value : item,
+												),
+											}))
+										}
+										aria-label={`${t("ipWhitelist")} ${index + 1}`}
+									/>
+									<Button
+										type="button"
+										variant="ghost-danger"
+										iconOnly
+										title={t("ipWhitelistRemove")}
+										aria-label={t("ipWhitelistRemove")}
+										onClick={() =>
+											setData((prev) => ({
+												...prev,
+												ip_whitelist: whitelist.filter((_, i) => i !== index),
+											}))
+										}
+									>
+										<IconTrash size={16} stroke={1.5} />
+									</Button>
+								</div>
+							))}
+							<Button
+								type="button"
+								size="sm"
+								onClick={() => setData((prev) => ({ ...prev, ip_whitelist: [...whitelist, ""] }))}
+							>
+								<IconPlus size={15} stroke={1.5} />
+								{t("ipWhitelistAdd")}
+							</Button>
+						</div>
+					</div>
+				</div>
+
+				<div className="mt-[18px] rounded-[9px] border border-border bg-muted/35 p-[12px]">
+					<div className="flex flex-wrap items-center justify-between gap-3">
+						<div className="flex items-center gap-2 text-[13.5px] font-semibold">
+							<IconActivity size={16} stroke={1.5} className="shrink-0 text-icon" />
+							{t("botStatus")}
+						</div>
+						<Button type="button" size="sm" onClick={() => void loadStatus()}>
+							<IconRefresh size={15} stroke={1.5} className={statusState === "loading" ? "animate-spin" : undefined} />
+							{t("ddosRefresh")}
+						</Button>
+					</div>
+					{statusState === "loading" ? (
+						<div className="py-[12px] text-[13px] text-muted-foreground">{t("loading")}</div>
+					) : statusState === "error" || !status ? (
+						<div className="py-[12px] text-[13px] text-muted-foreground">{t("botStatusUnavailable")}</div>
+					) : (
+						<div className="mt-[12px] space-y-[12px]">
+							<div className="grid grid-cols-1 gap-[9px] sm:grid-cols-3">
+								{(
+									[
+										["botChallenged24h", status.counters?.challenged_24h ?? 0],
+										["botPassed24h", status.counters?.passed_24h ?? 0],
+										["botFailed24h", status.counters?.failed_24h ?? 0],
+									] as const
+								).map(([label, value]) => (
+									<div key={label} className="rounded-[9px] border border-border bg-card px-[12px] py-[9px]">
+										<div className="text-[11.5px] text-muted-foreground">{t(label)}</div>
+										<div className="mt-[3px] text-[18px] font-semibold tabular-nums" dir="ltr">
+											{value}
+										</div>
+									</div>
+								))}
+							</div>
+							<div className="divide-y divide-border rounded-[9px] border border-border bg-card px-[12px]">
+								<SettingRow
+									title={
+										<span className="flex items-center gap-2">
+											<IconNetwork size={16} stroke={1.5} className="shrink-0 text-icon" />
+											{t("botAsnDb")}
+										</span>
+									}
+								>
+									<CossBadge variant={status.asn_db_loaded ? "success" : "warning"} className="rounded-full">
+										<span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+										{status.asn_db_loaded ? t("botAsnLoaded") : t("botAsnMissing")}
+									</CossBadge>
+								</SettingRow>
+								<SettingRow
+									title={
+										<span className="flex items-center gap-2">
+											<IconCheck size={16} stroke={1.5} className="shrink-0 text-icon" />
+											{t("botGoodRanges")}
+										</span>
+									}
+									desc={
+										ranges?.updated_at
+											? `${t("botRangesUpdated")}: ${formatDdosTime(ranges.updated_at, lang)}`
+											: undefined
+									}
+								>
+									<span dir="ltr" className="font-mono text-[12.5px] tabular-nums">
+										Google {ranges?.google ?? 0} · Bing {ranges?.bing ?? 0} · Cloudflare{" "}
+										{ranges?.cloudflare ?? 0} ({rangesTotal})
+									</span>
+								</SettingRow>
+							</div>
+						</div>
+					)}
+				</div>
+			</FramePanel>
+			<FrameFooter className="flex justify-end">
+				<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
+					{submitting ? t("loading") : t("save")}
+				</Button>
+			</FrameFooter>
+		</Frame>
+	);
+}
+
+
 export function SettingsPage() {
 	const { t, lang, setLang } = useLocale();
 	const toast = useToast();
@@ -1514,11 +1883,15 @@ export function SettingsPage() {
 	const [serverError, setServerError] = useState("");
 	const [submitting, setSubmitting] = useState(false);
 	const [me, setMe] = useState<User | null>(null);
+	const [savedSecretPath, setSavedSecretPath] = useState("");
+	const [confirmSecretPath, setConfirmSecretPath] = useState(false);
 	const [stepUp, setStepUp] = useState<StepUpStatus | null>(null);
 	const load = useCallback(async () => {
 		setState("loading");
 		try {
-			setData(normalizeDdosSettings(await api.settings()));
+			const loaded = normalizeDdosSettings(await api.settings());
+			setData(loaded);
+			setSavedSecretPath(String(loaded.panel_secret_path ?? ""));
 			setState("ready");
 		} catch {
 			setState("error");
@@ -1530,8 +1903,13 @@ export function SettingsPage() {
 	useEffect(() => {
 		load();
 	}, [load]);
-	const submit = async (e: React.FormEvent) => {
-		e.preventDefault();
+	const submit = async (e?: React.FormEvent, secretPathConfirmed = false) => {
+		e?.preventDefault();
+		const nextSecretPath = String(data.panel_secret_path ?? "").trim().replace(/^\/+|\/+$/g, "");
+		if (!secretPathConfirmed && nextSecretPath && nextSecretPath !== savedSecretPath) {
+			setConfirmSecretPath(true);
+			return;
+		}
 		const validationError = validateDdosSettings(data, t);
 		if (validationError) {
 			setServerError(validationError);
@@ -1542,7 +1920,9 @@ export function SettingsPage() {
 		setSubmitting(true);
 		setServerError("");
 		try {
-			setData(normalizeDdosSettings(await api.updateSettings(payload)));
+			const saved = normalizeDdosSettings(await api.updateSettings(payload));
+			setData(saved);
+			setSavedSecretPath(String(saved.panel_secret_path ?? ""));
 			toast.push("success", t("saved"));
 		} catch {
 			setServerError(t("serverError"));
@@ -1786,6 +2166,8 @@ export function SettingsPage() {
 								</Button>
 							</FrameFooter>
 						</Frame>
+						<StealthSettingsSection data={data} setData={setData} submitting={submitting} />
+						<BotSettingsSection data={data} setData={setData} submitting={submitting} />
 						<DdosSettingsSection data={data} setData={setData} submitting={submitting} />
 					</form>
 					{/* Local preferences: kept outside the server-backed form
@@ -1807,6 +2189,20 @@ export function SettingsPage() {
 					<PanelDomainSection />
 				</div>
 			</div>
+			{confirmSecretPath && (
+				<ConfirmDialog
+					open
+					onCancel={() => setConfirmSecretPath(false)}
+					onConfirm={() => {
+						setConfirmSecretPath(false);
+						void submit(undefined, true);
+					}}
+					title={t("secretPathWarnTitle")}
+					body={t("secretPathWarnBody")}
+					confirmLabel={t("secretPathWarnConfirm")}
+					cancelLabel={t("cancel")}
+				/>
+			)}
 		</div>
 	);
 }

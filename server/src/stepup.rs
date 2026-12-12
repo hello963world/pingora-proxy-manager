@@ -117,6 +117,7 @@ pub fn is_gated_route(method: &Method, path: &str) -> bool {
         ("POST", ["api", "checklists", _, "apply"]) => true,
         ("POST", ["api", "ddos", "unban"]) => true,
         ("POST", ["api", "geoip", "update"]) => true,
+        ("POST", ["api", "bot", "update"]) => true,
         // Cloudflare credential + destructive cache / Origin CA ops.
         ("PUT" | "DELETE", ["api", "cloudflare", "token"]) => true,
         ("POST", ["api", "cloudflare", "zones", _, "purge"]) => true,
@@ -198,6 +199,7 @@ mod tests {
             ("POST", "/api/checklists/security/apply"),
             ("POST", "/api/ddos/unban"),
             ("POST", "/api/geoip/update"),
+            ("POST", "/api/bot/update"),
         ];
         for (m, p) in gated {
             assert!(
@@ -220,6 +222,7 @@ mod tests {
             ("POST", "/api/auth/step-up"),
             ("GET", "/api/auth/step-up"),
             ("GET", "/api/checklists"),
+            ("GET", "/api/bot/status"),
             ("GET", "/api/checklists/security"),
             ("POST", "/api/ai/chat"),
             ("DELETE", "/api/ai/conversations/3"),

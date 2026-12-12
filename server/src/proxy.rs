@@ -159,6 +159,13 @@ async fn respond_text(
     Ok(true)
 }
 
+fn header_str(session: &Session, name: &str) -> Option<String> {
+    session
+        .get_header(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
 fn accept_language(session: &Session) -> Option<String> {
     session
         .get_header(http::header::ACCEPT_LANGUAGE)
@@ -950,6 +957,70 @@ impl ProxyHttp for ManagerProxy {
             }
         };
         ctx.error_pages = entry.error_pages;
+        let panel_managed = snap.panel_proxy_host_id == Some(entry.id);
+        let stealth_cfg = crate::stealth::current_config();
+
+        // Panel stealth decoy (Wave L, stealth.rs): with a secret
+        // path set, everything on the panel domain outside it —
+        // root included — 302s to the decoy (default Google).
+        // ACME HTTP-01 was already answered above and is never
+        // decoyed. Other hosts are unaffected.
+        if panel_managed
+            && !stealth_cfg.secret_path.is_empty()
+            && crate::stealth::strip_secret_prefix(&path, &stealth_cfg.secret_path).is_none()
+        {
+            return respond(
+                session,
+                StatusCode::FOUND,
+                &[("Location", stealth_cfg.decoy_redirect_url.clone())],
+            )
+            .await;
+        }
+
+        // Bot-challenge verification endpoint (Wave L): intercepted
+        // before upstream routing on protected hosts; on the panel
+        // host it lives under the secret prefix when one is set.
+        if stealth_cfg.bot_enabled
+            && crate::stealth::is_verify_path(&path, &stealth_cfg.secret_path, panel_managed)
+        {
+            if session.req_header().method != http::Method::POST {
+                return respond(session, StatusCode::METHOD_NOT_ALLOWED, &[]).await;
+            }
+            let mut body = Vec::new();
+            while let Ok(Some(chunk)) = session.read_request_body().await {
+                body.extend_from_slice(&chunk);
+                if body.len() > 64 * 1024 {
+                    break;
+                }
+            }
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::json!({}));
+            let peer = client_ip(session).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+            let ip = crate::stealth::effective_client_ip(
+                peer,
+                header_str(session, "x-forwarded-for").as_deref(),
+                header_str(session, "cf-connecting-ip").as_deref(),
+            );
+            let outcome = crate::stealth::verify_challenge(ip, &parsed, self.tls);
+            let status = StatusCode::from_u16(outcome.status)
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let text = outcome.body.to_string();
+            let mut resp = ResponseHeader::build(status, Some(3))?;
+            resp.insert_header("Content-Type", "application/json")?;
+            resp.insert_header("Content-Length", text.len().to_string())?;
+            resp.insert_header("Cache-Control", "no-store")?;
+            if let Some(cookie) = &outcome.set_cookie {
+                resp.insert_header("Set-Cookie", cookie.clone())?;
+            }
+            session.write_response_header(Box::new(resp), false).await?;
+            session
+                .write_response_body(
+                    Some(bytes::Bytes::copy_from_slice(text.as_bytes())),
+                    true,
+                )
+                .await?;
+            return Ok(true);
+        }
 
         // DDoS protection (Wave I, ddos.rs): per-IP/per-host rate
         // limits, connection cap, violation ladder to bans. Runs
@@ -994,6 +1065,58 @@ impl ProxyHttp for ManagerProxy {
         // to HTTPS; other hosts are proxied in the clear.
         if !self.tls && (entry.ssl_forced || entry.certificate_id.is_some()) {
             return redirect_to_https(session, &host).await;
+        }
+
+        // Bot gate (Wave L, stealth.rs): datacenter/automation
+        // visitors on the panel host (always) or bot_protection
+        // hosts solve a PoW (+puzzle on hard) challenge; whitelist,
+        // pass cookie and verified good bots skip it. Runs after
+        // the SSL redirect so the pass cookie is minted over HTTPS.
+        if stealth_cfg.bot_enabled && (panel_managed || entry.bot_protection) {
+            let peer = client_ip(session).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+            let ua = header_str(session, "user-agent");
+            let cookie = header_str(session, "cookie");
+            let xff = header_str(session, "x-forwarded-for");
+            let cf_ip = header_str(session, "cf-connecting-ip");
+            let accept = header_str(session, "accept");
+            let lang = accept_language(session);
+            let action = crate::stealth::gate(&crate::stealth::GateInput {
+                peer_ip: peer,
+                x_forwarded_for: xff.as_deref(),
+                cf_connecting_ip: cf_ip.as_deref(),
+                user_agent: ua.as_deref(),
+                cookie_header: cookie.as_deref(),
+                method: session.req_header().method.as_str(),
+                uri: &uri,
+                path: &path,
+                accept: accept.as_deref(),
+                accept_language: lang.as_deref(),
+                panel_managed,
+                host_bot_protection: entry.bot_protection,
+            });
+            match action {
+                crate::stealth::GateAction::Pass => {}
+                crate::stealth::GateAction::ForbiddenJson => {
+                    return respond_text(
+                        session,
+                        StatusCode::FORBIDDEN,
+                        "application/json",
+                        "{\"error\":\"bot_challenge_required\"}",
+                    )
+                    .await;
+                }
+                crate::stealth::GateAction::Challenge(page) => {
+                    let mut resp = ResponseHeader::build(StatusCode::OK, Some(3))?;
+                    resp.insert_header("Content-Type", "text/html; charset=utf-8")?;
+                    resp.insert_header("Content-Length", page.len().to_string())?;
+                    resp.insert_header("Cache-Control", "no-store")?;
+                    session.write_response_header(Box::new(resp), false).await?;
+                    session
+                        .write_response_body(Some(bytes::Bytes::from(page)), true)
+                        .await?;
+                    return Ok(true);
+                }
+            }
         }
 
         if entry.block_exploits && is_exploit_uri(&uri) {
@@ -1498,6 +1621,7 @@ mod tests {
             geo_rules: Vec::new(),
             ddos_protection: true,
             ddos_rate_per_minute: None,
+                bot_protection: false,
             enabled: true,
             created_at: 0,
             updated_at: 0,

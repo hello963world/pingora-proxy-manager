@@ -1,5 +1,15 @@
 const TOKEN_KEY = "ppm_token";
 
+/* Secret panel path (Wave L): when active, the backend serves the SPA
+   under /<secret>/ and injects window.__PPM_BASE__="/<secret>" into
+   index.html. Every API call and public-asset URL must carry that
+   prefix; with no secret path PPM_BASE is "" and URLs are unchanged. */
+export const PPM_BASE: string =
+	(typeof window !== "undefined" &&
+		(window as unknown as { __PPM_BASE__?: string }).__PPM_BASE__) ||
+	"";
+export const assetUrl = (path: string) => `${PPM_BASE}${path}`;
+
 export const getToken = () => localStorage.getItem(TOKEN_KEY);
 export const setToken = (t: string | null) => {
 	const prev = getToken();
@@ -74,7 +84,7 @@ async function requestOnce<T>(path: string, options: RequestInit = {}): Promise<
 	if (token) headers.Authorization = `Bearer ${token}`;
 	let res: Response;
 	try {
-		res = await fetch(`/api${path}`, { ...options, headers });
+		res = await fetch(`${PPM_BASE}/api${path}`, { ...options, headers });
 	} catch {
 		throw new ApiError(0, "network");
 	}
@@ -96,7 +106,7 @@ async function requestOnce<T>(path: string, options: RequestInit = {}): Promise<
 			`HTTP ${res.status}`;
 		if (res.status === 401 && !path.startsWith("/auth/login")) {
 			setToken(null);
-			if (location.pathname !== "/login") location.assign("/login");
+			if (location.pathname !== `${PPM_BASE}/login`) location.assign(`${PPM_BASE}/login`);
 		}
 		throw new ApiError(res.status, msg, data);
 	}
@@ -506,6 +516,7 @@ export const api = {
 	geoipStatus: () => request<GeoIpStatus>("/geoip/status"),
 	geoipUpdate: () => request<GeoIpStatus>("/geoip/update", { method: "POST" }),
 	ddosStatus: () => request<DdosStatus>("/ddos/status"),
+	botStatus: () => request<BotStatus>("/bot/status"),
 	ddosUnban: (ip: string) =>
 		request<{ ok: boolean }>("/ddos/unban", { method: "POST", body: JSON.stringify({ ip }) }),
 	stepUpStatus: () => request<StepUpStatus>("/auth/step-up"),
@@ -806,6 +817,23 @@ export interface DdosStatus {
 	counters: {
 		rate_limited_1h: number;
 		banned_1h: number;
+	};
+}
+
+export interface BotStatus {
+	enabled: boolean;
+	asn_db_loaded: boolean;
+	good_bot_ranges: {
+		google: number;
+		bing: number;
+		cloudflare: number;
+		/** Unix seconds or ISO string; null until ranges first load. */
+		updated_at: number | string | null;
+	};
+	counters: {
+		challenged_24h: number;
+		passed_24h: number;
+		failed_24h: number;
 	};
 }
 

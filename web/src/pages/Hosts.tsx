@@ -623,6 +623,7 @@ export function ProxyHostsPage() {
 		{ key: "block_exploits", label: "blockExploits", type: "checkbox", help: "blockExploitsDesc", half: true },
 		{ key: "websocket_support", label: "websocket", type: "checkbox", help: "websocketDesc", half: true },
 		{ key: "error_pages", label: "errorPages", type: "checkbox", help: "errorPagesDesc", half: true },
+		{ key: "bot_protection", label: "hostBotProtection", type: "checkbox", help: "hostBotProtectionDesc", half: true },
 		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc", half: true },
 		{
 			key: "access_list_id",
@@ -725,6 +726,7 @@ export function ProxyHostsPage() {
 				block_exploits: true,
 				websocket_support: false,
 				error_pages: true,
+				bot_protection: false,
 				access_list_id: null,
 				locations: [],
 				advanced_config: "",

@@ -132,6 +132,12 @@ pub struct ProxyHost {
     /// host. None/0 = global value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ddos_rate_per_minute: Option<u32>,
+    /// Bot challenge for datacenter/automation visitors on this
+    /// host (Wave L, see stealth.rs). Default off; the
+    /// panel-managed host is gated whenever bot protection is
+    /// enabled globally, regardless of this flag.
+    #[serde(default)]
+    pub bot_protection: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
