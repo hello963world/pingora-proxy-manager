@@ -1,0 +1,24 @@
+<h1>GeoDNS and Geo Routing</h1>
+<p>Geo routing sends visitors to different upstreams based on their country — at the proxy layer, in the same request, without DNS tricks. Each proxy host can carry geo rules: a set of countries and the upstream those visitors go to. Everyone else follows the host's normal destination or load-balancer pool.</p>
+
+<h2>How Selection Works</h2>
+<p>For every request the data plane picks the upstream in this order:</p>
+<ol>
+<li>A matching custom location (longest path prefix)</li>
+<li>A geo rule matching the client IP's country</li>
+<li>The load-balancer pool, if the host has one</li>
+<li>The host's main forward destination</li>
+</ol>
+<p>The SSRF guard and health/failover logic apply to every candidate; a blocked or unreachable candidate falls through to the next healthy alternative instead of failing the request.</p>
+
+<h2>The GeoDNS Page</h2>
+<p>The GeoDNS page (Hosts group in the sidebar) is the overview: summary counts, the GeoIP database status with a manual update button, a table of every host's geo rules with country chips and targets, and the hosts without rules with a deep link that opens their editor. Rules themselves are edited in the proxy host form's Geo Routing frame: country multi-select with search (names in your language), target host and port per rule.</p>
+
+<h2>GeoIP Database</h2>
+<p>Country lookup uses the DB-IP country-lite database. It downloads itself on first boot, refreshes when older than 32 days, and is memory-mapped so only touched pages use RAM. If the download fails, geo rules are simply inert — boot and proxying never block on it. Status and manual refresh: <code dir="ltr">GET /api/geoip/status</code>, <code dir="ltr">POST /api/geoip/update</code> (admin; step-up gated). Attribution: IP geolocation by DB-IP, CC BY.</p>
+<div class="callout">
+<p>Behind Cloudflare's CDN, the client IP the data plane sees is the Cloudflare edge unless the real visitor IP is forwarded and trusted; test geo rules with direct traffic or check the request log's client IP column first.</p>
+</div>
+
+<h2>Example</h2>
+<p>Visitors from DE, AT, and CH should land on the Frankfurt origin while everyone else uses the default: add one geo rule with those three countries targeting <code dir="ltr">fra-origin.example.net:8080</code>. The hosts table then shows a globe badge with the rule count, and the GeoDNS page lists the rule with its country chips.</p>

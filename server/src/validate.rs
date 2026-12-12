@@ -1,7 +1,7 @@
 //! Strict input validation. The admin panel is network-root equivalent
 //! (SSRF surface), so every value that can reach the data plane is checked.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 pub type VResult = Result<(), String>;
 
@@ -61,30 +61,96 @@ pub fn forward_host(raw: &str) -> VResult {
     domain_name(host)
 }
 
+/// IPv4 leg of the SSRF guard: every non-globally-routable range.
+fn ipv4_is_blocked(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback() // 127.0.0.0/8
+        || v4.is_private() // RFC1918
+        || v4.is_link_local() // 169.254.0.0/16 (incl. cloud metadata)
+        || v4.is_unspecified() // 0.0.0.0
+        || v4.is_multicast() // 224.0.0.0/4
+        || v4.is_broadcast() // 255.255.255.255
+        // 0.0.0.0/8 — "this network" (RFC 791); 0.x can reach localhost
+        // on several stacks.
+        || o[0] == 0
+        // 100.64.0.0/10 — CGNAT shared address space (RFC 6598).
+        || (o[0] == 100 && (o[1] & 0xC0) == 0x40)
+        // 192.0.0.0/24 — IETF protocol assignments (RFC 6890).
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // 198.18.0.0/15 — benchmarking (RFC 2544).
+        || (o[0] == 198 && (o[1] & 0xFE) == 18)
+        // 240.0.0.0/4 — reserved for future use (RFC 1112).
+        || (o[0] & 0xF0) == 240
+        // Documentation ranges (RFC 5737): TEST-NET-1/2/3.
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+}
+
+/// Unwrap an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`, either spelling)
+/// to the IPv4 address it carries. Other addresses pass through unchanged.
+pub fn normalize_mapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => ip,
+        },
+        IpAddr::V4(_) => ip,
+    }
+}
+
 /// SSRF guard: is this IP in a range the data plane must never connect to
 /// unless the operator explicitly opted in (`allow_private_upstreams`)?
 /// Covers loopback, RFC1918 private, link-local (including the cloud
 /// metadata address 169.254.169.254), CGNAT shared space, IPv6 ULA and
-/// link-local, and the unspecified addresses.
+/// link-local, the unspecified addresses, and the reserved/documentation/
+/// transition ranges. IPv4-mapped and IPv4-compatible IPv6 forms are
+/// unwrapped and judged by the embedded IPv4 address, so `::ffff:127.0.0.1`
+/// (or its hex spelling `::ffff:7f00:1`) cannot smuggle a private target
+/// past the IPv4 checks.
 pub fn ip_is_blocked(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                // 100.64.0.0/10 — CGNAT shared address space (RFC 6598).
-                || (o[0] == 100 && (o[1] & 0xC0) == 0x40)
-        }
+        IpAddr::V4(v4) => ipv4_is_blocked(v4),
         IpAddr::V6(v6) => {
+            // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible, incl.
+            // ::1 and ::): judge the embedded IPv4 address.
+            if let Some(v4) = v6.to_ipv4() {
+                return ipv4_is_blocked(v4);
+            }
             let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast() // ff00::/8
                 // fe80::/10 — link-local.
                 || (seg[0] & 0xFFC0) == 0xFE80
                 // fc00::/7 — unique local.
                 || (seg[0] & 0xFE00) == 0xFC00
+                // 2001:db8::/32 — documentation (RFC 3849).
+                || (seg[0] == 0x2001 && seg[1] == 0x0DB8)
+                // 2001::/32 — Teredo (RFC 4380): embeds an IPv4 endpoint
+                // behind obfuscation; block the whole range.
+                || (seg[0] == 0x2001 && seg[1] == 0x0000)
+                // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and
+                // local-use 64:ff9b:1::/48 (RFC 8215): the embedded IPv4
+                // is translated by a NAT64 gateway, so the whole range is
+                // blocked rather than trusting the embedded address.
+                || (seg[0] == 0x0064
+                    && seg[1] == 0xFF9B
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0
+                    && seg[5] == 0)
+                || (seg[0] == 0x0064 && seg[1] == 0xFF9B && seg[2] == 0x0001)
+                // 6to4 2002::/16 (RFC 3056): the relay IPv4 sits in bits
+                // 16..48; block when that embedded address is itself
+                // private/reserved, allow a public one.
+                || (seg[0] == 0x2002
+                    && ipv4_is_blocked(Ipv4Addr::new(
+                        (seg[1] >> 8) as u8,
+                        (seg[1] & 0xFF) as u8,
+                        (seg[2] >> 8) as u8,
+                        (seg[2] & 0xFF) as u8,
+                    )))
         }
     }
 }
@@ -166,6 +232,8 @@ pub fn ip_or_cidr(raw: &str) -> VResult {
 }
 
 /// Does `ip` fall inside the IP-or-CIDR rule `rule`?
+/// IPv4-mapped IPv6 forms are unwrapped on both sides, so a client seen as
+/// `::ffff:10.1.2.3` matches the IPv4 rule `10.0.0.0/8` (and vice versa).
 pub fn ip_matches(rule: &str, ip: IpAddr) -> bool {
     if rule.trim() == "all" {
         return true;
@@ -178,6 +246,24 @@ pub fn ip_matches(rule: &str, ip: IpAddr) -> bool {
         Ok(v) => v,
         Err(_) => return false,
     };
+    if ip_matches_raw(net, prefix, ip) {
+        return true;
+    }
+    // Retry with mapped forms unwrapped: a mapped rule prefix counts the
+    // 96 mapped bits (e.g. ::ffff:10.0.0.0/104 is 10.0.0.0/8).
+    let net_unwrapped = normalize_mapped(net);
+    let ip_unwrapped = normalize_mapped(ip);
+    if net_unwrapped == net && ip_unwrapped == ip {
+        return false;
+    }
+    let prefix_unwrapped = match (net, net_unwrapped, prefix) {
+        (IpAddr::V6(_), IpAddr::V4(_), Some(p)) => Some(p.saturating_sub(96)),
+        _ => prefix,
+    };
+    ip_matches_raw(net_unwrapped, prefix_unwrapped, ip_unwrapped)
+}
+
+fn ip_matches_raw(net: IpAddr, prefix: Option<u32>, ip: IpAddr) -> bool {
     match (net, ip) {
         (IpAddr::V4(n), IpAddr::V4(i)) => {
             let bits = prefix.unwrap_or(32).min(32);
@@ -212,9 +298,23 @@ pub fn email(raw: &str) -> VResult {
 }
 
 pub fn password(raw: &str) -> VResult {
-    // 9 = minimum length, per the owner's 3-6-9 design numbers.
-    if raw.chars().count() < 9 {
-        return Err(err("password: at least 9 characters"));
+    // bcrypt silently truncates past 72 bytes, so a longer password would
+    // not mean what the user typed; reject it instead of truncating.
+    if raw.len() > 72 {
+        return Err(err("password: at most 72 bytes (bcrypt limit)"));
+    }
+    if raw.chars().count() < 10 {
+        return Err(err("password: at least 10 characters"));
+    }
+    // A single repeated character ("aaaaaaaaaa") has near-zero entropy
+    // regardless of length.
+    let mut chars = raw.chars();
+    if let Some(first) = chars.next() {
+        if chars.all(|c| c == first) {
+            return Err(err(
+                "password: must not be a single repeated character",
+            ));
+        }
     }
     Ok(())
 }
@@ -273,6 +373,29 @@ mod tests {
     }
 
     #[test]
+    fn cidr_matching_mapped_ipv6() {
+        // Mapped client against IPv4 rules (dotted and hex spellings).
+        let mapped: IpAddr = "::ffff:10.9.1.1".parse().unwrap();
+        let mapped_hex: IpAddr = "::ffff:a09:101".parse().unwrap();
+        assert_eq!(mapped, mapped_hex);
+        assert!(ip_matches("10.0.0.0/8", mapped));
+        assert!(ip_matches("10.9.0.0/16", mapped));
+        assert!(ip_matches("10.9.1.1", mapped));
+        assert!(!ip_matches("192.168.0.0/16", mapped));
+        assert!(ip_matches("all", mapped));
+        // IPv4 client against a mapped rule; /104 counts the mapped bits.
+        let v4: IpAddr = "10.9.1.1".parse().unwrap();
+        assert!(ip_matches("::ffff:10.0.0.0/104", v4));
+        assert!(ip_matches("::ffff:10.9.1.1", v4));
+        assert!(!ip_matches("::ffff:192.168.0.0/112", v4));
+        // Mapped client against a mapped-prefix rule.
+        assert!(ip_matches("::ffff:0:0/96", mapped));
+        // A genuine IPv6 client still does not match IPv4 rules.
+        let v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        assert!(!ip_matches("10.0.0.0/8", v6));
+    }
+
+    #[test]
     fn forward_hosts() {
         assert!(forward_host("127.0.0.1").is_ok());
         assert!(forward_host("backend.internal.example.com").is_ok());
@@ -291,19 +414,144 @@ mod tests {
             "169.254.169.254",
             "169.254.0.1",
             "100.64.0.1",
+            "100.127.255.255",
             "0.0.0.0",
+            // 0.0.0.0/8
+            "0.0.0.1",
+            "0.1.2.3",
+            // 192.0.0.0/24 protocol assignments
+            "192.0.0.0",
+            "192.0.0.170",
+            // 198.18.0.0/15 benchmarking (both halves)
+            "198.18.0.1",
+            "198.19.255.1",
+            // 240.0.0.0/4 reserved + broadcast + multicast
+            "240.0.0.1",
+            "255.255.255.254",
+            "255.255.255.255",
+            "224.0.0.1",
+            "239.1.2.3",
+            // Documentation TEST-NET-1/2/3
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
             "::1",
             "fe80::1",
+            "febf::1",
             "fd00::1",
+            "fc00::1",
             "::",
+            "ff02::1",
+            // 2001:db8::/32 documentation
+            "2001:db8::1",
+            "2001:db8:ffff::1",
         ] {
             let ip: IpAddr = s.parse().unwrap();
             assert!(ip_is_blocked(ip), "{s} must be blocked");
         }
-        for s in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+        for s in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            // Just outside the blocked ranges above.
+            "100.128.0.1",
+            "192.0.1.1",
+            "198.20.0.1",
+            "223.255.255.1",
+            "2001:db9::1",
+        ] {
             let ip: IpAddr = s.parse().unwrap();
             assert!(!ip_is_blocked(ip), "{s} must be allowed");
         }
+    }
+
+    #[test]
+    fn ssrf_mapped_and_compatible_ipv6() {
+        for s in [
+            // IPv4-mapped, dotted spelling
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:192.168.1.1",
+            "::ffff:0.0.0.1",
+            "::ffff:100.64.0.1",
+            // IPv4-mapped, hex spelling (a9fe:a9fe = 169.254.169.254)
+            "::ffff:a9fe:a9fe",
+            "::ffff:7f00:1",
+            "::ffff:c0a8:101",
+            // IPv4-compatible
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "::a9fe:a9fe",
+        ] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(ip_is_blocked(ip), "{s} must be blocked");
+        }
+        for s in ["::ffff:8.8.8.8", "::ffff:808:808", "::8.8.8.8"] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!ip_is_blocked(ip), "{s} must be allowed");
+        }
+    }
+
+    #[test]
+    fn ssrf_transition_ranges() {
+        for s in [
+            // NAT64 well-known 64:ff9b::/96 — whole range, even with a
+            // public embedded address.
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::8.8.8.8",
+            // NAT64 local-use 64:ff9b:1::/48
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1:2:3:4:5:6",
+            // Teredo 2001::/32
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            // 6to4 2002::/16 with private/reserved embedded IPv4
+            "2002:0a00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:7f00:0001::1",
+            "2002:c0a8:0101::1",
+            "2002:0000:0001::1",
+        ] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(ip_is_blocked(ip), "{s} must be blocked");
+        }
+        for s in [
+            // 6to4 with a public embedded IPv4 passes.
+            "2002:0808:0808::1",
+            "2002:0101:0101::1",
+            // Neighbours of Teredo/documentation stay public.
+            "2001:1::1",
+            "2003::1",
+        ] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!ip_is_blocked(ip), "{s} must be allowed");
+        }
+    }
+
+    #[test]
+    fn password_policy() {
+        assert!(password("correct horse").is_ok());
+        assert!(password("1234567890").is_ok());
+        // Minimum is 10 characters now (9 used to pass).
+        assert!(password("123456789").is_err());
+        assert!(password("short").is_err());
+        assert!(password("").is_err());
+        // Single repeated character, any length.
+        assert!(password("aaaaaaaaaa").is_err());
+        assert!(password("aaaaaaaaaaaaaaaaaaaa").is_err());
+        // 72-byte bcrypt ceiling: 72 passes, 73 is rejected, and the
+        // limit counts bytes, not characters.
+        assert!(password(&"a".repeat(71)).is_err()); // repeated char
+        assert!(password(&format!("{}b", "a".repeat(71))).is_ok());
+        assert!(password(&format!("{}b", "a".repeat(72))).is_err());
+        assert!(password(&"é".repeat(36)).is_err()); // 72 bytes, repeated
+        assert!(password(&format!("{}x", "é".repeat(35))).is_ok()); // 71 bytes
+        assert!(password(&format!("{}x", "é".repeat(36))).is_err()); // 73 bytes
+        // Error messages name the rule.
+        assert!(password("123456789").unwrap_err().contains("10"));
+        assert!(password(&"x".repeat(73)).unwrap_err().contains("72"));
     }
 
     #[test]
@@ -313,6 +561,9 @@ mod tests {
         assert!(forward_target_error("127.0.0.1", false).is_some());
         assert!(forward_target_error("10.1.2.3", false).is_some());
         assert!(forward_target_error("::1", false).is_some());
+        assert!(forward_target_error("::ffff:169.254.169.254", false).is_some());
+        assert!(forward_target_error("::ffff:a9fe:a9fe", false).is_some());
+        assert!(forward_target_error("::ffff:8.8.8.8", false).is_none());
         // ...and permitted only with the explicit opt-in.
         assert!(forward_target_error("169.254.169.254", true).is_none());
         assert!(forward_target_error("127.0.0.1", true).is_none());

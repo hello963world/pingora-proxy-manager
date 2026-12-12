@@ -94,6 +94,9 @@ impl AcmeConfig {
 
     /// The module is only allowed to talk to a CA once an account
     /// contact exists (ACME.md §2); otherwise it idles as unconfigured.
+    /// `email` here is the env value only; the effective contact may
+    /// also come from the `acme_email` settings key (see
+    /// `effective_email`), which the wizard/Settings UI manages.
     pub fn configured(&self) -> bool {
         self.email.is_some()
     }
@@ -117,12 +120,51 @@ pub fn status_snapshot() -> Value {
     status_cell().lock().unwrap().clone()
 }
 
-fn set_status(cfg: &AcmeConfig, state: &str) {
+fn set_status(cfg: &AcmeConfig, state: &str, configured: bool) {
     *status_cell().lock().unwrap() = json!({
-        "configured": cfg.configured(),
+        "configured": configured,
         "state": state,
         "directory": cfg.directory_url,
     });
+}
+
+/// Settings key holding the ACME account contact email, editable in
+/// the panel (first-run wizard + Settings). The PPM_ACME_EMAIL env
+/// var, when set, overrides it.
+pub const ACME_EMAIL_KEY: &str = "acme_email";
+
+/// Effective ACME contact: env wins, else the settings document.
+pub fn effective_email(store: &Store, cfg: &AcmeConfig) -> Option<String> {
+    if let Some(e) = &cfg.email {
+        return Some(e.clone());
+    }
+    store
+        .settings_get()
+        .ok()?
+        .get(ACME_EMAIL_KEY)?
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Whether any ACME contact exists (env or settings) — for the
+/// security-checks page, which has no AcmeConfig at hand.
+pub fn email_configured(store: &Store) -> bool {
+    if std::env::var("PPM_ACME_EMAIL")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    store
+        .settings_get()
+        .ok()
+        .and_then(|d| {
+            d.get(ACME_EMAIL_KEY)
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(false)
 }
 
 // ---------- HTTP-01 challenge store ----------
@@ -326,11 +368,7 @@ fn account_builder(cfg: &AcmeConfig) -> Result<instant_acme::AccountBuilder, Fai
     }
 }
 
-async fn create_account(cfg: &AcmeConfig) -> Result<Account, Failure> {
-    let email = cfg
-        .email
-        .clone()
-        .ok_or_else(|| Failure::NoRetry("PPM_ACME_EMAIL is not set".to_string()))?;
+async fn create_account(cfg: &AcmeConfig, email: &str) -> Result<Account, Failure> {
     let contact = format!("mailto:{email}");
     let new_account = NewAccount {
         contact: &[&contact],
@@ -371,7 +409,7 @@ fn account_directory_matches(stored: Option<&str>, configured: &str) -> bool {
     stored == Some(configured)
 }
 
-async fn load_or_create_account(cfg: &AcmeConfig) -> Result<Account, Failure> {
+async fn load_or_create_account(cfg: &AcmeConfig, email: &str) -> Result<Account, Failure> {
     let path = cfg.account_path();
     if let Ok(body) = std::fs::read_to_string(&path) {
         let stored_directory = serde_json::from_str::<serde_json::Value>(&body)
@@ -383,7 +421,7 @@ async fn load_or_create_account(cfg: &AcmeConfig) -> Result<Account, Failure> {
                 stored_directory,
                 cfg.directory_url
             );
-            return create_account(cfg).await;
+            return create_account(cfg, email).await;
         }
         match serde_json::from_str::<AccountCredentials>(&body) {
             Ok(creds) => {
@@ -400,7 +438,7 @@ async fn load_or_create_account(cfg: &AcmeConfig) -> Result<Account, Failure> {
             }
         }
     }
-    create_account(cfg).await
+    create_account(cfg, email).await
 }
 
 // ---------- issuance ----------
@@ -586,8 +624,21 @@ pub async fn process_request(
         );
         return;
     }
+    let email = match effective_email(store, cfg) {
+        Some(e) => e,
+        None => {
+            apply_failure(
+                store,
+                req,
+                Failure::NoRetry(
+                    "ACME email is not set (Settings → ACME email, or PPM_ACME_EMAIL)".to_string(),
+                ),
+            );
+            return;
+        }
+    };
     if account.is_none() {
-        match load_or_create_account(cfg).await {
+        match load_or_create_account(cfg, &email).await {
             Ok(a) => *account = Some(a),
             Err(f) => {
                 apply_failure(store, req, f);
@@ -601,7 +652,7 @@ pub async fn process_request(
         // continues on the new account.
         log::warn!("ACME account deactivated; recreating it once and retrying the order");
         *account = None;
-        match create_account(cfg).await {
+        match create_account(cfg, &email).await {
             Ok(a) => {
                 *account = Some(a);
                 store.audit(0, "acme-account-recreated", "certificates", cert.id);
@@ -737,22 +788,29 @@ pub fn renewal_scan(store: &Store, now: i64) -> usize {
 // ---------- worker ----------
 
 async fn worker_loop(store: Arc<Store>, challenges: Arc<ChallengeStore>, cfg: AcmeConfig) {
-    if !cfg.configured() {
-        set_status(&cfg, "unconfigured");
-        log::warn!(
-            "ACME module unconfigured: PPM_ACME_EMAIL is not set; issuance disabled \
-             (data plane and API are unaffected)"
-        );
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            set_status(&cfg, "unconfigured");
-        }
-    }
-    set_status(&cfg, "running");
-    log::info!("ACME worker running; directory {}", cfg.directory_url);
     let mut account: Option<Account> = None;
     let mut last_scan = 0i64;
+    let mut was_configured: Option<bool> = None;
     loop {
+        // The contact email may arrive later via Settings/wizard, so
+        // unconfigured is a poll state, not a terminal one.
+        if effective_email(&store, &cfg).is_none() {
+            if was_configured != Some(false) {
+                log::warn!(
+                    "ACME module unconfigured: no ACME email (Settings or PPM_ACME_EMAIL); \
+                     issuance disabled (data plane and API are unaffected)"
+                );
+            }
+            was_configured = Some(false);
+            set_status(&cfg, "unconfigured", false);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        }
+        if was_configured != Some(true) {
+            log::info!("ACME worker running; directory {}", cfg.directory_url);
+        }
+        was_configured = Some(true);
+        set_status(&cfg, "running", true);
         let now = now_unix();
         if now - last_scan >= SCAN_INTERVAL_SECS {
             let n = renewal_scan(&store, now);
@@ -765,7 +823,7 @@ async fn worker_loop(store: Arc<Store>, challenges: Arc<ChallengeStore>, cfg: Ac
         match store.acme_claim_next(now) {
             Ok(Some(req)) => {
                 process_request(&store, &cfg, &mut account, &challenges, &req).await;
-                set_status(&cfg, "running");
+                set_status(&cfg, "running", true);
             }
             Ok(None) => tokio::time::sleep(Duration::from_secs(3)).await,
             Err(e) => {

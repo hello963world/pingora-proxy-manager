@@ -11,10 +11,9 @@
 //!   ddos_rate_per_host_per_minute   default 6000
 //!   ddos_max_connections_per_ip     default 100 (in-flight requests)
 //!   ddos_ban_minutes                default 10
-//!   ddos_whitelist                  [IP/CIDR], default ["3.15.4.254"]
-//!                                   (the owner's IP) when the key is
-//!                                   absent; an explicit empty array
-//!                                   means an empty whitelist.
+//!   ddos_whitelist                  [IP/CIDR], default [] (empty)
+//!                                   when the key is absent; a stored
+//!                                   value is kept as-is.
 //!
 //! Enforcement runs in the data plane (proxy.rs) after the proxy
 //! host is resolved and before anything upstream — including the
@@ -82,7 +81,10 @@ impl Default for DdosConfig {
             rate_per_host_per_minute: 6000,
             max_connections_per_ip: 100,
             ban_minutes: 10,
-            whitelist: vec![OWNER_IP.to_string()],
+            // Fresh installs start with an empty whitelist; a
+            // stored `ddos_whitelist` value replaces this in
+            // `from_settings` and is never wiped by the default.
+            whitelist: Vec::new(),
         }
     }
 }
@@ -769,7 +771,7 @@ mod tests {
             rate_per_host_per_minute: 6000,
             max_connections_per_ip: 100,
             ban_minutes: 10,
-            whitelist: vec!["3.15.4.254".into(), "10.0.0.0/8".into()],
+            whitelist: vec!["203.0.113.7".into(), "10.0.0.0/8".into()],
         }
     }
 
@@ -818,7 +820,7 @@ mod tests {
         let t0 = Instant::now();
         for _ in 0..50 {
             assert_eq!(
-                st.check(&cfg, ip("3.15.4.254"), 1, "a.example.com", None, t0).0,
+                st.check(&cfg, ip("203.0.113.7"), 1, "a.example.com", None, t0).0,
                 Decision::Allow
             );
             assert_eq!(
@@ -958,9 +960,17 @@ mod tests {
 
     #[test]
     fn settings_defaults_clamps_and_whitelist_seed() {
-        // Absent keys: defaults incl. owner IP whitelist.
+        // Absent keys: defaults, and the whitelist seed is empty —
+        // no IP is exempt on a fresh install.
         let cfg = DdosConfig::from_settings(&json!({}));
         assert_eq!(cfg, DdosConfig::default());
+        assert!(cfg.whitelist.is_empty());
+        assert!(!cfg.is_whitelisted(ip(OWNER_IP)));
+
+        // Existing installs keep their stored whitelist untouched.
+        let cfg = DdosConfig::from_settings(&json!({
+            "ddos_whitelist": ["3.15.4.254"],
+        }));
         assert_eq!(cfg.whitelist, vec!["3.15.4.254".to_string()]);
 
         // Explicit empty whitelist stays empty; values clamp.

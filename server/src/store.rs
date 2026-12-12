@@ -1011,12 +1011,28 @@ pub fn decrypt_stored_cf_token(
     )?))
 }
 
+/// Canonical email form: trimmed + lowercased. Applied on every
+/// write and lookup so case variants cannot become distinct accounts
+/// (audit M24).
+pub fn normalize_email(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Store, String> {
         std::fs::create_dir_all(data_dir.join("certs")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(data_dir.join("logs")).map_err(|e| e.to_string())?;
         let mut conn = Connection::open(data_dir.join("database.sqlite"))
             .map_err(|e| e.to_string())?;
+        // WAL: readers (snapshot poller, CLI) never block the writer;
+        // busy_timeout rides out brief external locks instead of
+        // failing instantly; secure_delete zeroes freed pages so
+        // deleted secrets/chats do not linger in the freelist (M18).
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; \
+             PRAGMA secure_delete=ON; PRAGMA synchronous=NORMAL;",
+        )
+        .map_err(|e| e.to_string())?;
         conn.execute_batch(MIGRATION).map_err(|e| e.to_string())?;
         // Columns added after the original acme_requests CREATE TABLE;
         // CREATE TABLE IF NOT EXISTS never alters an existing table, so
@@ -1111,6 +1127,18 @@ impl Store {
         let has_encrypted = database_has_encrypted_data(&conn)?;
         let crypto = Crypto::load_or_create(data_dir, !has_encrypted)?;
         migrate_encryption(&mut conn, &crypto)?;
+        // Purge freelist pages once at boot: legacy plaintext that the
+        // encryption migration replaced in place must not remain
+        // recoverable from the raw file (M18). secure_delete=ON keeps
+        // future deletions clean; VACUUM handles the existing pages.
+        let freelist: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        if freelist > 0 {
+            if let Err(e) = conn.execute_batch("VACUUM") {
+                log::warn!("boot VACUUM failed (freelist={freelist}): {e}");
+            }
+        }
         Ok(Store {
             conn: Mutex::new(conn),
             data_dir: data_dir.to_path_buf(),
@@ -1253,7 +1281,7 @@ impl Store {
             "INSERT INTO users (email, name, password_hash, roles, enabled, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
             params![
-                email,
+                normalize_email(email),
                 name,
                 password_hash,
                 serde_json::to_string(roles).unwrap(),
@@ -1277,7 +1305,7 @@ impl Store {
             "INSERT INTO users (email, name, password_hash, roles, enabled, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
             params![
-                email,
+                normalize_email(email),
                 name,
                 password_hash,
                 serde_json::to_string(roles).unwrap(),
@@ -1388,8 +1416,11 @@ impl Store {
     pub fn user_by_email(&self, email: &str) -> Result<Option<UserRow>, String> {
         let conn = self.conn.lock().unwrap();
         let r = conn.query_row(
-            &format!("SELECT {} FROM users WHERE email = ?1", Self::USER_COLS),
-            params![email],
+            &format!(
+                "SELECT {} FROM users WHERE lower(email) = ?1",
+                Self::USER_COLS
+            ),
+            params![normalize_email(email)],
             Self::row_to_raw_user,
         );
         match r {
@@ -1497,7 +1528,7 @@ impl Store {
         let n = conn
             .execute(
                 "UPDATE users SET name = ?1, email = ?2, updated_at = ?3 WHERE id = ?4",
-                params![name, email, now_unix(), id],
+                params![name, normalize_email(email), now_unix(), id],
             )
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
@@ -1573,12 +1604,30 @@ impl Store {
     // ---- audit + settings ----
 
     pub fn audit(&self, user_id: i64, action: &str, resource: &str, resource_id: i64) {
-        if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute(
+        match self.conn.lock() {
+            Ok(conn) => {
+                if let Err(e) = conn.execute(
                 "INSERT INTO audit_log (user_id, action, resource, resource_id, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![user_id, action, resource, resource_id, now_unix()],
-            );
+                    params![user_id, action, resource, resource_id, now_unix()],
+                ) {
+                    log::warn!("audit write failed ({action}/{resource}/{resource_id}): {e}");
+                }
+            }
+            Err(e) => log::warn!("audit lock poisoned ({action}/{resource}): {e}"),
+        }
+    }
+
+    /// Non-blocking DB liveness probe for /api/health: false when the
+    /// connection mutex is held (long write / external lock queue) or
+    /// a trivial query fails, so health reflects a locked DB (M17)
+    /// instead of reporting ok after a 15s queue.
+    pub fn health_check(&self) -> bool {
+        match self.conn.try_lock() {
+            Ok(conn) => conn
+                .query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+                .is_ok(),
+            Err(_) => false,
         }
     }
 

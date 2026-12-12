@@ -1,0 +1,31 @@
+<h1>Checklists</h1>
+<p>Checklists evaluate your installation against 10 guided categories — 64 items in total — using live state, and fix what can be fixed in one click. They cover far more than security: performance, SSL, DNS health, availability, Cloudflare tuning, new-domain onboarding, panel hygiene, backup, and incident response. The AI assistant can evaluate and apply them too, after your confirmation in chat.</p>
+
+<h2>Categories</h2>
+<table>
+<thead><tr><th>Category</th><th>Scope</th><th>Examples</th></tr></thead>
+<tbody>
+<tr><td>Security</td><td>Per domain</td><td>Force SSL, HSTS, block-exploits, access list, Cloudflare SSL strict / Always HTTPS / minimum TLS</td></tr>
+<tr><td>Performance</td><td>Per domain</td><td>HTTP/2, error pages, Cloudflare cache level, performance-test baseline</td></tr>
+<tr><td>SSL</td><td>Per domain</td><td>Certificate present, not expiring within 30 days, auto-renew, chain, key strength</td></tr>
+<tr><td>DNS health</td><td>Per domain</td><td>Resolves, points at this server, proxied state, SPF, DMARC, CAA</td></tr>
+<tr><td>Availability</td><td>Per domain</td><td>Upstream reachable, load balancer, health checks, error rate, DDoS protection</td></tr>
+<tr><td>Cloudflare</td><td>Per domain</td><td>Connected, zone found, SSL mode, Tiered Cache, Always Online, HTTP/3</td></tr>
+<tr><td>New-domain onboarding</td><td>Per domain</td><td>DNS → host → certificate → Force SSL → HSTS → monitoring → performance test</td></tr>
+<tr><td>Panel hygiene</td><td>Global</td><td>Admin 2FA, panel HTTPS, log retention, disk, memory, encryption key, DDoS on</td></tr>
+<tr><td>Backup</td><td>Global</td><td>Volume persistence, encryption-key backup reminder, certificate backup</td></tr>
+<tr><td>Incident response</td><td>Global</td><td>Error-rate spike, active DDoS bans, certificate/ACME failures, failed logins</td></tr>
+</tbody>
+</table>
+
+<h2>Evaluating and Applying Fixes</h2>
+<p>Open Checklists, pick a category, and for domain-scoped categories pick the domain. Each item reports pass, warning, fail, or info with a detail line from live state. Items that can be fixed automatically carry a checkbox; select them, confirm the list, and the fixes apply through the same validated paths as the panel forms (host updates, Cloudflare setting patches, settings) — then the category re-evaluates so you see the new state. Applying fixes is an administrator action and requires OTP step-up when two-factor authentication is on. Items without a safe automatic fix (DNS records, backup habits) explain what to do instead of pretending.</p>
+<div class="callout">
+<p>Cloudflare items need the Cloudflare integration connected and the domain inside one of its zones; otherwise they report info rather than failing. DNS checks query public resolvers and are time-bounded, so evaluation never hangs.</p>
+</div>
+
+<h2>With the Assistant</h2>
+<p>The "Ask assistant" button opens the assistant with a prepared request for the selected category and domain. The assistant evaluates first, proposes the fixes, and applies them only after you approve the confirmation card — the same gate as every other assistant write. API: <code dir="ltr">GET /api/checklists</code>, <code dir="ltr">GET /api/checklists/{category}?domain=</code>, <code dir="ltr">POST /api/checklists/{category}/apply</code> (admin only).</p>
+
+<h2>Example</h2>
+<p>Onboarding a new domain: run the onboarding checklist; it flags missing HSTS and no performance baseline. Tick HSTS, apply, and it is enabled on the host; then run a performance test from the Performance page and re-evaluate to all-pass.</p>

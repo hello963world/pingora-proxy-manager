@@ -1,12 +1,10 @@
 <h1>Monitoring</h1>
-<p>The Monitoring page shows resource usage of the server and the application container, both live and historically. Sampling is done in the background every 10 seconds and samples are kept for 48 hours; at the top of the page are the instantaneous tiles and at the bottom are the range charts.</p>
+<p>The Monitoring page shows resource usage of the server and the application container, both live and historically. Sampling runs in the background every 10 seconds and samples are kept for 8 days; instantaneous tiles are at the top and range charts below.</p>
 
 <h2>Instantaneous Tiles</h2>
 <p>The tiles are read from <code dir="ltr">GET /api/system</code> and refreshed every 10 seconds; when the browser tab is hidden, refreshing stops and the last good data stays on the page.</p>
 <table>
-<thead>
-<tr><th>Tile</th><th>Value</th><th>Subline</th></tr>
-</thead>
+<thead><tr><th>Tile</th><th>Value</th><th>Subline</th></tr></thead>
 <tbody>
 <tr><td>Server CPU</td><td>Host CPU usage percentage</td><td>Number of cores</td></tr>
 <tr><td>Server memory</td><td>Host memory usage percentage (used = total − available)</td><td>Used / total, in GB</td></tr>
@@ -20,9 +18,7 @@
 <h2>Charts</h2>
 <p>Five area charts are drawn: server CPU, server memory, container CPU, container memory, and — in one full-width chart — network traffic. Moving the pointer over a chart shows the exact value of each point and its time.</p>
 <table>
-<thead>
-<tr><th>Chart</th><th>Series</th><th>Unit</th></tr>
-</thead>
+<thead><tr><th>Chart</th><th>Series</th><th>Unit</th></tr></thead>
 <tbody>
 <tr><td>Server / container CPU</td><td>One series</td><td>Percent</td></tr>
 <tr><td>Server / container memory</td><td>One series</td><td>Percent</td></tr>
@@ -35,20 +31,18 @@
 
 <h2>Ranges</h2>
 <table>
-<thead>
-<tr><th>Range</th><th>Chart data</th></tr>
-</thead>
+<thead><tr><th>Range</th><th>Chart data</th></tr></thead>
 <tbody>
-<tr><td>Last 5 minutes</td><td>Raw 10-second samples</td></tr>
-<tr><td>Last 10 minutes</td><td>Raw 10-second samples</td></tr>
-<tr><td>Last 30 minutes (default)</td><td>Raw 10-second samples</td></tr>
-<tr><td>Last 3 hours</td><td>60-second averages</td></tr>
-<tr><td>Last 24 hours</td><td>300-second (5-minute) averages</td></tr>
+<tr><td>1 minute</td><td>Raw 10-second samples</td></tr>
+<tr><td>5 minutes (default)</td><td>Raw 10-second samples</td></tr>
+<tr><td>1 hour</td><td>60-second averages</td></tr>
+<tr><td>1 week</td><td>Hourly averages (168 points); the chart fills in over the first 8 days after installation</td></tr>
 </tbody>
 </table>
+<p>The same ranges drive the dashboard traffic chart. The API is <code dir="ltr">GET /api/system/history?minutes=N</code> with <code dir="ltr">N</code> from 1 to 10080.</p>
 
 <h2>Live Mode</h2>
-<p>The "Live" button (<span dir="ltr">Live</span>) pins the charts to a moving time window: the time axis advances every second (a ticking seconds clock is shown next to the button) and fresh data is added to the chart every 10 seconds, in step with the server sampler. In live mode the lines genuinely scroll, even when the values are constant. Changing the range keeps live mode, and when the tab is hidden refreshing stops and resumes with one immediate refresh when the tab returns.</p>
+<p>The "Live" toggle pins the charts to a moving time window on the short ranges (1 and 5 minutes): the time axis advances every second — a ticking seconds clock is shown next to the toggle — and fresh data is added every 10 seconds, in step with the server sampler, so the lines genuinely scroll even when values are constant. Live is disabled on the 1-hour and 1-week ranges, where scrolling has no meaning; switching to a long range turns it off. When the tab is hidden, refreshing stops and resumes with one immediate refresh when the tab returns.</p>
 
 <h2>Example</h2>
-<p>To check the effect of a change on resources: turn on "Live" mode and set the range to "Last 10 minutes", apply the change (for example, enable a new host), and watch the container CPU and network traffic charts for a few minutes. To root-cause a slowdown in the past, select the "Last 24 hours" range and look on the server memory chart for a steady upward trend.</p>
+<p>To check the effect of a change on resources: turn on "Live" with the 5-minute range, apply the change (for example, enable a new host), and watch the container CPU and network charts for a few minutes. To root-cause a slowdown in the past, select the 1-week range and look on the server memory chart for a steady upward trend.</p>

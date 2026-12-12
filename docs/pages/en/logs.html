@@ -58,6 +58,9 @@ response_bytes, client_ip, upstream, user_agent</code></pre>
 <p>The practical difference: for "who deleted this host yesterday?" go to the audit log; for "why did this request get a 502?" go to the request-log monitor. Certificate downloads and Cloudflare token changes are also among the events recorded in the audit log.</p>
 </div>
 
+<h2>Retention</h2>
+<p>Request logs are capped at the newest 50,000 records and pruned by age: retention days are configurable in Settings (default 30; 0 disables age pruning, the row cap still applies). Audit-log retention defaults to forever and is configurable the same way. The audit log page paginates client-side over the limit-based API.</p>
+
 <h2>Example</h2>
 <p>Root-causing a 502 error for a domain:</p>
 <pre><code>1. "Request Logs" tab → Host filter: shop.example.com

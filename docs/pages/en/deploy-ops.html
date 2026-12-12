@@ -1,24 +1,22 @@
 <h1>Deployment and Operations</h1>
-<p>Pingora Proxy Manager is a single binary: the Pingora data plane on ports 80 and 443 and the API and web interface on port 81, all in one process. The supported way to run it is a Docker container; the image contains only the Rust binary and the prebuilt frontend (<code>web/dist</code>), and no build happens at runtime.</p>
+<p>Pingora Proxy Manager is a single binary: the Pingora data plane on ports 80 and 443 and the API and web interface on port 81, all in one process. The supported way to run it is a Docker container — either a prebuilt amd64/arm64 image from the repository's <code>releases/</code> directory or an image built from source. The image contains only the Rust binary and the prebuilt frontend; no build happens at runtime.</p>
 
 <h2>Running with Docker</h2>
-<pre><code># On the host (the container runs as the non-root user uid 10001):
-mkdir -p data letsencrypt
-sudo chown 10001:10001 data letsencrypt
-
-docker compose up -d</code></pre>
-<p>The repository's <code>docker-compose.yml</code> file carries exactly this contract:</p>
+<p>The repository's <code>docker-compose.yml</code> is the contract; there is no host-directory or permission preparation:</p>
 <table>
 <thead><tr><th>Item</th><th>Value</th></tr></thead>
 <tbody>
 <tr><td>Image</td><td><code>pingora-proxy-manager:0.1.0</code></td></tr>
 <tr><td>Ports</td><td><code>80:80</code> and <code>443:443</code> public; <code>127.0.0.1:81:81</code> — the management port is bound only to the host's localhost</td></tr>
-<tr><td>Volumes</td><td><code>./data:/data</code> and <code>./letsencrypt:/etc/letsencrypt</code></td></tr>
+<tr><td>Volume</td><td>Named volume <code>ppm-data</code> mounted at <code>/data</code> (no bind mounts, no <code>chown</code>)</td></tr>
 <tr><td>Restart</td><td><code>unless-stopped</code></td></tr>
 <tr><td>Container log cap</td><td><code>json-file</code> with <code>max-size: 10m</code> and <code>max-file: 3</code></td></tr>
+<tr><td>Environment</td><td><code>PPM_ACME_EMAIL</code> passed through from the host environment; empty disables issuance</td></tr>
 </tbody>
 </table>
-<div class="callout"><p>Never expose port 81 directly to the internet. Remote management access must go through an SSH tunnel or a VPN: <code>ssh -L 81:127.0.0.1:81 &lt;server&gt;</code>, then open <code>http://127.0.0.1:81</code>. To limit resource usage on small hosts, set caps as well: <code>--memory 512m --cpus 1</code>.</p></div>
+<pre><code>PPM_ACME_EMAIL=you@example.com docker compose up -d --build
+curl -fsS http://127.0.0.1:81/api/health</code></pre>
+<div class="callout"><p>Never expose port 81 directly to the internet. Remote management access must go through an SSH tunnel or a VPN: <code>ssh -L 81:127.0.0.1:81 &lt;server&gt;</code>, then open <code>http://127.0.0.1:81</code> — or give the panel its own HTTPS domain (see <a href="#/panel-domain">Panel Domain</a>). To limit resource usage on small hosts, set caps as well: <code>--memory 512m --cpus 1</code>.</p></div>
 
 <h2>Environment Variables</h2>
 <table>
@@ -29,7 +27,10 @@ docker compose up -d</code></pre>
 <tr><td><code>PPM_HTTP_ADDR</code></td><td><code>0.0.0.0:80</code></td><td>Data-plane HTTP address (ACME challenge and redirect to HTTPS)</td></tr>
 <tr><td><code>PPM_HTTPS_ADDR</code></td><td><code>0.0.0.0:443</code></td><td>Data-plane HTTPS address</td></tr>
 <tr><td><code>PPM_WEB_DIR</code></td><td><code>/app/frontend</code></td><td>Path of the web interface's static files inside the image</td></tr>
-<tr><td><code>PPM_DISABLE_IPV6</code></td><td>—</td><td>With the value <code>true</code>, IPv6 listening behavior is disabled (hosts without IPv6)</td></tr>
+<tr><td><code>PPM_ACME_EMAIL</code></td><td>—</td><td>ACME account email; required for certificate issuance</td></tr>
+<tr><td><code>PPM_ACME_STAGING</code> / <code>PPM_ACME_DIRECTORY</code> / <code>PPM_ACME_ROOT_CA</code></td><td>—</td><td>Staging directory, custom ACME directory URL, and root CA for private ACME servers</td></tr>
+<tr><td><code>PPM_ENCRYPTION_KEY</code></td><td>—</td><td>Base64 32-byte master key; without it, <code>/data/encryption.key</code> is generated</td></tr>
+<tr><td><code>PPM_PANEL_SECRET_PATH</code></td><td>—</td><td>Forces the secret panel path on/off — recovery override</td></tr>
 </tbody>
 </table>
 
@@ -38,29 +39,33 @@ docker compose up -d</code></pre>
 <table>
 <thead><tr><th>Path</th><th>Contents</th></tr></thead>
 <tbody>
-<tr><td><code>/data/database.sqlite</code></td><td>The SQLite database: users, hosts, certificates (metadata), settings, request logs, audit log, and monitoring samples</td></tr>
+<tr><td><code>/data/database.sqlite</code></td><td>The SQLite database: users, hosts, certificates (metadata), settings, request logs, audit log, monitoring samples, assistant conversations (encrypted)</td></tr>
 <tr><td><code>/data/certs/&lt;id&gt;.crt</code> and <code>.key</code></td><td>PEM files of certificates and private keys; keys with <code>600</code> permissions</td></tr>
 <tr><td><code>/data/jwt.secret</code></td><td>The JWT signing secret; created automatically on first boot, with <code>600</code> permissions from the moment of creation</td></tr>
-<tr><td><code>/data/snapshot.json</code></td><td>The data-plane configuration snapshot, read every 5 seconds</td></tr>
+<tr><td><code>/data/encryption.key</code></td><td>Master key for encryption at rest (0600). Without it, encrypted chats and secrets cannot be recovered — it must be in every backup</td></tr>
+<tr><td><code>/data/snapshot.json</code></td><td>The data-plane configuration snapshot, polled every 5 seconds</td></tr>
 <tr><td><code>/data/acme/account.json</code></td><td>The ACME account; <code>600</code> permissions</td></tr>
+<tr><td><code>/data/geoip-country.mmdb</code>, <code>/data/dbip-asn.mmdb</code></td><td>GeoIP country and ASN databases; downloaded and refreshed automatically</td></tr>
 <tr><td><code>/data/logs/</code></td><td>Text data-plane logs</td></tr>
 </tbody>
 </table>
-<p>The data plane reads the snapshot from this same directory; stopping or replacing the container has no effect on the data, but deleting the <code>/data</code> volume means the complete loss of the database and certificates.</p>
+<p>Deleting the <code>ppm-data</code> volume means the complete loss of the database, certificates, and encryption key.</p>
 
 <h2>Backup and Restore</h2>
-<pre><code># Backup (stop the container so the SQLite database is in a consistent state):
-docker compose stop
-tar -czf ppm-backup-$(date +%F).tar.gz data letsencrypt
-docker compose start
+<pre><code># Backup the whole volume (includes encryption.key):
+docker run --rm -v ppm-data:/data -v "$PWD":/backup alpine \
+  tar czf /backup/ppm-data.tgz -C /data .
 
 # Restore on a fresh host:
-sudo chown -R 10001:10001 data letsencrypt   # after extracting the backup
+docker volume create ppm-data
+docker run --rm -v ppm-data:/data -v "$PWD":/backup alpine \
+  tar xzf /backup/ppm-data.tgz -C /data
 docker compose up -d
 curl -fsS http://127.0.0.1:81/api/health</code></pre>
 <ul>
-<li>Keep a backup containing <code>jwt.secret</code> as sensitive as the keys themselves; anyone who has it can forge tokens.</li>
-<li>Restoring <code>jwt.secret</code> means previous sessions remain valid; if the backup has leaked, delete the secret file after restoring so a fresh secret is created on the next boot (all sessions are invalidated).</li>
+<li>Treat a backup as root access: it contains private keys, <code>jwt.secret</code>, and <code>encryption.key</code>. Anyone with <code>jwt.secret</code> can forge session tokens; anyone with <code>encryption.key</code> plus the database can read encrypted chats and secrets.</li>
+<li>If a backup has leaked, after restoring delete <code>jwt.secret</code> so a fresh secret is created on the next boot (all sessions are invalidated), and rotate the Cloudflare token and AI provider keys.</li>
+<li>The backup checklist category in the panel (<a href="#/checklists">Checklists</a>) reports backup-related warnings honestly; there is no built-in scheduled backup yet.</li>
 </ul>
 
 <h2>ACME and Certificates</h2>
@@ -78,27 +83,26 @@ curl -fsS http://127.0.0.1:81/api/health</code></pre>
 <li>The renewal scan runs at boot and every 24 hours; certificates with 30 days or less remaining (or one third of their lifetime) enter the renewal queue.</li>
 <li>Transient errors are retried on a ladder of 1 hour, 6 hours, and 24 hours; a CA validation error is final and is not retried.</li>
 <li>The module's live status is visible at <code>GET /api/health</code> and each certificate's status at <code>GET /api/certificates/{id}/acme</code>.</li>
-<li>Operational note: a stored account is tied to its own directory; switching between staging and production on a shared <code>/data</code> sets the previous account aside so a certificate for the wrong environment is not issued.</li>
+<li>A stored account is tied to its own directory; switching between staging and production on a shared <code>/data</code> sets the previous account aside so a certificate for the wrong environment is not issued.</li>
 </ul>
 
 <h2>Upgrade and Rollback</h2>
 <ol>
-<li>Build the new image with a new tag (do not reuse the previous tag) and transfer it to the server; no build happens on the server.</li>
-<li>Replace the container with the new image, keeping the same volumes and the same variables; the data in <code>/data</code> stays untouched and no migration is needed.</li>
-<li>Check health with <code>GET /api/health</code> and a few real requests on the domains.</li>
+<li>Back up the volume first (above).</li>
+<li>Load or build the new image with a new tag; do not build on a weak production server — build locally or use the prebuilt <code>releases/</code> images and transfer the tarball.</li>
+<li>Replace the container with the new image, keeping the same volume and variables; the database migrates itself on boot.</li>
+<li>Check health with <code>GET /api/health</code>, the security checks page, and a few real requests on the domains.</li>
 <li>Rollback is the same replacement with the previous tag; keep only the current and previous images on the server.</li>
 </ol>
 
 <h2>Limitations and Security Notes</h2>
-<p>An honest summary of the project's security review (2026-12-11) and the current state:</p>
 <ul>
-<li>The review had zero critical (P0) findings. That review's P1-level findings — role enforcement in the extractor and the admin gate, masking of Basic Auth hashes, the SSRF guard for internal addresses and cloud metadata, the login attempt limiter, creating sensitive files with 600 permissions from the moment of creation, the certificate/key match check on upload, and the guard against deleting resources in use — were fixed in the remediation wave after the review.</li>
-<li><strong>The JWT token is kept in the browser's localStorage.</strong> This is a currently accepted risk: any XSS in the panel equals token theft; restrict port 81 and make the panel reachable only over a secure path.</li>
-<li><strong>The rate limiters (login and two-factor attempts) are in memory</strong> and reset on restart; they are not designed for multiple concurrent instances — PPM is single-instance.</li>
-<li><strong>The SSRF guard does not pin the IP at connect time</strong>; a small TOCTOU window (DNS rebinding) remains between resolve and connect.</li>
-<li>The HTTP/2 flag is global at the listener level; its per-host field is currently only stored.</li>
+<li><strong>The JWT token is kept in the browser's localStorage.</strong> This is a currently accepted risk: any XSS in the panel equals token theft. The panel ships a strict CSP and security headers; still, keep port 81 off the public internet or behind the HTTPS panel domain.</li>
+<li><strong>Rate limiters are in memory</strong> (login, two-factor, step-up, DDoS buckets, bans) and reset on restart; PPM is single-instance by design.</li>
+<li><strong>The SSRF guard does not pin the IP at connect time</strong> for proxied upstreams; a small TOCTOU window (DNS rebinding) remains between resolve and connect. The performance-test URL mode does pin the validated IP.</li>
+<li>The HTTP/2 flag is global at the listener level; its per-host field is currently only stored. <code>advanced_config</code> is stored with no data-plane consumer.</li>
 <li>UDP streams and streams with explicit TLS termination are explicitly not supported and return a clear error; TCP only.</li>
-<li>Downloading a certificate's private key from the API is possible (admin only) and every download is recorded in the audit log; treat this access like root access to the certificates.</li>
-<li>Internal database errors may appear in API error text; do not give the panel to anonymous users.</li>
+<li>Downloading a certificate's private key from the API is possible (admin only, OTP step-up when 2FA is on) and every download is recorded in the audit log; treat this access like root access to the certificates.</li>
+<li>Datacenter detection for the bot challenge is an ASN heuristic; a small hoster with an unknown ASN may read as residential. Amazon publishes no official bot ranges, so its ASNs count as datacenter — whitelist your own IP.</li>
 </ul>
-<div class="callout"><p>Resource discipline: monitoring sampling is every 10 seconds and data older than 48 hours is pruned; the request log has a cap of 50,000 records; no background calls are made to Cloudflare (only on user request); and the web interface loads lazily, page by page, so the initial load stays light.</p></div>
+<div class="callout"><p>Resource discipline: monitoring sampling is every 10 seconds with 8 days retained; the request log is capped at 50,000 records with configurable retention; no background calls are made to Cloudflare (only on user request); the GeoIP/ASN databases refresh at most daily; and the web interface loads lazily, page by page.</p></div>

@@ -79,11 +79,11 @@ Cloudflare control and an AI assistant — in one self-hosted panel:
 | **Panel domain** | Give the panel its own domain and it provisions the proxy host, certificate and HTTPS redirect itself |
 | **Cloudflare** | DNS record management, zone settings (SSL mode, TLS, cache, speed), cache purge and cache settings, Origin CA — without opening the Cloudflare dashboard |
 | **DDoS & bot protection** | Per-IP and per-host rate limiting with burst allowance, connection caps, automatic bans and sound alerts, IP whitelist; optional datacenter-IP bot challenge (proof-of-work plus puzzle) with verified Google/Bing/Cloudflare bot allowlist |
-| **Checklists** | 10 guided checklists — security, performance, SSL, DNS health, availability, Cloudflare, new-domain onboarding, panel hygiene, backup, incident response — 67 items evaluated against live state, with one-click fixes |
-| **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; 59 tools that read live panel state and propose changes that apply only after you confirm in chat; navigates the panel on request, archives every conversation, prompt-injection defenses fence tool data as untrusted |
+| **Checklists** | 10 guided checklists — security, performance, SSL, DNS health, availability, Cloudflare, new-domain onboarding, panel hygiene, backup, incident response — 64 items evaluated against live state, with one-click fixes |
+| **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; 60 tools that read live panel state and propose changes that apply only after you confirm in chat; navigates the panel on request, archives every conversation, prompt-injection defenses fence tool data as untrusted |
 | **Operations** | Dashboard with live resource gauges and traffic chart; monitoring (host/container CPU, memory, disk, network) with 1-minute to 1-week ranges; request-log monitor with filters and retention; performance test page (latency percentiles, TTFB, history); audit log; notifications with sound |
 | **Security** | 30 live security checks with remediation; access lists (IP allow/deny + Basic Auth); TOTP two-factor authentication with recovery codes and OTP step-up for sensitive operations; AES-256-GCM encryption at rest with per-message HMAC integrity; CSP and security headers; SSRF guard on upstreams; optional secret panel path with decoy redirect; role-based users |
-| **Interfaces** | Web panel (English/Persian, light/dark), `ppm` CLI, MCP server with 72 tools, REST API |
+| **Interfaces** | Web panel (English/Persian, light/dark), `ppm` CLI, MCP server with 93 tools, REST API |
 
 <br>
 
@@ -105,7 +105,7 @@ Cloudflare control and an AI assistant — in one self-hosted panel:
 <img src="docs/assets/screenshots/checklists.png" alt="Pingora Proxy Manager checklists page — guided security, performance, SSL, DNS and onboarding checklists evaluated against live state with one-click fixes" width="920">
 
 <br>
-<sub>Checklists — 10 categories, 67 items, evaluated live with one-click fixes</sub>
+<sub>Checklists — 10 categories, 64 items, evaluated live with one-click fixes</sub>
 
 </div>
 
@@ -140,7 +140,9 @@ volume and you have backed up the whole installation.
 
 ## Quick start
 
-One command — Docker is the only requirement. The installer clones the
+One command. Requirements: Docker with the Compose plugin and `curl`
+(`git` is only needed because the installer clones the repository; it is
+not needed for the prebuilt-image path below). The installer clones the
 repository, builds the panel and the image, starts the container with a
 named data volume, and waits for the panel to answer:
 
@@ -158,9 +160,16 @@ curl -fsSL https://raw.githubusercontent.com/hello963world/pingora-proxy-manager
 
 <br>
 
-Prefer doing it by hand? The image is built from this repository (there
-is no registry image yet) and contains only the Rust binary plus the
-prebuilt panel, so build the frontend first:
+Prefer not to compile anything? Prebuilt images for **linux/amd64** and
+**linux/arm64** (Raspberry Pi, ARM servers) are in
+[`releases/`](releases/) in this repository, each split in two parts
+with SHA-256 sums and join instructions in
+[`releases/README.md`](releases/README.md): download the two parts for
+your architecture, join them, `docker load` the tarball, and run it
+with the `docker run` command below — no git, no Node, no Rust build.
+
+Prefer building from source by hand? The image contains only the Rust
+binary plus the prebuilt panel, so build the frontend first:
 
 ```bash
 git clone https://github.com/hello963world/pingora-proxy-manager.git
@@ -185,7 +194,7 @@ create the first administrator account, then:
 
 <br>
 
-Plain `docker run` works too, once the image is built:
+Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
 docker build -t pingora-proxy-manager:0.1.0 .
@@ -198,7 +207,9 @@ docker run -d --name pingora-proxy-manager --restart unless-stopped \
 
 ## CLI and MCP
 
-The `ppm` CLI covers the same API as the panel:
+The `ppm` CLI covers hosts, certificates, users, settings, logs and
+Cloudflare from the terminal (newer panel areas such as DDoS, GeoDNS,
+checklists and performance are panel/API-only for now):
 
 ```bash
 cd cli && cargo build --release        # binary: target/release/ppm
@@ -208,13 +219,14 @@ ppm dashboard
 ppm proxy-hosts create --domain app.example.com \
   --scheme http --host 127.0.0.1 --port 3000 --ssl-forced --websocket
 ppm proxy-hosts list
-ppm cloudflare dns list --zone example.com
+ppm cloudflare zones   # find the zone ID first
+ppm cloudflare dns list --zone <zone-id>
 ppm logs requests --status 5xx
 ppm step-up                            # OTP confirmation for sensitive operations
 ppm --json system                      # machine-readable output everywhere
 ```
 
-`ppm mcp` starts an MCP server over stdio with 72 tools — hosts,
+`ppm mcp` starts an MCP server over stdio with 93 tools — hosts,
 certificates, Cloudflare, logs, settings — so an MCP client can operate
 the panel directly:
 
@@ -287,18 +299,20 @@ same volume; the database migrates itself on boot.
 
 ## Documentation
 
-Full documentation — installation, every panel page, Cloudflare, CLI, MCP
-and the REST API, in English and Persian:
+Full documentation — installation, every panel page (including DDoS
+protection, GeoDNS, checklists, security, the AI assistant, performance
+and panel stealth), Cloudflare, CLI, MCP and the REST API, in English
+and Persian:
 
 **https://hello963world.github.io/pingora-proxy-manager/**
 
-Design contracts that live in this repository: [ACME.md](ACME.md) (issuance
-and renewal), [DEPLOY.md](DEPLOY.md) (deployment runbook).
+Design contract that lives in this repository: [ACME.md](ACME.md)
+(certificate issuance and renewal).
 
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 196 tests
+cd server && source build-env.sh && cargo test   # 217 tests
 cd web && npm install && npm run build           # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios

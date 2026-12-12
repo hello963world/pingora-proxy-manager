@@ -1,49 +1,43 @@
 <h1>Install and Run</h1>
-<p class="lede">The service is published as a Docker image: a single Rust binary that contains both the Pingora data plane (ports 80 and 443) and the API and admin panel (port 81). There is no Node.js stage in the image — the frontend is prebuilt and placed inside the image.</p>
+<p class="lede">The service is a Docker image: a single Rust binary that contains the Pingora data plane (ports 80 and 443) plus the API and admin panel (port 81). The frontend is prebuilt inside the image; there is no Node.js at runtime. All state lives in one named volume, <code>ppm-data</code>.</p>
 
 <h2>Prerequisites</h2>
 <ul>
-  <li>Docker and Docker Compose on the host</li>
-  <li>To build from source: Node.js (only to build the frontend) and the Rust toolchain — the image itself performs the build</li>
+  <li>Docker with the Compose plugin, and <code>curl</code> for the one-command installer</li>
+  <li><code>git</code> only for the installer/source paths (it clones the repository); the prebuilt-image path does not need it</li>
   <li>Ports 80 and 443 free on the host; port 80 is also required for the HTTP-01 certificate issuance challenge</li>
+  <li>To build from source instead: Node.js (only to build the frontend); the Rust build happens inside the image build</li>
 </ul>
 
-<h2>Build the Image</h2>
-<pre><code># 1. Build the frontend locally (produces web/dist)
-cd web
-npm ci
-npm run build
-cd ..
+<h2>Option 1 — One-Command Installer</h2>
+<pre><code>curl -fsSL https://raw.githubusercontent.com/hello963world/pingora-proxy-manager/main/install.sh | sh</code></pre>
+<p>The installer checks Docker and Compose, clones the repository (unless run inside a checkout), builds the panel and the image, starts the container with the named data volume, and waits for the panel to answer. Set the Let's Encrypt account email in the same command so certificate issuance works from the first boot:</p>
+<pre><code>curl -fsSL https://raw.githubusercontent.com/hello963world/pingora-proxy-manager/main/install.sh \
+  | PPM_ACME_EMAIL=you@example.com sh</code></pre>
+<p><code>PPM_INSTALL_DIR</code> changes the clone target; <code>--dry-run</code> prints every command instead of running it.</p>
 
-# 2. Build the image (Rust stage + runtime stage with the prebuilt dist)
-docker build -t pingora-proxy-manager:0.1.0 .</code></pre>
+<h2>Option 2 — Prebuilt Image (amd64 / arm64)</h2>
+<p>Prebuilt images for <strong>linux/amd64</strong> and <strong>linux/arm64</strong> (Raspberry Pi, ARM servers) are published in the repository's <code>releases/</code> directory, each split in two parts with SHA-256 sums and join instructions in <code>releases/README.md</code>. No git, Node, or Rust build is needed:</p>
+<pre><code># download the two parts for your architecture from releases/, then:
+cat pingora-proxy-manager-0.1.0.tar.part1 pingora-proxy-manager-0.1.0.tar.part2 \
+  &gt; pingora-proxy-manager-0.1.0.tar
+docker load -i pingora-proxy-manager-0.1.0.tar
+docker run -d --name pingora-proxy-manager --restart unless-stopped \
+  -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
+  -v ppm-data:/data \
+  -e PPM_ACME_EMAIL=you@example.com \
+  pingora-proxy-manager:0.1.0</code></pre>
+<p>For arm64 use the <code>-arm64</code> part files and tarball name. Verify the joined tarball against the SHA-256 published in <code>releases/README.md</code> before loading it.</p>
 
-<h2>Prepare the State Directories</h2>
-<p>The container runs as uid 10001; the bind-mount directories must be writable by that uid (one time):</p>
-<pre><code>mkdir -p data letsencrypt
-sudo chown 10001:10001 data letsencrypt</code></pre>
-<div class="callout callout-warn">
-  <p class="callout-title">If chown Is Not Possible</p>
-  <p>Uncomment the <code>user: "0:0"</code> line in the Compose file so the container runs as root. This is only a fallback; the default mode (uid 10001) is safer.</p>
+<h2>Option 3 — Build from Source with Compose</h2>
+<p>The repository's <code>docker-compose.yml</code> is the supported contract: named volume <code>ppm-data</code> for <code>/data</code> (no host directory or permission preparation), ports 80/443 public and 81 bound to localhost, log rotation, and <code>PPM_ACME_EMAIL</code> passed through from the environment.</p>
+<pre><code>git clone https://github.com/hello963world/pingora-proxy-manager.git
+cd pingora-proxy-manager
+cd web &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; cd ..
+PPM_ACME_EMAIL=you@example.com docker compose up -d --build</code></pre>
+<div class="callout">
+  <p>Migrating from an old <code>./data</code> bind mount: copy its contents into the <code>ppm-data</code> volume once, then remove the bind mount. There is no <code>letsencrypt</code> mount and no <code>chown</code> step in the current setup.</p>
 </div>
-
-<h2>Run with Docker Compose</h2>
-<pre><code>services:
-  app:
-    image: 'pingora-proxy-manager:0.1.0'
-    restart: unless-stopped
-    ports:
-      - '80:80'            # Public HTTP
-      - '443:443'          # Public HTTPS
-      - '127.0.0.1:81:81'  # Admin panel (local only by default)
-    volumes:
-      - ./data:/data
-      - ./letsencrypt:/etc/letsencrypt
-    logging:
-      options:
-        max-size: '10m'
-        max-file: '3'</code></pre>
-<pre><code>docker compose up -d</code></pre>
 
 <h2>Ports</h2>
 <table>
@@ -56,7 +50,7 @@ sudo chown 10001:10001 data letsencrypt</code></pre>
 </table>
 <div class="callout callout-danger">
   <p class="callout-title">Do Not Expose Port 81 Publicly</p>
-  <p>By default, the admin panel binds to localhost only. For remote access, use an SSH tunnel or a VPN, or create a public domain with a valid certificate for the panel using the <a href="#/panel-domain">Panel Domain</a> feature — never open port 81 directly to the internet.</p>
+  <p>By default, the admin panel binds to localhost only. For remote access, use an SSH tunnel or a VPN, or give the panel its own HTTPS domain with the <a href="#/panel-domain">Panel Domain</a> feature — never open port 81 directly to the internet.</p>
 </div>
 <pre><code># SSH tunnel to the panel
 ssh -L 81:127.0.0.1:81 &lt;server&gt;
@@ -66,22 +60,23 @@ ssh -L 81:127.0.0.1:81 &lt;server&gt;
 <table>
   <thead><tr><th>Variable</th><th>Default</th><th>Description</th></tr></thead>
   <tbody>
-    <tr><td><code>PPM_DATA_DIR</code></td><td><code>/data</code></td><td>State directory: the SQLite database, certificates, route snapshots, and the ACME account</td></tr>
+    <tr><td><code>PPM_DATA_DIR</code></td><td><code>/data</code></td><td>State directory: SQLite database, certificates, ACME account, GeoIP/ASN databases, encryption key</td></tr>
     <tr><td><code>PPM_ADMIN_ADDR</code></td><td><code>0.0.0.0:81</code></td><td>Listen address of the API and panel inside the container</td></tr>
     <tr><td><code>PPM_HTTP_ADDR</code></td><td><code>0.0.0.0:80</code></td><td>HTTP listen address of the data plane</td></tr>
     <tr><td><code>PPM_HTTPS_ADDR</code></td><td><code>0.0.0.0:443</code></td><td>HTTPS listen address of the data plane</td></tr>
     <tr><td><code>PPM_WEB_DIR</code></td><td><code>/app/frontend</code></td><td>Path to the panel's built files inside the image</td></tr>
-    <tr><td><code>PPM_ACME_EMAIL</code></td><td>—</td><td>Contact email for the ACME account; without it, the ACME module stays disabled and its status is reported as "not configured"</td></tr>
-    <tr><td><code>PPM_ACME_STAGING</code></td><td>—</td><td>With the value <code>1</code>, the Let's Encrypt Staging directory is used (for testing)</td></tr>
-    <tr><td><code>PPM_ACME_DIRECTORY</code></td><td>—</td><td>URL of a custom ACME directory; takes precedence over Staging</td></tr>
+    <tr><td><code>PPM_ACME_EMAIL</code></td><td>—</td><td>Contact email for the ACME account; without it, ACME issuance is disabled and reported as "not configured"</td></tr>
+    <tr><td><code>PPM_ACME_STAGING</code></td><td>—</td><td>With the value <code>1</code>, the Let's Encrypt staging directory is used (for testing)</td></tr>
+    <tr><td><code>PPM_ACME_DIRECTORY</code></td><td>—</td><td>URL of a custom ACME directory; takes precedence over staging</td></tr>
     <tr><td><code>PPM_ACME_ROOT_CA</code></td><td>—</td><td>Custom root CA for ACME test environments such as Pebble</td></tr>
-    <tr><td><code>PPM_DISABLE_IPV6</code></td><td>—</td><td>On hosts without IPv6, restricts the data plane's listen behavior</td></tr>
+    <tr><td><code>PPM_ENCRYPTION_KEY</code></td><td>—</td><td>Base64 32-byte master key for encryption at rest; without it, a key file is generated in <code>/data</code></td></tr>
+    <tr><td><code>PPM_PANEL_SECRET_PATH</code></td><td>—</td><td>Forces the secret panel path (empty forces it off) — recovery override for the Settings value</td></tr>
   </tbody>
 </table>
 
 <h2>Health Check</h2>
 <pre><code>curl -fsS http://127.0.0.1:81/api/health</code></pre>
-<p>A healthy response means the binary is up and the API is responding. The next step is <a href="#/first-setup">First Setup</a> and creating the first administrator.</p>
+<p>A healthy response means the binary is up and the API is responding. The next step is <a href="#/first-setup">First Setup</a>: create the first administrator, enable two-factor authentication, and point your first domain at the server.</p>
 
 <h2>State on Disk</h2>
-<p>All state lives in a single <code>/data</code> volume: <code>database.sqlite</code> (all panel entities), the <code>certs/</code> directory (certificates and keys), route snapshots, and the <code>acme/</code> directory (ACME account credentials with 0600 file permissions). That single directory is enough for backup and migration; details are in <a href="#/deploy-ops">Deployment and Backup</a>.</p>
+<p>All state lives in the single <code>/data</code> volume: <code>database.sqlite</code> (all panel entities, logs, samples), the <code>certs/</code> directory, the <code>acme/</code> account (0600), <code>jwt.secret</code> and <code>encryption.key</code> (0600), and the GeoIP/ASN databases that download themselves. That one volume is the whole backup; details are in <a href="#/deploy-ops">Deployment and Backup</a>.</p>

@@ -166,6 +166,28 @@ async fn cf_result(
 fn token_or_400(store: &Store) -> Result<String, (StatusCode, Json<Value>)> {
     stored_token(store).ok_or_else(|| bad("cloudflare_not_connected"))
 }
+/// Cloudflare zone/record/certificate ids are opaque hex strings.
+/// Same rule as the AI tools' `arg_cf_id` (ai.rs): at most 64 chars
+/// of `[A-Za-z0-9_-]`. Anything else (slashes, dots, `%`, `?`, `#`,
+/// whitespace, empty) is refused with 400 before any outbound call,
+/// so a path parameter can never rewrite the API path the stored
+/// token is sent to.
+fn valid_cf_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn require_cf_id(id: &str) -> Result<(), (StatusCode, Json<Value>)> {
+    if valid_cf_id(id) {
+        Ok(())
+    } else {
+        Err(bad("invalid_cloudflare_id"))
+    }
+}
+
 
 // ---------- status / token ----------
 
@@ -364,6 +386,7 @@ pub async fn dns_list_h(
     Path(zid): Path<String>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
     let token = token_or_400(&st.store)?;
     let result = cf_result(
         &token,
@@ -386,6 +409,7 @@ pub async fn dns_create_h(
     Json(body): Json<Value>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
     let token = token_or_400(&st.store)?;
     let payload = dns_payload(&body)?;
     let created = cf_result(
@@ -407,6 +431,8 @@ pub async fn dns_update_h(
     Json(body): Json<Value>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
+    require_cf_id(&rid)?;
     let token = token_or_400(&st.store)?;
     let payload = dns_payload(&body)?;
     let updated = cf_result(
@@ -427,6 +453,8 @@ pub async fn dns_delete_h(
     Path((zid, rid)): Path<(String, String)>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
+    require_cf_id(&rid)?;
     let token = token_or_400(&st.store)?;
     cf_result(
         &token,
@@ -533,6 +561,7 @@ pub async fn settings_get_h(
     Path(zid): Path<String>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
     let token = token_or_400(&st.store)?;
     let result = cf_result(
         &token,
@@ -562,6 +591,7 @@ pub async fn settings_patch_h(
     Json(body): Json<Value>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
     let token = token_or_400(&st.store)?;
     let wire = denormalize_setting(&key, &body["value"])
         .ok_or_else(|| bad("invalid_setting_key_or_value"))?;
@@ -588,6 +618,7 @@ pub async fn purge_h(
     Json(body): Json<Value>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
     let token = token_or_400(&st.store)?;
     let payload = if body["everything"].as_bool() == Some(true) {
         json!({ "purge_everything": true })
@@ -641,6 +672,7 @@ pub async fn cache_settings_get_h(
     Path(zid): Path<String>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
     let token = token_or_400(&st.store)?;
     Ok(Json(cache_settings_json(&token, &zid).await))
 }
@@ -652,6 +684,7 @@ pub async fn cache_settings_patch_h(
     Json(body): Json<Value>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
     let token = token_or_400(&st.store)?;
     let mut touched = false;
     for (field, feature) in [
@@ -737,6 +770,7 @@ pub async fn origin_certs_list_h(
     Path(zid): Path<String>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
     let token = token_or_400(&st.store)?;
     let result = cf_result(
         &token,
@@ -759,6 +793,7 @@ pub async fn origin_certs_create_h(
     Json(body): Json<Value>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&zid)?;
     let token = token_or_400(&st.store)?;
 
     let hostnames: Vec<String> = body["hostnames"]
@@ -881,6 +916,7 @@ pub async fn origin_certs_delete_h(
     Path(id): Path<String>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    require_cf_id(&id)?;
     let token = token_or_400(&st.store)?;
     cf_result(
         &token,
@@ -1056,6 +1092,43 @@ mod tests {
             }
         }
         assert!(generate_csr(&hostnames, "dsa").is_err());
+    }
+
+    #[test]
+    fn cf_ids_cannot_rewrite_api_path() {
+        // Same accept set as ai.rs arg_cf_id.
+        for good in [
+            "023e105f4ecef8ad9ca31a8372d0c353",
+            "a",
+            "zone_id-1",
+            "A_B-c9",
+        ] {
+            assert!(valid_cf_id(good), "{good} must be accepted");
+            assert!(require_cf_id(good).is_ok());
+        }
+        assert!(valid_cf_id(&"x".repeat(64)));
+        for bad_id in [
+            "",
+            "../../user/tokens",
+            "..",
+            "a/b",
+            "a.b",
+            "a%2fb",
+            "a%2Fb",
+            "a?zone_id=x",
+            "a#frag",
+            "a b",
+            " a",
+            "a ",
+            "a\\b",
+            "a:b",
+            "caf\u{e9}",
+        ] {
+            assert!(!valid_cf_id(bad_id), "{bad_id:?} must be refused");
+            let (status, _) = require_cf_id(bad_id).unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        assert!(!valid_cf_id(&"x".repeat(65)));
     }
 
     #[test]

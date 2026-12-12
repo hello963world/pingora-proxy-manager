@@ -80,21 +80,27 @@ fn ct_eq(a: &str, b: &str) -> bool {
 /// the previous, current and next 30-second steps (clock skew window).
 /// Anything that is not exactly 6 ASCII digits is rejected up front.
 pub fn verify(secret_base32: &str, code: &str, now: i64) -> bool {
+    verify_counter(secret_base32, code, now).is_some()
+}
+
+/// Like `verify`, but returns the matched time-step counter so the
+/// caller can reject replay of the same code inside its validity
+/// window (audit S5): a counter at or below the last accepted one
+/// for the user must never be accepted again.
+pub fn verify_counter(secret_base32: &str, code: &str, now: i64) -> Option<i64> {
     let code = code.trim();
     if code.len() != TOTP_DIGITS as usize || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let secret = match decode_secret(secret_base32) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
+    let secret = decode_secret(secret_base32).ok()?;
     for step in [-1i64, 0, 1] {
-        let candidate = format_code(totp(&secret, now + step * TOTP_STEP_SECS, TOTP_DIGITS), TOTP_DIGITS);
+        let t = now + step * TOTP_STEP_SECS;
+        let candidate = format_code(totp(&secret, t, TOTP_DIGITS), TOTP_DIGITS);
         if ct_eq(&candidate, code) {
-            return true;
+            return Some(t.div_euclid(TOTP_STEP_SECS));
         }
     }
-    false
+    None
 }
 
 fn percent_encode(s: &str) -> String {

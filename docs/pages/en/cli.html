@@ -1,5 +1,5 @@
 <h1>Complete CLI Guide — the <code>ppm</code> Command</h1>
-<p>The Pingora Proxy Manager command-line client is a single Rust binary named <code>ppm</code> that works against the same REST API as the panel. Everything that can be done from the web interface — managing hosts, certificates, users, settings, logs, and Cloudflare — can also be done from the CLI, and its output is designed for both interactive use (a readable table) and scripting (<code>--json</code>).</p>
+<p>The Pingora Proxy Manager command-line client is a single Rust binary named <code>ppm</code> that works against the same REST API as the panel. Hosts, certificates, users, settings, logs, and Cloudflare can be managed from the CLI; newer panel areas (DDoS status, GeoDNS, checklists, performance tests, Origin CA, load-balancer/geo editors) are panel/API-only for now, though host fields can ride in <code>--data</code> JSON, and its output is designed for both interactive use (a readable table) and scripting (<code>--json</code>).</p>
 
 <h2>Building and Installing</h2>
 <p>The CLI source lives in the repository's <code>cli/</code> directory and has no runtime dependencies; the output is a standalone binary:</p>
@@ -74,7 +74,7 @@ Password: ********
 <tbody>
 <tr><td><code>ppm dashboard</code></td><td>Dashboard summary: resource counts, certificates nearing expiry, and the server version</td></tr>
 <tr><td><code>ppm system</code></td><td>Live resource usage of the host and the container</td></tr>
-<tr><td><code>ppm system history [--minutes N]</code></td><td>Resource sampling history; the allowed range is 5 to 1440 minutes, default 30; includes network in/out rates</td></tr>
+<tr><td><code>ppm system history [--minutes N]</code></td><td>Resource sampling history; the allowed range is 1 to 10080 minutes (1 minute to 1 week), default 30; includes network in/out rates</td></tr>
 <tr><td><code>ppm settings get</code></td><td>Print the complete panel settings document</td></tr>
 <tr><td><code>ppm settings set &lt;KEY&gt; &lt;JSON&gt;</code></td><td>Change one key and save the whole document; the value is read as JSON, and a plain word is stored as a string</td></tr>
 <tr><td><code>ppm panel-domain get</code></td><td>The status of the panel's own domain and the progress of its certificate issuance</td></tr>
@@ -201,3 +201,6 @@ ppm cloudflare dns create --type A --name www.example.com --content 203.0.113.10
 ppm cloudflare settings set always_use_https true
 ppm cloudflare purge --all</code></pre>
 <div class="callout"><p>The Cloudflare token is never returned in full in any CLI or API output; only the masked form is visible in <code>status</code>, and it is not present at all in the <code>GET /api/settings</code> response.</p></div>
+
+<h2>OTP Step-Up</h2>
+<p>When your account has two-factor authentication, sensitive commands (deletes, settings, token operations, certificate download) are gated server-side. The CLI error tells you to run <code dir="ltr">ppm step-up</code> — it prompts for the one-time code (or take <code dir="ltr">--code</code>) and opens the same 5-minute window as the panel; then re-run your command.</p>

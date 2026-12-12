@@ -19,7 +19,10 @@
 # deploy/deploy-test.sh). The test server NEVER builds; it only loads.
 #
 # Usage:
-#   deploy/build-image.sh           full build + assemble
+#   deploy/build-image.sh           full build + assemble (amd64)
+#   deploy/build-image.sh arm64     cross-build + assemble linux/arm64
+#                                   (cargo-zigbuild + zig, no apt;
+#                                   output deploy/ppm-image-arm64.tar)
 #   deploy/build-image.sh --check   prerequisite check only (dry run:
 #                                   verifies tools/paths, builds nothing)
 #
@@ -48,8 +51,26 @@ SERVER_DIR="$PROJECT_ROOT/server"
 WEB_DIR="$PROJECT_ROOT/web"
 IMAGE_TAG="pingora-proxy-manager:0.1.0"
 BASE_IMAGE="ubuntu:24.04"
-OUT_TAR="$SCRIPT_DIR/ppm-image.tar"
 CRANE="${CRANE:-$HOME/workspace/tools/crane}"
+
+# Architecture: amd64 (default, native) or arm64 (cross via cargo-zigbuild
+# + zig cc wrappers in ~/workspace/tools; glibc pinned to 2.39 to match
+# the ubuntu:24.04 base). Usage: build-image.sh [amd64|arm64] [--check]
+ARCH="amd64"
+for arg in "$@"; do
+  case "$arg" in
+    amd64|arm64) ARCH="$arg" ;;
+    --check) ;;
+    *) echo "unknown argument: $arg (expected amd64|arm64|--check)" >&2; exit 2 ;;
+  esac
+done
+if [ "$ARCH" = "arm64" ]; then
+  PLATFORM="linux/arm64"
+  OUT_TAR="$SCRIPT_DIR/ppm-image-arm64.tar"
+else
+  PLATFORM="linux/amd64"
+  OUT_TAR="$SCRIPT_DIR/ppm-image.tar"
+fi
 
 # --- build environment -----------------------------------------------------
 # Single source of truth: server/build-env.sh (cargo home, Go, libclang,
@@ -92,17 +113,34 @@ check_prereqs() {
   return "$fail"
 }
 
-if [ "${1:-}" = "--check" ]; then
-  check_prereqs
-  exit $?
-fi
+for arg in "$@"; do
+  if [ "$arg" = "--check" ]; then
+    check_prereqs
+    exit $?
+  fi
+done
 
 check_prereqs >/dev/null
 
 # --- 1. Rust release binary -------------------------------------------------
-echo "== cargo build --release =="
-(cd "$SERVER_DIR" && cargo build --release --locked)
-BINARY="$SERVER_DIR/target/release/pingora-proxy-manager"
+if [ "$ARCH" = "arm64" ]; then
+  echo "== cargo zigbuild --release (aarch64, glibc 2.39) =="
+  export PATH="$HOME/workspace/tools/bin:$HOME/workspace/tools:$PATH"
+  # Do NOT set CC/CXX/AR to the zig-*-aarch64 wrappers here: cc-rs then
+  # passes --target=aarch64-unknown-linux-gnu, which zig rejects
+  # (UnknownOperatingSystem). cargo-zigbuild generates its own correct
+  # wrappers. Proven on the arm64 build, 2026-12-12.
+  unset CC_aarch64_unknown_linux_gnu CXX_aarch64_unknown_linux_gnu \
+        AR_aarch64_unknown_linux_gnu
+  export BINDGEN_EXTRA_CLANG_ARGS="${BINDGEN_EXTRA_CLANG_ARGS:-} --target=aarch64-linux-gnu"
+  (cd "$SERVER_DIR" && cargo-zigbuild zigbuild --release --locked \
+     --target aarch64-unknown-linux-gnu.2.39)
+  BINARY="$SERVER_DIR/target/aarch64-unknown-linux-gnu/release/pingora-proxy-manager"
+else
+  echo "== cargo build --release =="
+  (cd "$SERVER_DIR" && cargo build --release --locked)
+  BINARY="$SERVER_DIR/target/release/pingora-proxy-manager"
+fi
 [ -x "$BINARY" ] || { echo "binary missing after build: $BINARY" >&2; exit 1; }
 
 # --- 2. Frontend dist (rebuild only when stale) -----------------------------
@@ -130,7 +168,7 @@ fi
 # --- 3. Stage the image layer ------------------------------------------------
 # Staging lives in the workspace, not /tmp (512MB tmpfs).
 STAGE="$(mktemp -d "$SCRIPT_DIR/.staging.XXXXXX")"
-RAW_TAR="$SCRIPT_DIR/.ppm-image-raw.tar"
+RAW_TAR="$SCRIPT_DIR/.ppm-image-raw-$ARCH.tar"
 cleanup() { rm -rf "$STAGE" "$RAW_TAR"; }
 trap cleanup EXIT
 
@@ -204,7 +242,7 @@ tar --sort=name --numeric-owner --owner=10001 --group=10001 \
 # --- 4. Append layer onto the base image -------------------------------------
 echo "== crane append ($BASE_IMAGE + layer) =="
 "$CRANE" append \
-  --platform linux/amd64 \
+  --platform "$PLATFORM" \
   --base "$BASE_IMAGE" \
   --new_layer "$LAYER_TAR" \
   --new_tag "$IMAGE_TAG" \

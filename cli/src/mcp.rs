@@ -32,6 +32,7 @@ pub fn all_tools() -> Vec<ToolDef> {
     let mut tools = core_tools();
     tools.extend(crate::mcp_resources::tools());
     tools.extend(crate::mcp_cloudflare::tools());
+    tools.extend(crate::mcp_extras::tools());
     tools
 }
 
@@ -266,8 +267,8 @@ fn system_history(client: &Client, args: &Value) -> Result<Value> {
         Some(minutes) => {
             let minutes = minutes
                 .as_u64()
-                .filter(|minutes| (5..=1440).contains(minutes))
-                .ok_or_else(|| anyhow!("minutes must be an integer between 5 and 1440"))?;
+                .filter(|minutes| (1..=10080).contains(minutes))
+                .ok_or_else(|| anyhow!("minutes must be an integer between 1 and 10080"))?;
             client.get(&format!("/api/system/history?minutes={minutes}"))
         }
     }
@@ -283,6 +284,7 @@ fn settings_set(client: &Client, args: &Value) -> Result<Value> {
     let args = arguments(args)?;
     ensure_no_unexpected(&args, &["key", "value"])?;
     let key = required_string(&args, "key")?;
+    crate::client::check_settings_key(key)?;
     if !args.contains_key("value") {
         return Err(anyhow!("missing required argument: value"));
     }
@@ -368,8 +370,8 @@ fn core_tools() -> Vec<ToolDef> {
                 json!({
                     "minutes": {
                         "type": "integer",
-                        "minimum": 5,
-                        "maximum": 1440,
+                        "minimum": 1,
+                        "maximum": 10080,
                         "default": 30,
                         "description": "History window in minutes."
                     }

@@ -1,62 +1,56 @@
 <h1>نصب و اجرا</h1>
-<p class="lede">سرویس به‌صورت یک ایمیج داکر منتشر می‌شود: یک باینری Rust که هم دیتا‌پلین Pingora ‏(پورت‌های ۸۰ و ۴۴۳) و هم API و پنل مدیریت ‏(پورت ۸۱) را در خود دارد. در ایمیج هیچ مرحلهٔ Node.js وجود ندارد — فرانت‌اند از قبل بیلد شده و داخل ایمیج قرار می‌گیرد.</p>
+<p class="lede">سرویس یک ایمیج داکر است: یک باینری Rust که دیتا‌پلین Pingora (پورت‌های ۸۰ و ۴۴۳) و API و پنل مدیریت (پورت ۸۱) را در خود دارد. فرانت‌اند داخل ایمیج آماده است و در زمان اجرا Node.js وجود ندارد. همهٔ وضعیت در یک ولوم نام‌دار، <code dir="ltr">ppm-data</code>، نگه داشته می‌شود.</p>
 
 <h2>پیش‌نیازها</h2>
 <ul>
-  <li>Docker و Docker Compose روی میزبان</li>
-  <li>برای بیلد از سورس: Node.js ‏(فقط برای بیلد فرانت‌اند) و تول‌چین Rust — خود ایمیج بیلد را انجام می‌دهد</li>
-  <li>پورت‌های ۸۰ و ۴۴۳ آزاد روی میزبان؛ پورت ۸۰ برای چالش HTTP-01 صدور گواهی هم لازم است</li>
+  <li>داکر با پلاگین Compose و <code dir="ltr">curl</code> برای نصب‌کنندهٔ یک‌دستوری</li>
+  <li><code dir="ltr">git</code> فقط برای مسیر نصب‌کننده/سورس (ریپو را کلون می‌کند)؛ مسیر ایمیج آماده به آن نیاز ندارد</li>
+  <li>پورت‌های ۸۰ و ۴۴۳ آزاد روی هاست؛ پورت ۸۰ برای چالش HTTP-01 صدور گواهی هم لازم است</li>
+  <li>برای بیلد از سورس: Node.js (فقط برای بیلد فرانت‌اند)؛ بیلد Rust داخل بیلد ایمیج انجام می‌شود</li>
 </ul>
 
-<h2>بیلد ایمیج</h2>
-<pre><code># 1. Build the frontend locally (produces web/dist)
-cd web
-npm ci
-npm run build
-cd ..
+<h2>گزینهٔ ۱ — نصب‌کنندهٔ یک‌دستوری</h2>
+<pre><code>curl -fsSL https://raw.githubusercontent.com/hello963world/pingora-proxy-manager/main/install.sh | sh</code></pre>
+<p>نصب‌کننده داکر و Compose را بررسی می‌کند، ریپو را کلون می‌کند (مگر اینکه داخل یک چک‌اوت اجرا شود)، پنل و ایمیج را می‌سازد، کانتینر را با ولوم نام‌دار داده بالا می‌آورد و منتظر پاسخ پنل می‌ماند. ایمیل حساب Let's Encrypt را در همان دستور بدهید تا صدور گواهی از اولین بوت کار کند:</p>
+<pre><code>curl -fsSL https://raw.githubusercontent.com/hello963world/pingora-proxy-manager/main/install.sh \
+  | PPM_ACME_EMAIL=you@example.com sh</code></pre>
+<p><code dir="ltr">PPM_INSTALL_DIR</code> مقصد کلون را عوض می‌کند؛ <code dir="ltr">--dry-run</code> هر دستور را به‌جای اجرا چاپ می‌کند.</p>
 
-# 2. Build the image (Rust stage + runtime stage with the prebuilt dist)
-docker build -t pingora-proxy-manager:0.1.0 .</code></pre>
+<h2>گزینهٔ ۲ — ایمیج آماده (amd64 / arm64)</h2>
+<p>ایمیج‌های آمادهٔ <strong>linux/amd64</strong> و <strong>linux/arm64</strong> (رزبری‌پای، سرورهای ARM) در پوشهٔ <code dir="ltr">releases/</code> ریپو منتشر شده‌اند، هر کدام در دو قسمت با هش SHA-256 و دستور اتصال در <code dir="ltr">releases/README.md</code>. نه git لازم است، نه Node و نه بیلد Rust:</p>
+<pre><code># download the two parts for your architecture from releases/, then:
+cat pingora-proxy-manager-0.1.0.tar.part1 pingora-proxy-manager-0.1.0.tar.part2 \
+  &gt; pingora-proxy-manager-0.1.0.tar
+docker load -i pingora-proxy-manager-0.1.0.tar
+docker run -d --name pingora-proxy-manager --restart unless-stopped \
+  -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
+  -v ppm-data:/data \
+  -e PPM_ACME_EMAIL=you@example.com \
+  pingora-proxy-manager:0.1.0</code></pre>
+<p>برای arm64 از فایل‌های قسمت <code dir="ltr">-arm64</code> و نام تاربال متناظر استفاده کنید. پیش از لود، تاربال متصل‌شده را با SHA-256 منتشرشده در <code dir="ltr">releases/README.md</code> راستی‌آزمایی کنید.</p>
 
-<h2>آماده‌سازی پوشه‌های وضعیت</h2>
-<p>کانتینر با uid ‏۱۰۰۰۱ اجرا می‌شود؛ پوشه‌های bind-mount باید برای همین uid قابل نوشتن باشند (یک بار):</p>
-<pre><code>mkdir -p data letsencrypt
-sudo chown 10001:10001 data letsencrypt</code></pre>
-<div class="callout callout-warn">
-  <p class="callout-title">اگر chown ممکن نیست</p>
-  <p>در فایل Compose خط <code>user: "0:0"</code> را از کامنت درآورید تا کانتینر با root اجرا شود. این فقط یک fallback است؛ حالت پیش‌فرض (uid ‏۱۰۰۰۱) امن‌تر است.</p>
+<h2>گزینهٔ ۳ — بیلد از سورس با Compose</h2>
+<p>فایل <code dir="ltr">docker-compose.yml</code> ریپو قرارداد پشتیبانی‌شده است: ولوم نام‌دار <code dir="ltr">ppm-data</code> برای <code dir="ltr">/data</code> (بدون آماده‌سازی پوشه یا دسترسی روی هاست)، پورت‌های ۸۰/۴۴۳ عمومی و ۸۱ بسته به localhost، چرخش لاگ و عبور <code dir="ltr">PPM_ACME_EMAIL</code> از محیط.</p>
+<pre><code>git clone https://github.com/hello963world/pingora-proxy-manager.git
+cd pingora-proxy-manager
+cd web &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; cd ..
+PPM_ACME_EMAIL=you@example.com docker compose up -d --build</code></pre>
+<div class="callout">
+  <p>مهاجرت از بایند قدیمی <code dir="ltr">./data</code>: محتوایش را یک بار داخل ولوم <code dir="ltr">ppm-data</code> کپی کنید و بعد بایند را حذف کنید. در چیدمان فعلی نه ماونت <code dir="ltr">letsencrypt</code> هست و نه قدم <code dir="ltr">chown</code>.</p>
 </div>
-
-<h2>اجرا با Docker Compose</h2>
-<pre><code>services:
-  app:
-    image: 'pingora-proxy-manager:0.1.0'
-    restart: unless-stopped
-    ports:
-      - '80:80'            # Public HTTP
-      - '443:443'          # Public HTTPS
-      - '127.0.0.1:81:81'  # Admin panel (local only by default)
-    volumes:
-      - ./data:/data
-      - ./letsencrypt:/etc/letsencrypt
-    logging:
-      options:
-        max-size: '10m'
-        max-file: '3'</code></pre>
-<pre><code>docker compose up -d</code></pre>
 
 <h2>پورت‌ها</h2>
 <table>
   <thead><tr><th>پورت</th><th>نقش</th><th>دسترسی پیش‌فرض</th></tr></thead>
   <tbody>
-    <tr><td>80</td><td>HTTP عمومی — چالش ACME ‏(HTTP-01) و ریدایرکت به HTTPS</td><td>عمومی</td></tr>
-    <tr><td>443</td><td>HTTPS عمومی — دیتا‌پلین Pingora با انتخاب گواهی per-SNI</td><td>عمومی</td></tr>
-    <tr><td>81</td><td>پنل مدیریت و API کنترل‌پلین</td><td>فقط <code>127.0.0.1</code></td></tr>
+    <tr><td>۸۰</td><td>HTTP عمومی — چالش ACME (HTTP-01) و ریدایرکت به HTTPS</td><td>عمومی</td></tr>
+    <tr><td>۴۴۳</td><td>HTTPS عمومی — دیتا‌پلین Pingora با انتخاب گواهی per-SNI</td><td>عمومی</td></tr>
+    <tr><td>۸۱</td><td>پنل مدیریت و API کنترل‌پلین</td><td>فقط <code dir="ltr">127.0.0.1</code></td></tr>
   </tbody>
 </table>
 <div class="callout callout-danger">
   <p class="callout-title">پورت ۸۱ را عمومی نکنید</p>
-  <p>پنل مدیریت به‌صورت پیش‌فرض فقط روی لوکال‌هاست bind می‌شود. برای دسترسی از راه دور از تونل SSH یا VPN استفاده کنید، یا برای پنل یک دامنهٔ عمومی با گواهی معتبر از قابلیت <a href="#/panel-domain">دامنهٔ پنل</a> بسازید — هرگز پورت ۸۱ را مستقیم روی اینترنت باز نکنید.</p>
+  <p>پنل مدیریت به‌صورت پیش‌فرض فقط به localhost بسته می‌شود. برای دسترسی از راه دور از تونل SSH یا VPN استفاده کنید، یا با قابلیت <a href="#/panel-domain">دامنهٔ پنل</a> به پنل دامنهٔ HTTPS خودش را بدهید — هرگز پورت ۸۱ را مستقیم به اینترنت باز نکنید.</p>
 </div>
 <pre><code># SSH tunnel to the panel
 ssh -L 81:127.0.0.1:81 &lt;server&gt;
@@ -66,22 +60,23 @@ ssh -L 81:127.0.0.1:81 &lt;server&gt;
 <table>
   <thead><tr><th>متغیر</th><th>پیش‌فرض</th><th>توضیح</th></tr></thead>
   <tbody>
-    <tr><td><code>PPM_DATA_DIR</code></td><td><code>/data</code></td><td>پوشهٔ وضعیت: دیتابیس SQLite، گواهی‌ها، اسنپ‌شات مسیرها و اکانت ACME</td></tr>
-    <tr><td><code>PPM_ADMIN_ADDR</code></td><td><code>0.0.0.0:81</code></td><td>آدرس گوش‌دادن API و پنل داخل کانتینر</td></tr>
-    <tr><td><code>PPM_HTTP_ADDR</code></td><td><code>0.0.0.0:80</code></td><td>آدرس گوش‌دادن HTTP دیتا‌پلین</td></tr>
-    <tr><td><code>PPM_HTTPS_ADDR</code></td><td><code>0.0.0.0:443</code></td><td>آدرس گوش‌دادن HTTPS دیتا‌پلین</td></tr>
-    <tr><td><code>PPM_WEB_DIR</code></td><td><code>/app/frontend</code></td><td>مسیر فایل‌های بیلدشدهٔ پنل داخل ایمیج</td></tr>
-    <tr><td><code>PPM_ACME_EMAIL</code></td><td>—</td><td>ایمیل تماس اکانت ACME؛ بدون آن ماژول ACME غیرفعال می‌ماند و وضعیت «پیکربندی‌نشده» گزارش می‌شود</td></tr>
-    <tr><td><code>PPM_ACME_STAGING</code></td><td>—</td><td>با مقدار <code>1</code> دایرکتوری Staging ‏Let's Encrypt استفاده می‌شود (برای تست)</td></tr>
-    <tr><td><code>PPM_ACME_DIRECTORY</code></td><td>—</td><td>نشانی دایرکتوری ACME سفارشی؛ بر Staging اولویت دارد</td></tr>
-    <tr><td><code>PPM_ACME_ROOT_CA</code></td><td>—</td><td>CA ریشهٔ سفارشی برای محیط‌های تست ACME مثل Pebble</td></tr>
-    <tr><td><code>PPM_DISABLE_IPV6</code></td><td>—</td><td>روی میزبان‌های بدون IPv6 رفتار listen دیتا‌پلین را محدود می‌کند</td></tr>
+    <tr><td><code dir="ltr">PPM_DATA_DIR</code></td><td><code dir="ltr">/data</code></td><td>پوشهٔ وضعیت: دیتابیس SQLite، گواهی‌ها، حساب ACME، دیتابیس‌های GeoIP/ASN، کلید رمزنگاری</td></tr>
+    <tr><td><code dir="ltr">PPM_ADMIN_ADDR</code></td><td><code dir="ltr">0.0.0.0:81</code></td><td>آدرس شنود API و پنل داخل کانتینر</td></tr>
+    <tr><td><code dir="ltr">PPM_HTTP_ADDR</code></td><td><code dir="ltr">0.0.0.0:80</code></td><td>آدرس شنود HTTP دیتا‌پلین</td></tr>
+    <tr><td><code dir="ltr">PPM_HTTPS_ADDR</code></td><td><code dir="ltr">0.0.0.0:443</code></td><td>آدرس شنود HTTPS دیتا‌پلین</td></tr>
+    <tr><td><code dir="ltr">PPM_WEB_DIR</code></td><td><code dir="ltr">/app/frontend</code></td><td>مسیر فایل‌های بیلدشدهٔ پنل داخل ایمیج</td></tr>
+    <tr><td><code dir="ltr">PPM_ACME_EMAIL</code></td><td>—</td><td>ایمیل تماس حساب ACME؛ بدون آن صدور ACME غیرفعال است و «پیکربندی‌نشده» گزارش می‌شود</td></tr>
+    <tr><td><code dir="ltr">PPM_ACME_STAGING</code></td><td>—</td><td>با مقدار <code dir="ltr">1</code> دایرکتوری staging مربوط به Let's Encrypt استفاده می‌شود (برای تست)</td></tr>
+    <tr><td><code dir="ltr">PPM_ACME_DIRECTORY</code></td><td>—</td><td>URL دایرکتوری ACME سفارشی؛ بر staging اولویت دارد</td></tr>
+    <tr><td><code dir="ltr">PPM_ACME_ROOT_CA</code></td><td>—</td><td>Root CA سفارشی برای محیط‌های تست ACME مثل Pebble</td></tr>
+    <tr><td><code dir="ltr">PPM_ENCRYPTION_KEY</code></td><td>—</td><td>کلید اصلی ۳۲ بایتی base64 برای رمزنگاری در حالت ذخیره؛ بدون آن فایل کلید در <code dir="ltr">/data</code> ساخته می‌شود</td></tr>
+    <tr><td><code dir="ltr">PPM_PANEL_SECRET_PATH</code></td><td>—</td><td>مسیر مخفی پنل را اجبار می‌کند (خالی یعنی اجبار خاموش) — راه بازیابی روی مقدار تنظیمات</td></tr>
   </tbody>
 </table>
 
 <h2>بررسی سلامت</h2>
 <pre><code>curl -fsS http://127.0.0.1:81/api/health</code></pre>
-<p>پاسخ سالم یعنی باینری بالا آمده و API پاسخ می‌دهد. قدم بعدی <a href="#/first-setup">راه‌اندازی اولیه</a> و ساخت اولین مدیر است.</p>
+<p>پاسخ سالم یعنی باینری بالا آمده و API پاسخ می‌دهد. قدم بعدی <a href="#/first-setup">راه‌اندازی اولیه</a> است: اولین مدیر را بسازید، احراز هویت دومرحله‌ای را روشن کنید و اولین دامنه را به سرور اشاره دهید.</p>
 
 <h2>وضعیت روی دیسک</h2>
-<p>همهٔ وضعیت در یک والیوم <code>/data</code> زندگی می‌کند: <code>database.sqlite</code> ‏(همهٔ موجودیت‌های پنل)، پوشهٔ <code>certs/</code> ‏(گواهی‌ها و کلیدها)، اسنپ‌شات مسیرها و پوشهٔ <code>acme/</code> ‏(اعتبار اکانت ACME با دسترسی فایل ۰۶۰۰). برای بکاپ و جابه‌جایی همین یک پوشه کافی است؛ جزئیات در <a href="#/deploy-ops">استقرار و بکاپ</a>.</p>
+<p>همهٔ وضعیت در همان ولوم <code dir="ltr">/data</code> است: <code dir="ltr">database.sqlite</code> (همهٔ موجودیت‌های پنل، لاگ‌ها، نمونه‌ها)، پوشهٔ <code dir="ltr">certs/</code>، حساب <code dir="ltr">acme/</code> با دسترسی ۰۶۰۰، <code dir="ltr">jwt.secret</code> و <code dir="ltr">encryption.key</code> با دسترسی ۰۶۰۰ و دیتابیس‌های GeoIP/ASN که خودشان دانلود می‌شوند. همان یک ولوم کل بکاپ است؛ جزئیات در <a href="#/deploy-ops">استقرار و بکاپ</a>.</p>

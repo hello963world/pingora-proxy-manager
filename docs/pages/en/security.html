@@ -1,0 +1,35 @@
+<h1>Security</h1>
+<p>Security in Pingora Proxy Manager is layered: 30 live security checks with remediation, OTP step-up for sensitive operations, encryption at rest with integrity protection, strict panel hardening, and the data-plane guards (SSRF, exploit blocking, DDoS, bot challenge). This page covers the checks, step-up, and encryption; see also <a href="#/ddos">DDoS Protection</a> and <a href="#/stealth-bot">Panel Stealth and Bot Protection</a>.</p>
+
+<h2>Security Checks</h2>
+<p>The Security page (admin only) evaluates 30 checks against live state and sorts them fail → warn → info → pass, with a summary and a problems-only filter. Groups include: administrator two-factor authentication, panel HTTPS, private-upstream exposure, Force SSL and HSTS coverage, certificate expiry, chain and key strength, session timeout, secret-file permissions, ACME configuration, login limiter, admin count, Cloudflare token, block-exploits coverage, stream exposure, access-list coverage, data integrity, security headers on your hosts (probed live), password age, disk and memory pressure, backup status, error rate, failed logins, direct panel-port exposure, and version. Every check carries a remediation line; several link straight to the fixing page, and the <a href="#/checklists">Checklists</a> can apply many of the fixes.</p>
+<p>A background health check re-runs key signals every 5 minutes while the panel is open. A new or worsened problem raises a danger notification with a distinct sound; the same problem does not repeat, and recovery clears silently.</p>
+
+<h2>OTP Step-Up</h2>
+<p>When your account has TOTP two-factor authentication enabled, sensitive operations additionally require a fresh one-time code: user management, settings changes, panel-domain changes, Cloudflare token and purge, Origin CA create/revoke, certificate download and delete, host/stream/access-list deletes, cache clear, DDoS unban, GeoIP update, checklist fixes, and approving assistant changes. The panel asks for the code in a modal and retries your action; one confirmation opens a 5-minute window. Reads are never gated, and accounts without 2FA are not gated either — the security checks keep flagging missing 2FA instead of locking anyone out. The CLI equivalent is <code dir="ltr">ppm step-up</code>. Enable 2FA in <a href="#/profile-2fa">Profile</a>.</p>
+
+<h2>Encryption at Rest</h2>
+<table>
+<thead><tr><th>Layer</th><th>Implementation</th></tr></thead>
+<tbody>
+<tr><td>Transport</td><td>TLS on the panel domain; port 81 bound to localhost by default</td></tr>
+<tr><td>At rest</td><td>AES-256-GCM for assistant message content and metadata, conversation titles, AI provider API keys, the Cloudflare token, and TOTP secrets; ciphertext is bound to its field so it cannot be moved between fields</td></tr>
+<tr><td>Integrity</td><td>Per-message HMAC-SHA256 with a separately derived subkey; a tampered message is flagged in the archive, excluded from model history, and its pending actions can never execute</td></tr>
+</tbody>
+</table>
+<p>The master key is generated on first boot at <code dir="ltr">/data/encryption.key</code> (0600), or supplied via <code dir="ltr">PPM_ENCRYPTION_KEY</code>. Existing plaintext is migrated in place on boot. A wrong or missing key for an already-encrypted database is a loud boot error, never a silent plaintext fallback. The key lives in the same volume as the database: it protects against a leaked or copied database, not a full volume compromise — backups must include the key file or chats and secrets are unrecoverable. Recovery-code and password hashes stay hashes; they are never encrypted because they never need to be read back.</p>
+<div class="callout">
+<p>True end-to-end encryption of assistant chats is impossible by design: the server must read messages to call your AI provider. TLS plus AES-256-GCM at rest plus HMAC integrity and prompt-injection defenses are the honest ceiling.</p>
+</div>
+
+<h2>Panel Hardening</h2>
+<ul>
+<li>Content-Security-Policy (self-only scripts with a hash for the boot script), <code>X-Frame-Options: DENY</code>, <code>nosniff</code>, <code>Referrer-Policy: no-referrer</code>, minimal Permissions-Policy, COOP/CORP same-origin, HSTS on HTTPS, <code>Cache-Control: no-store</code> on the API</li>
+<li>2 MiB request-body cap on the admin API, per-route timeouts, no CORS layer, cross-origin mutations rejected</li>
+<li>Password change, 2FA enable/disable, recovery-code regeneration, and admin password reset revoke all previous sessions</li>
+<li>Login limiter plus progressive delay and a cross-account IP ban after repeated failures; whitelisted IPs and loopback are exempt</li>
+<li>Internal error details are scrubbed from API responses; static-file traversal (including encoded and symlink escapes) returns 404</li>
+</ul>
+
+<h2>Example</h2>
+<p>A fresh install typically shows one fail — administrator 2FA — and warnings for HSTS and backup. Enable 2FA in Profile (which also activates step-up), apply the HSTS fix from the security checklist, back up the volume including <code dir="ltr">encryption.key</code>, and re-run the checks to a clean summary.</p>

@@ -1,5 +1,5 @@
 <h1>MCP Server — Connecting Models to the Panel</h1>
-<p>The <code>ppm</code> binary has a built-in <a href="https://modelcontextprotocol.io">Model Context Protocol</a> server that exposes all of the panel's capabilities as "tools" to MCP clients (language models and compatible tools). The server runs over <code>stdio</code>, connects to the same panel API, and uses the same CLI configuration — with no extra network port and no separate service.</p>
+<p>The <code>ppm</code> binary has a built-in <a href="https://modelcontextprotocol.io">Model Context Protocol</a> server that exposes the panel's core capabilities — state, resources, and Cloudflare — as "tools" to MCP clients (language models and compatible tools). The server runs over <code>stdio</code>, connects to the same panel API, and uses the same CLI configuration — with no extra network port and no separate service.</p>
 
 <h2>Running It</h2>
 <pre><code>ppm mcp</code></pre>
@@ -195,3 +195,6 @@
 </tbody>
 </table>
 <div class="callout"><p>Delete and modify tools run without interactive confirmation, and all 72 tools are available with any valid token. If you connect the MCP server to a model, create a separate user with a separate token for it and do not put the main admin token in the client config.</p></div>
+
+<h2>Step-Up and Coverage Gaps</h2>
+<p>Tools that perform sensitive operations obey the same server-side OTP step-up gate as the panel: when the account has two-factor authentication and is not stepped up, the tool returns an error instructing the operator to run <code dir="ltr">ppm step-up</code> in a terminal first. Coverage note: the 72 tools cover core state, resources, and Cloudflare; DDoS, GeoDNS, checklists, performance tests, Origin CA, and load-balancer/geo editing are not MCP tools yet — use the panel, the assistant, or the REST API for those.</p>

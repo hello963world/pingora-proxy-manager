@@ -2,32 +2,41 @@
 
 use crate::auth::verify_password;
 use crate::model::AccessList;
-use crate::validate::ip_matches;
+use crate::validate::{ip_matches, normalize_mapped};
 use std::net::IpAddr;
 
 /// IP leg of the decision: true when the client list does not block `ip`.
-/// - any matching "deny" rule blocks (deny wins),
+/// - any matching "deny" rule blocks (deny wins, regardless of order),
 /// - if "allow" rules exist, one must match,
 /// - no client rules at all means the IP leg passes.
+/// Every rule is evaluated: an early matching "allow" must not shadow a
+/// later "deny". An IPv4-mapped IPv6 client (`::ffff:10.1.2.3`) is
+/// unwrapped first so it matches IPv4 rules.
 pub fn ip_allowed(list: &AccessList, ip: IpAddr) -> bool {
+    let ip = normalize_mapped(ip);
     let mut has_allow = false;
+    let mut allowed = false;
+    let mut denied = false;
     for c in &list.clients {
         match c.directive.as_str() {
             "deny" => {
                 if ip_matches(&c.address, ip) {
-                    return false;
+                    denied = true;
                 }
             }
             "allow" => {
                 has_allow = true;
                 if ip_matches(&c.address, ip) {
-                    return true;
+                    allowed = true;
                 }
             }
             _ => {}
         }
     }
-    !has_allow
+    if denied {
+        return false;
+    }
+    allowed || !has_allow
 }
 
 /// Auth leg: true when there are no auth items, or the supplied
@@ -115,6 +124,62 @@ mod tests {
 
         let l = list(vec![], false, false);
         assert!(decide(&l, ip("8.8.8.8"), None));
+    }
+
+    #[test]
+    fn deny_wins_regardless_of_order() {
+        // The audit case: allow listed before the deny it must not shadow.
+        let l = list(
+            vec![("10.0.0.0/8", "allow"), ("10.9.0.0/16", "deny")],
+            false,
+            false,
+        );
+        assert!(!decide(&l, ip("10.9.1.1"), None));
+        assert!(decide(&l, ip("10.8.1.1"), None));
+        assert!(!decide(&l, ip("8.8.8.8"), None));
+
+        // Same rules, deny first: identical outcome.
+        let l = list(
+            vec![("10.9.0.0/16", "deny"), ("10.0.0.0/8", "allow")],
+            false,
+            false,
+        );
+        assert!(!decide(&l, ip("10.9.1.1"), None));
+        assert!(decide(&l, ip("10.8.1.1"), None));
+
+        // A broad allow cannot override a specific deny in either order.
+        for clients in [
+            vec![("all", "allow"), ("10.9.1.1", "deny")],
+            vec![("10.9.1.1", "deny"), ("all", "allow")],
+        ] {
+            let l = list(clients, false, false);
+            assert!(!decide(&l, ip("10.9.1.1"), None));
+            assert!(decide(&l, ip("10.9.1.2"), None));
+        }
+
+        // Deny-only list: matching client blocked, others pass.
+        let l = list(vec![("10.0.0.0/8", "deny")], false, false);
+        assert!(!decide(&l, ip("10.1.2.3"), None));
+        assert!(decide(&l, ip("8.8.8.8"), None));
+    }
+
+    #[test]
+    fn mapped_ipv6_client_matches_ipv4_rules() {
+        // Allow side: mapped client satisfies an IPv4 allow rule.
+        let l = list(vec![("10.0.0.0/8", "allow")], false, false);
+        assert!(decide(&l, ip("::ffff:10.1.2.3"), None));
+        assert!(decide(&l, ip("::ffff:a01:203"), None));
+        assert!(!decide(&l, ip("::ffff:8.8.8.8"), None));
+
+        // Deny side: mapped client is caught by an IPv4 deny rule, even
+        // when a broad allow precedes it.
+        let l = list(
+            vec![("all", "allow"), ("10.9.0.0/16", "deny")],
+            false,
+            false,
+        );
+        assert!(!decide(&l, ip("::ffff:10.9.1.1"), None));
+        assert!(decide(&l, ip("::ffff:10.8.1.1"), None));
     }
 
     #[test]

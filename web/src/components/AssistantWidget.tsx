@@ -731,17 +731,25 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 		return () => window.removeEventListener("keydown", onKey);
 	}, [open]);
 
+	const dismissAnnouncement = () => {
+		setAnnounced(true);
+		localStorage.setItem(ANNOUNCED_KEY, "1");
+	};
+
+	/* The announcement must not sit over page content indefinitely:
+	   it dismisses itself after 15s (same persisted flag as manual). */
+	useEffect(() => {
+		if (announced || open) return;
+		const timer = window.setTimeout(dismissAnnouncement, 15_000);
+		return () => window.clearTimeout(timer);
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [announced, open]);
 	if (!isAdmin) return null;
 
 	const openChat = () => {
 		setOpen(true);
 		setHasOpened(true);
 		localStorage.setItem(OPENED_KEY, "1");
-		setAnnounced(true);
-		localStorage.setItem(ANNOUNCED_KEY, "1");
-	};
-
-	const dismissAnnouncement = () => {
 		setAnnounced(true);
 		localStorage.setItem(ANNOUNCED_KEY, "1");
 	};
@@ -863,7 +871,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 						initial={reduceMotion ? false : { opacity: 0, transform: "translateY(8px) scale(0.97)" }}
 						animate={{ opacity: 1, transform: "translateY(0px) scale(1)" }}
 						transition={{ duration: reduceMotion ? 0 : 0.35, ease: [0.22, 1, 0.36, 1] }}
-						className="w-72 max-w-[calc(100vw-36px)] rounded-[9px] border bg-card p-4 shadow-2xl"
+						className="w-64 max-w-[calc(100vw-36px)] rounded-[9px] border bg-card p-3 shadow-2xl"
 					>
 						<div className="flex items-start gap-[9px]">
 							<span className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-icon-tile text-icon">

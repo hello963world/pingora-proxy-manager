@@ -63,6 +63,12 @@
 <p>Downloading a certificate is only possible for the admin role and includes the private key; every download is recorded in the audit log. Keep the downloaded file as you would the private key itself.</p>
 </div>
 
+<h2>Cloudflare Origin CA</h2>
+<p>With the Cloudflare integration connected, the Cloudflare page's Origin Certificates tab issues Origin CA certificates: the key pair and CSR are generated locally, Cloudflare signs, and with "install" on, the result is stored here as a custom certificate ready to attach to a host. Origin CA certificates are only trusted behind Cloudflare's proxy — browsers do not trust them directly. The token needs the Zone → SSL and Certificates permission; see <a href="#/cloudflare">Cloudflare Integration</a>.</p>
+
+<h2>Step-Up on Download and Delete</h2>
+<p>Downloading a certificate (which includes the private key) and deleting one require OTP step-up when your account has two-factor authentication enabled, on top of the admin-only gate and audit record.</p>
+
 <h2>Example</h2>
 <p>Issuing a certificate for a site whose proxy host has just been created:</p>
 <pre><code>1. In "Certificates" → "Create New": Issuer = Let's Encrypt

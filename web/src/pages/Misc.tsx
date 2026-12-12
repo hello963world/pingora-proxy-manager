@@ -17,6 +17,7 @@ import {
 	IconLanguage,
 	IconList,
 	IconKey,
+	IconMail,
 	IconLock,
 	IconNetwork,
 	IconPlus,
@@ -104,6 +105,7 @@ function PaginationFooter({
 	totalPages: number;
 	onPage: (page: number) => void;
 }) {
+	const { t } = useLocale();
 	const goTo = (p: number) => (e: React.MouseEvent) => {
 		e.preventDefault();
 		onPage(Math.min(Math.max(1, p), totalPages));
@@ -117,7 +119,7 @@ function PaginationFooter({
 						<PaginationItem>
 							<PaginationLink
 								href="#"
-								aria-label="Previous page"
+								aria-label={t("previousPage")}
 								onClick={goTo(page - 1)}
 								className={page <= 1 ? "pointer-events-none opacity-50" : undefined}
 							>
@@ -145,7 +147,7 @@ function PaginationFooter({
 						<PaginationItem>
 							<PaginationLink
 								href="#"
-								aria-label="Next page"
+								aria-label={t("nextPage")}
 								onClick={goTo(page + 1)}
 								className={page >= totalPages ? "pointer-events-none opacity-50" : undefined}
 							>
@@ -1116,6 +1118,7 @@ function cleanDdosSettings(data: SettingsData): SettingsData {
 		ddos_max_connections_per_ip: Number(data.ddos_max_connections_per_ip),
 		ddos_ban_minutes: Number(data.ddos_ban_minutes),
 		ddos_whitelist: [...new Set(whitelist.map((item) => String(item).trim()).filter(Boolean))],
+		acme_email: String(data.acme_email ?? "").trim(),
 		panel_secret_path: String(data.panel_secret_path ?? "").trim().replace(/^\/+|\/+$/g, ""),
 		decoy_redirect_url: String(data.decoy_redirect_url ?? "").trim(),
 		bot_protection_enabled: Boolean(data.bot_protection_enabled),
@@ -1164,6 +1167,10 @@ function validateDdosSettings(
 	const ipWhitelist = Array.isArray(data.ip_whitelist) ? data.ip_whitelist : [];
 	if (ipWhitelist.some((item) => String(item).trim() && !validIpOrCidr(String(item)))) {
 		return t("ipWhitelistInvalid");
+	}
+	const acmeEmail = String(data.acme_email ?? "").trim();
+	if (acmeEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(acmeEmail)) {
+		return t("validationEmail");
 	}
 	return "";
 }
@@ -1563,7 +1570,7 @@ function StealthSettingsSection({
 								className="flex-1 tabular-nums"
 								dir="ltr"
 								value={String(data.panel_secret_path ?? "")}
-								placeholder="x7k2-panel-9f3a"
+								placeholder={t("secretPathPlaceholder")}
 								invalid={Boolean(secretPath) && !/^[A-Za-z0-9_-]{8,64}$/.test(secretPath)}
 								onChange={(e) => setData((p) => ({ ...p, panel_secret_path: e.target.value }))}
 							/>
@@ -2037,6 +2044,25 @@ export function SettingsPage() {
 									<SettingRow
 										title={
 											<span className="flex items-center gap-2">
+												<IconMail size={16} stroke={1.5} className="shrink-0 text-icon" />
+												{t("acmeEmail")}
+											</span>
+										}
+										desc={t("acmeEmailDesc")}
+									>
+										<Input
+											className="w-[270px]"
+											dir="ltr"
+											type="email"
+											autoComplete="email"
+											placeholder="admin@example.com"
+											value={String(data.acme_email ?? "")}
+											onChange={(e) => setData((p) => ({ ...p, acme_email: e.target.value }))}
+										/>
+									</SettingRow>
+									<SettingRow
+										title={
+											<span className="flex items-center gap-2">
 												<IconActivity size={16} stroke={1.5} className="shrink-0 text-icon" />
 												{t("requestLogRetention")}
 											</span>
@@ -2128,7 +2154,8 @@ export function SettingsPage() {
 											dir="ltr"
 											type="number"
 											min={3}
-											value={data.session_timeout_minutes ?? ""}
+											value={data.session_timeout_minutes ?? 540}
+											placeholder="540"
 											onChange={(e) => setData((p) => ({ ...p, session_timeout_minutes: Number(e.target.value) }))}
 										/>
 									</SettingRow>

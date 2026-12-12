@@ -700,6 +700,7 @@ export function MonitoringPage() {
 							variant={live ? "primary" : "default"}
 							size="sm"
 							aria-pressed={live}
+							aria-label={t("live")}
 							disabled={!liveAllowed}
 							onClick={() => setLive((v) => !v)}
 						>

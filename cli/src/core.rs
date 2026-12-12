@@ -58,7 +58,42 @@ fn user_kv(user: &Value) -> Vec<(&'static str, String)> {
     ]
 }
 
-// ---------- login / logout / whoami ----------
+// ---------- setup / login / logout / whoami ----------
+/// `ppm setup --name N --email E [--password P] [--setup-token T]` —
+/// create the first admin on a fresh panel (scripted install). The
+/// returned session token is stored like `login` does. The server
+/// refuses once any user exists (HTTP 409). `--setup-token` is
+/// forwarded when the deployment requires one.
+fn setup(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
+    let url = effective_url(m);
+    let name = m.get_one::<String>("name").expect("required by clap");
+    let email = m.get_one::<String>("email").expect("required by clap");
+    let password = match m.get_one::<String>("password") {
+        Some(p) => p.clone(),
+        None => prompt("Admin password: ")?,
+    };
+    let mut body = json!({ "name": name, "email": email, "password": password });
+    if let Some(t) = m.get_one::<String>("setup-token") {
+        body["setup_token"] = json!(t);
+    }
+    let client = Client::new(url.clone(), None);
+    let resp = client.post_no_auth("/api/setup", body)?;
+    if let Some(token) = resp["token"].as_str() {
+        let mut cfg = config::load();
+        cfg.url = url.clone();
+        cfg.token = Some(token.to_string());
+        config::save(&cfg)?;
+    }
+    if ctx.json {
+        out::print_json(&resp);
+    } else {
+        println!("First admin created; logged in to {}", url);
+        out::kv(user_kv(&resp["user"]));
+        println!("Config saved to {}", config::config_path().display());
+    }
+    Ok(())
+}
+
 
 fn login(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
     let url = effective_url(m);
@@ -88,7 +123,7 @@ fn login(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
         .ok_or_else(|| anyhow!("server response did not include a token"))?
         .to_string();
     let mut cfg = config::load();
-    cfg.url = url;
+    cfg.url = url.clone();
     cfg.token = Some(token);
     config::save(&cfg)?;
     if ctx.json {
@@ -310,6 +345,7 @@ fn settings(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
         }
         Some(("set", sm)) => {
             let key = sm.get_one::<String>("key").expect("required by clap");
+            crate::client::check_settings_key(key)?;
             let raw = sm.get_one::<String>("value").expect("required by clap");
             let value: Value = serde_json::from_str(raw)
                 .unwrap_or_else(|_| Value::String(raw.clone()));
@@ -379,6 +415,60 @@ fn panel_domain(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
 
 fn profile(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
     match m.subcommand() {
+        Some(("update", sm)) => {
+            // PUT /api/auth/profile replaces name+email; start from
+            // the current values so a single flag changes one field.
+            let me = ctx.client.get("/api/auth/me")?;
+            let name = sm
+                .get_one::<String>("name")
+                .cloned()
+                .unwrap_or_else(|| me["name"].as_str().unwrap_or("").to_string());
+            let email = sm
+                .get_one::<String>("email")
+                .cloned()
+                .unwrap_or_else(|| me["email"].as_str().unwrap_or("").to_string());
+            if sm.get_one::<String>("name").is_none() && sm.get_one::<String>("email").is_none() {
+                return Err(anyhow!("nothing to update: pass --name and/or --email"));
+            }
+            let v = ctx
+                .client
+                .put("/api/auth/profile", json!({ "name": name, "email": email }))?;
+            if ctx.json {
+                out::print_json(&v);
+            } else {
+                println!("Profile updated.");
+                out::kv(user_kv(&v));
+            }
+            Ok(())
+        }
+        Some(("2fa", sm)) => match sm.subcommand() {
+            Some(("status", _)) | None => {
+                let me = ctx.client.get("/api/auth/me")?;
+                let step = ctx.client.get("/api/auth/step-up")?;
+                let v = json!({
+                    "totp_enabled": me["totp_enabled"],
+                    "step_up_required": step["required"],
+                    "step_up_active_until": step["active_until"],
+                });
+                if ctx.json {
+                    out::print_json(&v);
+                } else {
+                    out::kv(vec![
+                        ("totp_enabled", out::s(&v["totp_enabled"])),
+                        ("step_up_required", out::s(&v["step_up_required"])),
+                        (
+                            "step_up_active_until",
+                            v["step_up_active_until"]
+                                .as_i64()
+                                .map(out::fmt_ts)
+                                .unwrap_or_else(|| out::s(&v["step_up_active_until"])),
+                        ),
+                    ]);
+                }
+                Ok(())
+            }
+            _ => Err(anyhow!("usage: ppm profile 2fa status")),
+        },
         Some(("password", _)) => {
             let current = prompt("Current password: ")?;
             let new = prompt("New password: ")?;
@@ -440,6 +530,36 @@ fn version(ctx: &Ctx, _m: &clap::ArgMatches) -> Result<()> {
 
 pub fn register(app: Command) -> Command {
     app.subcommand(
+        Command::new("setup")
+            .about("Create the first admin on a fresh panel (scripted install)")
+            .arg(
+                Arg::new("name")
+                    .long("name")
+                    .value_name("NAME")
+                    .required(true)
+                    .help("Admin display name"),
+            )
+            .arg(
+                Arg::new("email")
+                    .long("email")
+                    .value_name("EMAIL")
+                    .required(true)
+                    .help("Admin email"),
+            )
+            .arg(
+                Arg::new("password")
+                    .long("password")
+                    .value_name("PASSWORD")
+                    .help("Admin password, at least 10 characters (prompted when omitted)"),
+            )
+            .arg(
+                Arg::new("setup-token")
+                    .long("setup-token")
+                    .value_name("TOKEN")
+                    .help("Setup token, when the deployment requires one"),
+            ),
+    )
+    .subcommand(
         Command::new("login")
             .about("Log in to a panel and store the session token")
             .arg(
@@ -481,7 +601,7 @@ pub fn register(app: Command) -> Command {
                             .value_name("N")
                             .value_parser(clap::value_parser!(u32))
                             .default_value("30")
-                            .help("Window in minutes (5..1440)"),
+                            .help("Window in minutes (1..10080)"),
                     ),
             ),
     )
@@ -520,7 +640,18 @@ pub fn register(app: Command) -> Command {
         Command::new("profile")
             .about("Your account profile")
             .subcommand(
+                Command::new("update")
+                    .about("Update your name and/or email")
+                    .arg(Arg::new("name").long("name").value_name("NAME").help("New display name"))
+                    .arg(Arg::new("email").long("email").value_name("EMAIL").help("New email")),
+            )
+            .subcommand(
                 Command::new("password").about("Change your password (prompted)"),
+            )
+            .subcommand(
+                Command::new("2fa")
+                    .about("Two-factor authentication")
+                    .subcommand(Command::new("status").about("Show 2FA and step-up status")),
             ),
     )
     .subcommand(Command::new("version").about("CLI and server versions"))
@@ -528,6 +659,7 @@ pub fn register(app: Command) -> Command {
 
 pub fn dispatch(ctx: &Ctx, name: &str, m: &clap::ArgMatches) -> Option<Result<()>> {
     let r = match name {
+        "setup" => setup(ctx, m),
         "login" => login(ctx, m),
         "step-up" => step_up(ctx, m),
         "logout" => logout(ctx, m),

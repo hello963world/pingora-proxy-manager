@@ -8,9 +8,7 @@ import {
 	AlertDialogPopup,
 	AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Alert as CossAlert } from "@/components/ui/alert";
 import { Badge as CossBadge } from "@/components/ui/badge";
-import { Button as CossButton, type ButtonProps as CossButtonProps } from "@/components/ui/button";
 import { Checkbox as CossCheckbox } from "@/components/ui/checkbox";
 import {
 	Dialog,
@@ -19,7 +17,6 @@ import {
 	DialogPopup,
 	DialogTitle,
 } from "@/components/ui/dialog";
-import { Input as CossInput, type InputProps as CossInputProps } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
 	Select as SelectRoot,
@@ -32,6 +29,9 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import { Switch as CossSwitch } from "@/components/ui/switch";
 import { Textarea as CossTextarea, type TextareaProps as CossTextareaProps } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
+import { Button } from "./primitives-core";
+
+export { Alert, Button, Input, type ButtonProps, type ButtonVariant, type InputProps } from "./primitives-core";
 
 /* ============================================================
    Panel adapters over the REAL coss ui components
@@ -43,56 +43,6 @@ import { cn } from "@/lib/utils";
    palette). Page icons stay @tabler/icons-react; coss-internal
    icons are lucide, as shipped.
    ============================================================ */
-
-/* ---------- Button ---------- */
-
-export type ButtonVariant =
-	| "primary"
-	| "default"
-	| "danger"
-	| "outline-primary"
-	| "outline-danger"
-	| "ghost"
-	| "ghost-danger";
-
-type CossButtonVariant = NonNullable<CossButtonProps["variant"]>;
-
-const buttonVariantMap: Record<ButtonVariant, { variant: CossButtonVariant; className?: string }> = {
-	primary: { variant: "default" },
-	default: { variant: "outline" },
-	danger: { variant: "destructive" },
-	"outline-primary": {
-		variant: "outline",
-		className: "border-primary/48 text-primary-active hover:bg-primary/8 hover:text-primary-active",
-	},
-	"outline-danger": { variant: "destructive-outline" },
-	ghost: { variant: "ghost", className: "text-muted-foreground hover:text-foreground" },
-	"ghost-danger": { variant: "ghost", className: "text-destructive hover:text-destructive" },
-};
-
-export interface ButtonProps extends Omit<CossButtonProps, "variant" | "size"> {
-	variant?: ButtonVariant;
-	size?: "default" | "sm";
-	iconOnly?: boolean;
-}
-
-export function Button({ variant = "default", size = "default", iconOnly, className, ...props }: ButtonProps) {
-	const mapped = buttonVariantMap[variant];
-	const cossSize = iconOnly ? (size === "sm" ? "icon-sm" : "icon") : size;
-	return (
-		<CossButton variant={mapped.variant} size={cossSize} className={cn(mapped.className, className)} {...props} />
-	);
-}
-
-/* ---------- Input / Textarea ---------- */
-
-export interface InputProps extends Omit<CossInputProps, "size"> {
-	invalid?: boolean;
-}
-
-export function Input({ invalid, ...props }: InputProps) {
-	return <CossInput aria-invalid={invalid || undefined} {...props} />;
-}
 
 export interface TextareaProps extends CossTextareaProps {
 	invalid?: boolean;
@@ -191,14 +141,23 @@ export function Switch({
 	checked,
 	onChange,
 	label,
+	ariaLabel,
 	disabled,
 }: {
 	checked: boolean;
 	onChange: (checked: boolean) => void;
 	label?: ReactNode;
+	ariaLabel?: string;
 	disabled?: boolean;
 }) {
-	const sw = <CossSwitch checked={checked} onCheckedChange={(c) => onChange(c)} disabled={disabled} />;
+	const sw = (
+		<CossSwitch
+			checked={checked}
+			onCheckedChange={(c) => onChange(c)}
+			disabled={disabled}
+			aria-label={ariaLabel ?? (typeof label === "string" ? label : undefined)}
+		/>
+	);
 	if (!label) return sw;
 	return (
 		<label className="inline-flex cursor-pointer items-center gap-[9px]">
@@ -214,12 +173,20 @@ export function Checkbox({
 	checked,
 	onChange,
 	label,
+	ariaLabel,
 }: {
 	checked: boolean;
 	onChange: (checked: boolean) => void;
 	label?: ReactNode;
+	ariaLabel?: string;
 }) {
-	const box = <CossCheckbox checked={checked} onCheckedChange={(c) => onChange(c === true)} />;
+	const box = (
+		<CossCheckbox
+			checked={checked}
+			onCheckedChange={(c) => onChange(c === true)}
+			aria-label={ariaLabel ?? (typeof label === "string" ? label : undefined)}
+		/>
+	);
 	if (!label) return box;
 	return (
 		<label className="inline-flex cursor-pointer items-center gap-[9px]">
@@ -342,16 +309,6 @@ export function ConfirmDialog({
 				</AlertDialogFooter>
 			</AlertDialogPopup>
 		</AlertDialog>
-	);
-}
-
-/* ---------- Alert ---------- */
-
-export function Alert({ children }: { children: ReactNode }) {
-	return (
-		<CossAlert variant="error" className="mb-3">
-			{children}
-		</CossAlert>
 	);
 }
 

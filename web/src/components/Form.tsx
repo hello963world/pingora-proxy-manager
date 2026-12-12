@@ -374,7 +374,7 @@ export function EntityForm({
 			else if (f.validate === "email" && v && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v))) errs[f.key] = t("validationEmail");
 			else if (f.validate === "port" && v !== "" && v != null && (Number(v) < 1 || Number(v) > 65535))
 				errs[f.key] = t("validationPort");
-			else if (f.validate === "password" && v && String(v).length < 9) errs[f.key] = t("validationPassword");
+			else if (f.validate === "password" && v && String(v).length < 10) errs[f.key] = t("validationPassword");
 			if (!errs[f.key] && f.validateValues) {
 				const msg = f.validateValues(values);
 				if (msg) errs[f.key] = msg;

@@ -34,21 +34,23 @@
 //!    Non-navigation requests (API/XHR) without a pass cookie get a
 //!    403 JSON instead of the HTML challenge.
 //!
-//! 3. **Exemptions**: the configurable `ip_whitelist` (seeded with
-//!    the owner's IP) plus the DDoS whitelist, a valid pass cookie,
+//! 3. **Exemptions**: the configurable `ip_whitelist` (empty by
+//!    default; a stored value is kept as-is) plus the DDoS
+//!    whitelist, a valid pass cookie,
 //!    and verified good bots — Googlebot/Bingbot by official IP
 //!    ranges AND matching UA, Cloudflare by official ranges AND a
 //!    Cloudflare-identifying UA (health checks). Ranges are fetched
 //!    from the official sources, cached in `<data>/bot-ranges.json`,
 //!    refreshed daily while protection is on. Amazon publishes no
 //!    bot range list, so Amazon ASNs classify as datacenter like
-//!    any other hoster; the owner's Amazon-range IP is whitelisted
-//!    explicitly. When the peer is a Cloudflare edge IP and
+//!    any other hoster; such an IP must be whitelisted explicitly
+//!    in `ip_whitelist` to be exempt. When the peer is a Cloudflare
+//!    edge IP and
 //!    `CF-Connecting-IP` is present, that header is the effective
 //!    client IP for the gate (the peer being inside Cloudflare's
 //!    published ranges is what makes the header trustworthy), so a
-//!    Cloudflare-proxied panel still recognizes the whitelisted
-//!    owner and binds cookies to the real visitor. Likewise
+//!    Cloudflare-proxied panel still recognizes a whitelisted
+//!    visitor and binds cookies to the real visitor. Likewise
 //!    `X-Forwarded-For` is trusted only from a loopback peer, the
 //!    same rule as the login limiter (api.rs `client_ip`).
 //!
@@ -149,7 +151,10 @@ impl Default for StealthConfig {
             decoy_redirect_url: DEFAULT_DECOY.to_string(),
             bot_enabled: false,
             difficulty: Difficulty::Hard,
-            ip_whitelist: vec![OWNER_IP.to_string()],
+            // Fresh installs start with an empty whitelist; a
+            // stored `ip_whitelist` value replaces this in
+            // `from_settings` and is never wiped by the default.
+            ip_whitelist: Vec::new(),
         }
     }
 }
@@ -1029,6 +1034,41 @@ fn verify_attempts() -> &'static Mutex<HashMap<IpAddr, VerifyAttempt>> {
     ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Challenge tokens already redeemed: SHA-256 of the token ->
+/// token expiry. A token is single-use: once it has minted a pass
+/// cookie it can never verify again inside its TTL, so a captured
+/// token+proof cannot be replayed. Bounded like the other maps:
+/// expired entries are pruned on every consume, and at the cap the
+/// soonest-to-expire half is evicted (those tokens are nearest
+/// their natural expiry anyway).
+const CONSUMED_TOKENS_CAP: usize = 10_000;
+
+fn consumed_tokens() -> &'static Mutex<HashMap<String, i64>> {
+    static CONSUMED: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    CONSUMED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Mark `token` (expiring at `exp`) as redeemed. Returns false when
+/// it was already redeemed — the caller must refuse the verify.
+fn consume_challenge_token(token: &str, exp: i64, now: i64) -> bool {
+    let key = sha256_hex(token.as_bytes());
+    let mut consumed = consumed_tokens().lock().unwrap();
+    consumed.retain(|_, e| *e > now);
+    if consumed.contains_key(&key) {
+        return false;
+    }
+    if consumed.len() >= CONSUMED_TOKENS_CAP {
+        let mut by_expiry: Vec<(i64, String)> =
+            consumed.iter().map(|(k, e)| (*e, k.clone())).collect();
+        by_expiry.sort();
+        for (_, k) in by_expiry.iter().take(CONSUMED_TOKENS_CAP / 2) {
+            consumed.remove(k);
+        }
+    }
+    consumed.insert(key, exp);
+    true
+}
+
 // ---------- signed tokens (challenge + pass cookie) ----------
 
 fn b64url_encode(bytes: &[u8]) -> String {
@@ -1352,8 +1392,9 @@ pub struct VerifyOutcome {
 }
 
 /// Verify a challenge submission `{token, pow, puzzle_answer}`.
-/// Success mints the IP-bound pass cookie. Failures are rate
-/// limited per IP; crossing the limit audits once.
+/// Success mints the IP-bound pass cookie and consumes the token
+/// (single-use; replays are refused). Failures are rate limited
+/// per IP; crossing the limit audits once.
 pub fn verify_challenge(ip: IpAddr, body: &Value, https: bool) -> VerifyOutcome {
     let fail = |status: u16, msg: &str| VerifyOutcome {
         status,
@@ -1400,6 +1441,12 @@ pub fn verify_challenge(ip: IpAddr, body: &Value, https: bool) -> VerifyOutcome 
         if sha256_hex(format!("{salt}:{answer}").as_bytes()) != ph {
             return record_verify_failure(ip, fail(403, "puzzle answer incorrect"));
         }
+    }
+    // Single-use: redeem the token before minting the pass cookie.
+    // A replayed token+proof is refused here even inside its TTL.
+    let exp = payload["exp"].as_i64().unwrap_or(now + CHALLENGE_TTL_SECS);
+    if !consume_challenge_token(token, exp, now) {
+        return record_verify_failure(ip, fail(403, "challenge already used"));
     }
     verify_attempts().lock().unwrap().remove(&ip);
     record_event("passed");
@@ -1734,6 +1781,7 @@ mod tests {
         normalize_settings_keys(&mut obj, &existing).unwrap();
         assert_eq!(obj["panel_secret_path"], "x7k2-panel");
         assert_eq!(obj["bot_protection_enabled"], true);
+        assert_eq!(obj["ip_whitelist"], json!(["3.15.4.254"]));
         // Explicit null resets.
         let mut obj = serde_json::Map::new();
         obj.insert("panel_secret_path".into(), Value::Null);
@@ -1752,12 +1800,20 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("bot_challenge_difficulty".into(), json!("extreme"));
         assert!(normalize_settings_keys(&mut obj, &existing).is_err());
-        // Defaults: bot off, hard, owner whitelisted, Google decoy.
+        // Defaults: bot off, hard, empty whitelist seed (no IP is
+        // exempt on a fresh install), Google decoy.
         let cfg = StealthConfig::from_settings(&json!({}));
         assert!(!cfg.bot_enabled);
         assert_eq!(cfg.difficulty, Difficulty::Hard);
-        assert!(cfg.is_whitelisted(ip(OWNER_IP)));
+        assert!(cfg.ip_whitelist.is_empty());
+        assert!(!cfg.is_whitelisted(ip(OWNER_IP)));
         assert_eq!(cfg.decoy_redirect_url, "https://www.google.com");
+        // Existing installs keep their stored whitelist untouched.
+        let cfg = StealthConfig::from_settings(&json!({
+            "ip_whitelist": ["3.15.4.254"],
+        }));
+        assert_eq!(cfg.ip_whitelist, vec!["3.15.4.254".to_string()]);
+        assert!(cfg.is_whitelisted(ip(OWNER_IP)));
         // Explicit empty whitelist means empty.
         let cfg = StealthConfig::from_settings(&json!({"ip_whitelist": []}));
         assert!(!cfg.is_whitelisted(ip(OWNER_IP)));
@@ -1884,6 +1940,25 @@ mod tests {
             ip("1.2.3.4")
         ));
         assert!(!pass_cookie_valid(&crypto, None, ip("1.2.3.4")));
+    }
+
+    #[test]
+    fn challenge_token_is_single_use() {
+        let now = now_unix();
+        // Unique token per run of this test binary: the registry is
+        // process-global and other tests run in parallel.
+        let token = format!("single-use-test-{}", random_u64());
+        assert!(consume_challenge_token(&token, now + 600, now));
+        // Replay inside the TTL is refused, repeatedly.
+        assert!(!consume_challenge_token(&token, now + 600, now));
+        assert!(!consume_challenge_token(&token, now + 600, now + 599));
+        // A different token is unaffected.
+        let other = format!("single-use-test-{}", random_u64());
+        assert!(consume_challenge_token(&other, now + 600, now));
+        // After expiry the entry is pruned (the token itself is
+        // rejected by the exp check in verify_challenge, so this
+        // only proves the registry does not grow unboundedly).
+        assert!(consume_challenge_token(&token, now + 1200, now + 601));
     }
 
     #[test]

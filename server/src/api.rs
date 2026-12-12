@@ -4,8 +4,8 @@
 //! and never returned.
 
 use crate::auth::{
-    hash_password, issue_challenge, issue_token, now_unix, verify_challenge, verify_password,
-    verify_token,
+    hash_password, issue_challenge, issue_token, now_unix, verify_challenge,
+    verify_dummy_password, verify_password, verify_token,
 };
 use crate::model::*;
 use crate::store::{write_file_0600, Kind, Store};
@@ -49,6 +49,16 @@ pub struct AppState {
 pub struct LoginLimiter {
     attempts: Mutex<HashMap<String, LoginAttempt>>,
     ip_attempts: Mutex<HashMap<String, LoginAttempt>>,
+    /// Per-account failures across ALL IPs (audit S4: rotating IPs
+    /// bypassed the IP+email lock completely). Keyed by normalized
+    /// email. Design (anti-DoS): the budget never hard-denies a
+    /// correct password from a whitelisted/loopback IP; from other
+    /// IPs, >=30 failures in 15 minutes soft-locks the account for
+    /// 15 minutes (429 even for the correct password), and failures
+    /// past 15 earn a growing response delay. An attacker can thus
+    /// delay, but never permanently lock out, the owner — and the
+    /// owner's whitelisted IP is never affected at all.
+    account_attempts: Mutex<HashMap<String, LoginAttempt>>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,11 +75,15 @@ impl LoginLimiter {
     const IP_MAX_FAILURES: u32 = 27;
     const IP_WINDOW_SECS: i64 = 9 * 60;
     const IP_BAN_SECS: i64 = 27 * 60;
+    const ACCOUNT_MAX_FAILURES: u32 = 30;
+    const ACCOUNT_WINDOW_SECS: i64 = 15 * 60;
+    const ACCOUNT_LOCK_SECS: i64 = 15 * 60;
 
     pub fn new() -> Self {
         LoginLimiter {
             attempts: Mutex::new(HashMap::new()),
             ip_attempts: Mutex::new(HashMap::new()),
+            account_attempts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -97,6 +111,37 @@ impl LoginLimiter {
 
     pub fn record_success(&self, key: &str) {
         self.attempts.lock().unwrap().remove(key);
+    }
+
+    /// Account soft-locked by distributed failures? Exempt
+    /// (whitelisted/loopback) IPs are never soft-locked.
+    pub fn is_account_locked(&self, email: &str, exempt: bool, now: i64) -> bool {
+        if exempt {
+            return false;
+        }
+        self.account_attempts
+            .lock()
+            .unwrap()
+            .get(email)
+            .map(|a| a.locked_until > now)
+            .unwrap_or(false)
+    }
+
+    /// Record one failure against the account budget (all IPs).
+    /// Returns the in-window account failure count for delay shaping.
+    pub fn record_account_failure(&self, email: &str, now: i64) -> u32 {
+        Self::bump(
+            &self.account_attempts,
+            email,
+            now,
+            Self::ACCOUNT_WINDOW_SECS,
+            Self::ACCOUNT_MAX_FAILURES,
+            Self::ACCOUNT_LOCK_SECS,
+        )
+    }
+
+    pub fn record_account_success(&self, email: &str) {
+        self.account_attempts.lock().unwrap().remove(email);
     }
 
     /// Per-IP ban across accounts. `exempt` (loopback / owner /
@@ -169,6 +214,14 @@ pub fn login_failure_delay(failures: u32) -> Duration {
     Duration::from_millis((u64::from(failures) * 100).min(2_000))
 }
 
+/// Extra delay from the per-account budget: failures past 15 in the
+/// window add 500ms each, capped at 10s, so distributed guessing
+/// slows to a crawl long before the soft-lock threshold.
+pub fn account_failure_delay(account_failures: u32) -> Duration {
+    let extra = account_failures.saturating_sub(15);
+    Duration::from_millis((u64::from(extra) * 500).min(10_000))
+}
+
 /// Real client IP for the admin API. Behind the panel domain the
 /// data plane proxies to 127.0.0.1:81 and overwrites
 /// X-Forwarded-For with the real peer (client-supplied forwarding
@@ -190,10 +243,11 @@ pub fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
     peer.ip()
 }
 
-/// IPs that must never be login-banned: loopback, the owner's IP,
-/// and anything on the DDoS whitelist.
+/// IPs that must never be login-banned: loopback and anything on the
+/// operator-configured DDoS whitelist (no hardcoded addresses; fresh
+/// installs start with an empty whitelist).
 fn login_ban_exempt(st: &AppState, ip: IpAddr) -> bool {
-    if ip.is_loopback() || ip.to_string() == crate::ddos::OWNER_IP {
+    if ip.is_loopback() {
         return true;
     }
     let doc = st.store.settings_get().unwrap_or_else(|_| json!({}));
@@ -215,6 +269,11 @@ impl Default for LoginLimiter {
 /// as the login limiter; a successful verification clears the entry.
 pub struct TotpLimiter {
     attempts: Mutex<HashMap<String, LoginAttempt>>,
+    /// Consumed 2FA challenge ids (jti -> expiry), audit S5.
+    consumed_challenges: Mutex<HashMap<String, i64>>,
+    /// Last accepted TOTP counter per user; codes at or below it are
+    /// replays and rejected (audit S5).
+    last_totp_counter: Mutex<HashMap<i64, i64>>,
 }
 
 impl TotpLimiter {
@@ -225,6 +284,8 @@ impl TotpLimiter {
     pub fn new() -> Self {
         TotpLimiter {
             attempts: Mutex::new(HashMap::new()),
+            consumed_challenges: Mutex::new(HashMap::new()),
+            last_totp_counter: Mutex::new(HashMap::new()),
         }
     }
 
@@ -265,6 +326,82 @@ impl TotpLimiter {
     pub fn record_success(&self, user_id: i64) {
         self.attempts.lock().unwrap().remove(&Self::key(user_id));
     }
+
+    // Generic keyed budget for other verify endpoints (current
+    // password, 2FA enable/disable/regenerate — audit S8), same
+    // policy constants as the 2FA step.
+    pub fn is_locked_key(&self, key: &str, now: i64) -> bool {
+        self.attempts
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|a| a.locked_until > now)
+            .unwrap_or(false)
+    }
+
+    pub fn record_failure_key(&self, key: &str, now: i64) {
+        let mut map = self.attempts.lock().unwrap();
+        if map.len() > 8192 {
+            map.retain(|_, a| a.locked_until > now || now - a.window_start <= Self::WINDOW_SECS);
+        }
+        let entry = map.entry(key.to_string()).or_insert(LoginAttempt {
+            count: 0,
+            window_start: now,
+            locked_until: 0,
+        });
+        if entry.locked_until > now {
+            return;
+        }
+        if now - entry.window_start > Self::WINDOW_SECS {
+            entry.count = 0;
+            entry.window_start = now;
+            entry.locked_until = 0;
+        }
+        entry.count += 1;
+        if entry.count >= Self::MAX_FAILURES {
+            entry.locked_until = now + Self::LOCK_SECS;
+        }
+    }
+
+    pub fn record_success_key(&self, key: &str) {
+        self.attempts.lock().unwrap().remove(key);
+    }
+
+    /// Consume a 2FA challenge id exactly once. Returns false when it
+    /// was already consumed (replay). Empty jti (pre-fix tokens) is
+    /// accepted once per process via a sentinel key per user+exp —
+    /// callers pass a synthetic id in that case.
+    pub fn challenge_consumed(&self, jti: &str, now: i64) -> bool {
+        self.consumed_challenges
+            .lock()
+            .unwrap()
+            .get(jti)
+            .map(|e| *e > now)
+            .unwrap_or(false)
+    }
+
+    pub fn consume_challenge(&self, jti: &str, exp: i64, now: i64) -> bool {
+        let mut map = self.consumed_challenges.lock().unwrap();
+        map.retain(|_, e| *e > now);
+        if map.contains_key(jti) {
+            return false;
+        }
+        map.insert(jti.to_string(), exp);
+        true
+    }
+
+    /// Record an accepted TOTP counter; false when it is a replay
+    /// (at or below the last accepted counter for this user).
+    pub fn check_and_record_totp_counter(&self, user_id: i64, counter: i64) -> bool {
+        let mut map = self.last_totp_counter.lock().unwrap();
+        match map.get(&user_id) {
+            Some(&last) if counter <= last => false,
+            _ => {
+                map.insert(user_id, counter);
+                true
+            }
+        }
+    }
 }
 
 impl Default for TotpLimiter {
@@ -304,8 +441,14 @@ impl AuthUser {
     }
 }
 
-/// Gate for admin-only handlers (user management, settings, private-key
-/// download). Role comes from the DB row loaded by the extractor.
+/// Role model (audit S1/S9): admin = full control; user and viewer are
+/// read-only outside their own profile (name/email/password/2FA).
+/// Every resource mutation, certificate action, log/audit/system read
+/// is admin-only; dashboard counts and resource list/get stay readable
+/// so viewer/user can see state without changing it.
+///
+/// Gate for admin-only handlers. Role comes from the DB row loaded by
+/// the extractor.
 pub(crate) fn require_admin(auth: &AuthUser) -> Result<(), (StatusCode, Json<Value>)> {
     if auth.is_admin() {
         Ok(())
@@ -524,8 +667,16 @@ pub(crate) fn prepare(
                 return Err(e);
             }
             validate::port(h.forward_port as u32)?;
-            if !["tcp", "udp"].contains(&h.protocol.as_str()) {
-                return Err("protocol: must be tcp/udp".into());
+            // D2: UDP and TLS-terminating streams are not implemented;
+            // reject at create/update instead of accepting a dead stream.
+            if h.protocol == "udp" {
+                return Err("protocol: udp streams are not supported yet; use tcp".into());
+            }
+            if h.protocol != "tcp" {
+                return Err("protocol: must be tcp".into());
+            }
+            if h.ssl_enabled {
+                return Err("ssl_enabled: TLS streams are not supported yet".into());
             }
             serde_json::to_value(h).map_err(|e| e.to_string())
         }
@@ -660,6 +811,7 @@ async fn create_h(
     kind: Kind,
     Json(body): Json<Value>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let allow_private = allow_private_upstreams(&st);
     let doc = prepare(kind, body.clone(), None, allow_private).map_err(|e| bad(&e))?;
     let enabled = doc["enabled"].as_bool().unwrap_or(true);
@@ -684,6 +836,7 @@ async fn update_h(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let existing = st
         .store
         .get(kind, id)
@@ -714,6 +867,7 @@ async fn delete_h(
     kind: Kind,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     if kind == Kind::Certificates {
         // Guard (live find, 2026-12-11): a certificate was deleted from the
         // panel while a proxy host still referenced it; the host kept
@@ -767,6 +921,7 @@ async fn toggle_h(
     kind: Kind,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     // Per-resource guard: access lists and certificates have no enabled
     // state; refuse instead of letting Store::toggle write a bogus
     // `enabled` field into their stored documents (found live,
@@ -834,13 +989,53 @@ pub(crate) fn write_cert_files(st: &AppState, id: i64, body: &Value) -> Result<(
 /// Setup status for the panel's route gate: `{"setup": true}` once the
 /// first admin exists. The frontend polls this on navigation; until this
 /// handler existed it got 405 on every page (only POST was registered).
+/// One-time setup token from the installer (PPM_SETUP_TOKEN). When
+/// set, POST /api/setup requires it until the first admin exists —
+/// closing the exposed-:81 race where the first scanner to reach an
+/// unconfigured panel would claim admin.
+fn setup_token_required() -> Option<String> {
+    std::env::var("PPM_SETUP_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Constant-time equality for the setup token (lengths are not
+/// secret; content comparison does not short-circuit).
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 async fn setup_status_h(State(st): State<Arc<AppState>>) -> ApiResult {
     let count = st.store.user_count().map_err(|e| bad(&e))?;
-    Ok(Json(json!({ "setup": count > 0 })))
+    Ok(Json(json!({
+        "setup": count > 0,
+        "setup_token_required": count == 0 && setup_token_required().is_some(),
+    })))
 }
 
 async fn setup_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
-    let email = body["email"].as_str().unwrap_or("");
+    // Already set up: the token is dead either way (409, same as the
+    // atomic insert below would produce).
+    if st.store.user_count().map_err(|e| bad(&e))? > 0 {
+        return Err(err(StatusCode::CONFLICT, "already set up"));
+    }
+    if let Some(expected) = setup_token_required() {
+        let given = body["setup_token"].as_str().unwrap_or("");
+        if !constant_time_eq(given, &expected) {
+            return Err(err(StatusCode::FORBIDDEN, "setup_token_required"));
+        }
+    }
+    let email_owned = crate::store::normalize_email(body["email"].as_str().unwrap_or(""));
+    let email = email_owned.as_str();
     let name = body["name"].as_str().unwrap_or("");
     let password = body["password"].as_str().unwrap_or("");
     validate::email(email).map_err(|e| bad(&e))?;
@@ -865,16 +1060,24 @@ async fn login_h(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let email = body["email"].as_str().unwrap_or("");
+    let email_owned = crate::store::normalize_email(body["email"].as_str().unwrap_or(""));
+    let email = email_owned.as_str();
     let password = body["password"].as_str().unwrap_or("");
-    // Rate limit (SECURITY-REVIEW #8): per client IP + account, plus
-    // a per-IP ban across accounts. The client IP is the real peer
-    // (via the data plane's X-Forwarded-For when proxied locally).
+    // Rate limit (SECURITY-REVIEW #8, audit S4): per client IP +
+    // account, per-IP ban across accounts, and a per-account budget
+    // across all IPs so rotating IPs cannot stuff credentials
+    // forever. The client IP is the real peer (via the data plane's
+    // X-Forwarded-For when proxied locally).
     let ip = client_ip(addr, &headers);
     let exempt = login_ban_exempt(&st, ip);
-    let limit_key = format!("{}|{}", ip, email.to_lowercase());
+    let limit_key = format!("{}|{}", ip, email);
+    // Exempt (loopback / whitelisted) sources are never hard-locked
+    // by any of the three budgets — progressive delay still applies
+    // — so credential stuffing cannot DoS the owner out of his own
+    // panel (audit S4 anti-DoS design).
     if st.login_limiter.is_ip_banned(ip, exempt, now_unix())
-        || st.login_limiter.is_locked(&limit_key, now_unix())
+        || (!exempt && st.login_limiter.is_locked(&limit_key, now_unix()))
+        || st.login_limiter.is_account_locked(email, exempt, now_unix())
     {
         return Err(err(
             StatusCode::TOO_MANY_REQUESTS,
@@ -882,23 +1085,33 @@ async fn login_h(
         ));
     }
     let user = st.store.user_by_email(email).map_err(|e| bad(&e))?;
+    // Timing (audit M1): unknown and disabled accounts burn the same
+    // full bcrypt verification as a wrong password.
     let ok = match &user {
-        Some(u) => u.enabled && verify_password(password, &u.password_hash),
+        Some(u) if u.enabled => verify_password(password, &u.password_hash),
+        Some(u) => {
+            let _ = verify_password(password, &u.password_hash);
+            false
+        }
         None => {
-            // Spend comparable time to reduce user-enumeration signal.
-            let _ = verify_password(password, "$2b$12$invalidinvalidinvalidinvalidinvalidinvalidinvalidinv");
+            verify_dummy_password(password);
             false
         }
     };
     if !ok {
         let failures = st.login_limiter.record_failure(&limit_key, now_unix());
         st.login_limiter.record_ip_failure(ip, exempt, now_unix());
+        let account_failures = st.login_limiter.record_account_failure(email, now_unix());
         // Progressive delay: online guessing gets slower with every
         // failure; a single typo costs 100ms on top of bcrypt.
-        tokio::time::sleep(login_failure_delay(failures)).await;
+        tokio::time::sleep(
+            login_failure_delay(failures) + account_failure_delay(account_failures),
+        )
+        .await;
         return Err(err(StatusCode::UNAUTHORIZED, "invalid credentials"));
     }
     st.login_limiter.record_success(&limit_key);
+    st.login_limiter.record_account_success(email);
     let user = user.unwrap();
     // 2FA gate: the password is proven, but no session token is issued
     // until the second factor completes at POST /api/auth/login/2fa.
@@ -942,11 +1155,29 @@ async fn login_2fa_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
         Some(u) => u,
         None => return Err(err(StatusCode::UNAUTHORIZED, "invalid_code")),
     };
+    // Single-use challenge (audit S5): check consumption before
+    // burning the TOTP counter, consume only on success.
+    let jti = if claims.jti.is_empty() {
+        format!("legacy|{}|{}", claims.sub, claims.exp)
+    } else {
+        claims.jti.clone()
+    };
+    if st.totp_limiter.challenge_consumed(&jti, now_unix()) {
+        st.store.audit(user_id, "login_2fa_failed", "users", user_id);
+        return Err(err(StatusCode::UNAUTHORIZED, "invalid_challenge"));
+    }
     let ok = verify_second_factor(&st, &user, code)?;
     if !ok {
         st.totp_limiter.record_failure(user_id, now_unix());
         st.store.audit(user_id, "login_2fa_failed", "users", user_id);
         return Err(err(StatusCode::UNAUTHORIZED, "invalid_code"));
+    }
+    if !st
+        .totp_limiter
+        .consume_challenge(&jti, claims.exp, now_unix())
+    {
+        st.store.audit(user_id, "login_2fa_failed", "users", user_id);
+        return Err(err(StatusCode::UNAUTHORIZED, "invalid_challenge"));
     }
     st.totp_limiter.record_success(user_id);
     st.store.audit(user_id, "login", "users", user_id);
@@ -961,8 +1192,12 @@ async fn login_2fa_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
 /// callers gate on `totp_enabled` before calling.
 fn verify_second_factor(st: &AppState, user: &crate::store::UserRow, code: &str) -> Result<bool, (StatusCode, Json<Value>)> {
     if let Some(secret) = &user.totp_secret {
-        if totp::verify(secret, code, now_unix()) {
-            return Ok(true);
+        if let Some(counter) = totp::verify_counter(secret, code, now_unix()) {
+            // Replay rejection (audit S5): each time-step code works
+            // once per user, across login/step-up/disable alike.
+            return Ok(st
+                .totp_limiter
+                .check_and_record_totp_counter(user.id, counter));
         }
     }
     let mut hashes = user.recovery_code_hashes();
@@ -1050,11 +1285,26 @@ async fn profile_update_h(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let name = body["name"].as_str().unwrap_or("").trim();
-    let email = body["email"].as_str().unwrap_or("").trim();
+    let email_owned = crate::store::normalize_email(body["email"].as_str().unwrap_or(""));
+    let email = email_owned.as_str();
     if name.is_empty() || name.chars().count() > 120 {
         return Err(bad("name: required, at most 120 characters"));
     }
     validate::email(email).map_err(|e| bad(&e))?;
+    // Email change is a credential change: step-up gated when the
+    // account has TOTP (audit S6). Name-only edits stay free.
+    if email != crate::store::normalize_email(&auth.email) {
+        let totp_enabled = st
+            .store
+            .user_by_id(auth.id)
+            .ok()
+            .flatten()
+            .map(|u| u.totp_enabled)
+            .unwrap_or(false);
+        if totp_enabled && !st.step_up.is_active(auth.id, now_unix()) {
+            return Err(err(StatusCode::FORBIDDEN, "step_up_required"));
+        }
+    }
     // Uniqueness: another account already owning this email is a 409
     // (the UNIQUE constraint is the backstop for the race).
     if email != auth.email {
@@ -1086,6 +1336,18 @@ fn revoke_and_reissue(st: &AppState, user: &crate::store::UserRow) -> Result<Str
     issue_token(&st.jwt_secret, user.id, &user.email, version).map_err(|e| bad(&e))
 }
 
+/// Shared verify-endpoint budget (audit S8): 5 failures / 5 minutes
+/// per user+purpose, then 429. Returns Err when locked.
+fn verify_budget_check(st: &AppState, key: &str) -> Result<(), (StatusCode, Json<Value>)> {
+    if st.totp_limiter.is_locked_key(key, now_unix()) {
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed verification attempts; try again later",
+        ));
+    }
+    Ok(())
+}
+
 /// PUT /api/auth/password — change own password, proving the current one.
 async fn password_change_h(
     State(st): State<Arc<AppState>>,
@@ -1099,11 +1361,16 @@ async fn password_change_h(
         .user_by_id(auth.id)
         .map_err(|e| bad(&e))?
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user gone or disabled"))?;
+    let budget_key = format!("pw|{}", auth.id);
+    verify_budget_check(&st, &budget_key)?;
     if !verify_password(current, &user.password_hash) {
+        st.totp_limiter
+            .record_failure_key(&budget_key, now_unix());
         // Distinct machine-readable text: the frontend maps it to the
         // "current password is wrong" field error.
         return Err(bad("current_password_incorrect"));
     }
+    st.totp_limiter.record_success_key(&budget_key);
     validate::password(new).map_err(|e| bad(&e))?;
     let hash = hash_password(new).map_err(|e| bad(&e))?;
     st.store
@@ -1165,9 +1432,20 @@ async fn twofa_enable_h(
         Some(s) => s.clone(),
         None => return Err(bad("no 2fa setup in progress")),
     };
-    if !totp::verify(&secret, code, now_unix()) {
+    let budget_key = format!("2fa-enable|{}", auth.id);
+    verify_budget_check(&st, &budget_key)?;
+    let counter = totp::verify_counter(&secret, code, now_unix());
+    if counter.is_none() {
+        st.totp_limiter
+            .record_failure_key(&budget_key, now_unix());
         return Err(bad("invalid_code"));
     }
+    st.totp_limiter.record_success_key(&budget_key);
+    // Note: the enrollment proof does not consume the counter —
+    // sessions are revoked/reissued here, and the same code may
+    // immediately complete a login or step-up. Every authentication
+    // use after enrollment is single-use per counter (S5).
+    let _ = counter;
     let codes = totp::generate_recovery_codes().map_err(|e| bad(&e))?;
     let hashes: Vec<String> = codes.iter().map(|c| totp::hash_recovery_code(c)).collect();
     st.store
@@ -1196,9 +1474,14 @@ async fn twofa_disable_h(
     if !user.totp_enabled {
         return Err(bad("two-factor authentication is not enabled"));
     }
+    let budget_key = format!("2fa-disable|{}", auth.id);
+    verify_budget_check(&st, &budget_key)?;
     if !verify_second_factor(&st, &user, code)? {
+        st.totp_limiter
+            .record_failure_key(&budget_key, now_unix());
         return Err(bad("invalid_code"));
     }
+    st.totp_limiter.record_success_key(&budget_key);
     st.store.user_disable_totp(auth.id).map_err(|e| bad(&e))?;
     st.store.audit(auth.id, "user.2fa_disable", "users", auth.id);
     let token = revoke_and_reissue(&st, &user)?;
@@ -1221,13 +1504,21 @@ async fn twofa_recovery_regenerate_h(
     if !user.totp_enabled {
         return Err(bad("two-factor authentication is not enabled"));
     }
-    let totp_ok = match &user.totp_secret {
-        Some(s) => totp::verify(s, code, now_unix()),
-        None => false,
+    let budget_key = format!("2fa-regen|{}", auth.id);
+    verify_budget_check(&st, &budget_key)?;
+    let counter = match &user.totp_secret {
+        Some(s) => totp::verify_counter(s, code, now_unix()),
+        None => None,
     };
+    let totp_ok = counter
+        .map(|c| st.totp_limiter.check_and_record_totp_counter(auth.id, c))
+        .unwrap_or(false);
     if !totp_ok {
+        st.totp_limiter
+            .record_failure_key(&budget_key, now_unix());
         return Err(bad("invalid_code"));
     }
+    st.totp_limiter.record_success_key(&budget_key);
     let codes = totp::generate_recovery_codes().map_err(|e| bad(&e))?;
     let hashes: Vec<String> = codes.iter().map(|c| totp::hash_recovery_code(c)).collect();
     st.store
@@ -1250,6 +1541,17 @@ async fn health_h(State(st): State<Arc<AppState>>) -> ApiResult {
             .map(|(s, n)| (s, json!(n)))
             .collect();
         acme["requests"] = Value::Object(map);
+    }
+    if !st.store.health_check() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "degraded",
+                "db": "locked",
+                "version": env!("CARGO_PKG_VERSION"),
+                "acme": acme,
+            })),
+        ));
     }
     Ok(Json(json!({
         "status": "ok",
@@ -1313,7 +1615,8 @@ async fn dashboard_h(State(st): State<Arc<AppState>>, _auth: AuthUser) -> ApiRes
 
 // ---------- system / container resource usage ----------
 
-async fn system_h(State(_st): State<Arc<AppState>>, _auth: AuthUser) -> ApiResult {
+async fn system_h(State(_st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
+    require_admin(&auth)?;
     Ok(Json(
         serde_json::to_value(sysstat::sample()).unwrap_or(Value::Null),
     ))
@@ -1339,9 +1642,10 @@ fn history_bucket_seconds(minutes: i64) -> i64 {
 
 async fn system_history_h(
     State(st): State<Arc<AppState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let minutes: i64 = q
         .get("minutes")
         .and_then(|v| v.parse().ok())
@@ -1765,7 +2069,8 @@ async fn user_create_h(
     // User management is admin-only, and the admin role can only be
     // granted by an admin (this gate) — SECURITY-REVIEW #1/#2.
     require_admin(&auth)?;
-    let email = body["email"].as_str().unwrap_or("");
+    let email_owned = crate::store::normalize_email(body["email"].as_str().unwrap_or(""));
+    let email = email_owned.as_str();
     let name = body["name"].as_str().unwrap_or("");
     let password = body["password"].as_str().unwrap_or("");
     validate::email(email).map_err(|e| bad(&e))?;
@@ -1808,6 +2113,16 @@ pub(crate) fn parse_roles(body: &Value) -> Result<Vec<String>, String> {
     Ok(roles)
 }
 
+fn enabled_admin_count(st: &AppState) -> Result<usize, (StatusCode, Json<Value>)> {
+    Ok(st
+        .store
+        .list_users()
+        .map_err(|e| bad(&e))?
+        .iter()
+        .filter(|u| u.enabled && u.roles.iter().any(|r| r == "admin"))
+        .count())
+}
+
 async fn user_update_h(
     State(st): State<Arc<AppState>>,
     auth: AuthUser,
@@ -1834,9 +2149,28 @@ async fn user_update_h(
         _ => None,
     };
     let password_reset = hash.is_some();
+    let roles_changed = roles != existing.roles;
+    // Last-admin guard (audit M22): demoting the final enabled admin
+    // would lock everyone out of administration.
+    if existing.enabled
+        && existing.roles.iter().any(|r| r == "admin")
+        && !roles.iter().any(|r| r == "admin")
+        && enabled_admin_count(&st)? <= 1
+    {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "cannot demote the last enabled admin",
+        ));
+    }
     st.store
         .update_user(id, name, &roles, hash.as_deref())
         .map_err(|e| bad(&e))?;
+    if roles_changed {
+        // Role change revokes existing sessions (stale-privilege JWTs
+        // must not survive a demotion).
+        crate::stepup::revoke_sessions(&st.store, id).map_err(|e| bad(&e))?;
+        st.step_up.clear(id);
+    }
     if password_reset {
         // An admin password reset revokes the target's sessions and
         // any live step-up window.
@@ -1857,6 +2191,17 @@ async fn user_delete_h(
     if id == auth.id {
         return Err(bad("cannot delete yourself"));
     }
+    if let Some(target) = st.store.user_by_id(id).map_err(|e| bad(&e))? {
+        if target.enabled
+            && target.roles.iter().any(|r| r == "admin")
+            && enabled_admin_count(&st)? <= 1
+        {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "cannot delete the last enabled admin",
+            ));
+        }
+    }
     if !st.store.delete_user(id).map_err(|e| bad(&e))? {
         return Err(not_found());
     }
@@ -1870,8 +2215,23 @@ async fn user_toggle_h(
     Path(id): Path<i64>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    if let Some(target) = st.store.user_by_id(id).map_err(|e| bad(&e))? {
+        if target.enabled
+            && target.roles.iter().any(|r| r == "admin")
+            && enabled_admin_count(&st)? <= 1
+        {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "cannot disable the last enabled admin",
+            ));
+        }
+    }
     match st.store.toggle_user(id).map_err(|e| bad(&e))? {
         Some(enabled) => {
+            // Revoke sessions on disable AND re-enable: a token minted
+            // before disabling must not revive when re-enabled.
+            crate::stepup::revoke_sessions(&st.store, id).map_err(|e| bad(&e))?;
+            st.step_up.clear(id);
             st.store.audit(auth.id, "toggle", "users", id);
             Ok(Json(json!({ "id": id, "enabled": enabled })))
         }
@@ -2041,6 +2401,7 @@ async fn cert_validate_h(
     auth: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let doc = cert_doc(&st, id)?;
     let crt_path = st.store.data_dir.join(format!("certs/{id}.crt"));
     let cert_pem = std::fs::read_to_string(&crt_path).map_err(|_| {
@@ -2073,6 +2434,7 @@ async fn cert_renew_h(
     auth: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let doc = cert_doc(&st, id)?;
     match doc["provider"].as_str().unwrap_or("") {
         "custom" => Err(err(
@@ -2104,9 +2466,10 @@ async fn cert_renew_h(
 /// existing contract is untouched.
 async fn cert_acme_h(
     State(st): State<Arc<AppState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let _doc = cert_doc(&st, id)?;
     let latest = st.store.acme_latest(id).map_err(|e| bad(&e))?;
     Ok(Json(json!({
@@ -2196,9 +2559,10 @@ async fn http_probe(domain: &str, allow_private: bool) -> Value {
 
 async fn cert_test_http_h(
     State(st): State<Arc<AppState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let doc = cert_doc(&st, id)?;
     let domains: Vec<String> =
         serde_json::from_value(doc["domain_names"].clone()).unwrap_or_default();
@@ -2293,9 +2657,10 @@ async fn proxy_host_log_lines(
 
 async fn logs_h(
     State(st): State<Arc<AppState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let source = q.get("source").map(|s| s.as_str()).unwrap_or("global");
     let limit = log_limit(&q);
     if source.is_empty() || source == "global" {
@@ -2310,10 +2675,11 @@ async fn logs_h(
 
 async fn proxy_host_logs_h(
     State(st): State<Arc<AppState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<i64>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let lines = proxy_host_log_lines(&st, id, log_limit(&q)).await?;
     Ok(Json(json!({ "lines": lines })))
 }
@@ -2322,9 +2688,10 @@ async fn proxy_host_logs_h(
 
 async fn request_logs_h(
     State(st): State<Arc<AppState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let query = crate::reqlog::RequestLogQuery::from_params(&q);
     let (items, total) = st
         .store
@@ -2340,8 +2707,9 @@ async fn request_logs_h(
 
 async fn request_logs_stats_h(
     State(st): State<Arc<AppState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> ApiResult {
+    require_admin(&auth)?;
     // "today" = since the current UTC day boundary (unix midnight).
     let now = now_unix();
     let day_start = now - now.rem_euclid(86_400);
@@ -2356,9 +2724,10 @@ async fn request_logs_stats_h(
 
 async fn audit_h(
     State(st): State<Arc<AppState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
+    require_admin(&auth)?;
     let limit: i64 = q
         .get("limit")
         .and_then(|v| v.parse().ok())
@@ -2378,6 +2747,8 @@ async fn settings_get_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiR
         obj.remove(crate::cloudflare::TOKEN_KEY);
         // Internal session-revocation state is not a user setting.
         obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
+        obj.remove("cf_api_token_hmac");
+        obj.remove("__encryption_key_check");
     }
     Ok(Json(doc))
 }
@@ -2400,10 +2771,21 @@ async fn settings_put_h(
         .and_then(|v| v.as_str())
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
+    // D1 merge semantics for ALL keys: a partial PUT updates only the
+    // keys it carries; omitted keys keep stored values; an explicit
+    // null deletes/resets that key. Remember explicit nulls before
+    // the normalizers below refill omitted keys from the stored doc.
+    let mut explicit_nulls: Vec<String> = body
+        .as_object()
+        .expect("checked object above")
+        .iter()
+        .filter(|(_, v)| v.is_null())
+        .map(|(k, _)| k.clone())
+        .collect();
     let mut body = body;
     let obj = body.as_object_mut().expect("checked object above");
     obj.remove(crate::cloudflare::TOKEN_KEY);
-    if let Some(token) = existing {
+    if let Some(token) = &existing {
         obj.insert(crate::cloudflare::TOKEN_KEY.to_string(), json!(token));
     }
     // Session-token versions are server-owned: ignore any submitted
@@ -2458,19 +2840,85 @@ async fn settings_put_h(
     // whole PUT is step-up gated (stepup.rs), which is what makes
     // changing panel_secret_path a step-up operation.
     crate::stealth::normalize_settings_keys(obj, &existing_doc).map_err(|e| bad(&e))?;
-    st.store.settings_put(&body).map_err(|e| bad(&e))?;
+    // ACME contact email (wizard/Settings): validated when present;
+    // empty string or explicit null clears it. PPM_ACME_EMAIL env
+    // overrides at issuance time (acme::effective_email).
+    match obj.get(crate::acme::ACME_EMAIL_KEY).cloned() {
+        None | Some(Value::Null) => {}
+        Some(Value::String(v)) => {
+            let v = v.trim().to_string();
+            if v.is_empty() {
+                obj.remove(crate::acme::ACME_EMAIL_KEY);
+                explicit_nulls.push(crate::acme::ACME_EMAIL_KEY.to_string());
+            } else {
+                validate::email(&v).map_err(|_| bad("acme_email: invalid email"))?;
+                obj.insert(crate::acme::ACME_EMAIL_KEY.to_string(), json!(v));
+            }
+        }
+        Some(_) => return Err(bad("acme_email must be a string")),
+    }
+    // Merge the normalized partial body over the stored document.
+    let mut merged = if existing_doc.is_object() {
+        existing_doc.clone()
+    } else {
+        json!({})
+    };
+    {
+        let merged_obj = merged.as_object_mut().expect("object above");
+        for (k, v) in body.as_object().expect("checked object above") {
+            merged_obj.insert(k.clone(), v.clone());
+        }
+        for k in &explicit_nulls {
+            merged_obj.remove(k);
+        }
+        // Server-owned keys always come from the stored document,
+        // never from the request (explicit null cannot delete them).
+        match &existing {
+            Some(token) => {
+                merged_obj.insert(crate::cloudflare::TOKEN_KEY.to_string(), json!(token));
+            }
+            None => {
+                merged_obj.remove(crate::cloudflare::TOKEN_KEY);
+            }
+        }
+        match existing_doc.get(crate::stepup::SESSION_VERSIONS_KEY) {
+            Some(versions) => {
+                merged_obj.insert(
+                    crate::stepup::SESSION_VERSIONS_KEY.to_string(),
+                    versions.clone(),
+                );
+            }
+            None => {
+                merged_obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
+            }
+        }
+        // Internal companion keys are preserved untouched.
+        for k in ["cf_api_token_hmac", "__encryption_key_check"] {
+            if let Some(v) = existing_doc.get(k) {
+                merged_obj.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+    st.store.settings_put(&merged).map_err(|e| bad(&e))?;
+    // Rewrite the data-plane snapshot too: settings-derived fields
+    // (e.g. allow_private_upstreams) ride in snapshot.json, which
+    // the proxy polls — without this they lag until the next
+    // resource mutation.
+    st.store.write_snapshot().map_err(|e| bad(&e))?;
     // Apply to the data plane immediately (it also re-reads the
     // settings document behind a 5s gate for out-of-band changes).
-    crate::ddos::apply_settings(&body);
-    crate::stealth::apply_settings(&body);
+    crate::ddos::apply_settings(&merged);
+    crate::stealth::apply_settings(&merged);
     st.store.audit(auth.id, "update", "settings", 0);
     // Return the document as the client sees it: without the token
     // or internal session-revocation state.
-    if let Some(obj) = body.as_object_mut() {
+    if let Some(obj) = merged.as_object_mut() {
         obj.remove(crate::cloudflare::TOKEN_KEY);
         obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
+        obj.remove("cf_api_token_hmac");
+        obj.remove("__encryption_key_check");
     }
-    Ok(Json(body))
+    Ok(Json(merged))
 }
 
 // ---------- panel domain ----------
@@ -2902,9 +3350,7 @@ pub(crate) mod security_checks {
             jwt_secret_mode,
             jwt_secret_error,
             key_files: key_files(&st.store.data_dir),
-            acme_email_configured: std::env::var("PPM_ACME_EMAIL")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false),
+            acme_email_configured: crate::acme::email_configured(&st.store),
             acme_state: acme["state"].as_str().map(str::to_string),
             acme_directory: acme["directory"].as_str().map(str::to_string),
             cloudflare_token_masked,
@@ -3317,9 +3763,9 @@ pub(crate) mod security_checks {
                 (
                     "warn",
                     format!(
-                        "PPM_ACME_EMAIL is not configured, so ACME issuance is disabled (module state: {state}; directory: {directory})."
+                        "No ACME email is configured, so ACME issuance is disabled (module state: {state}; directory: {directory})."
                     ),
-                    Some("Set PPM_ACME_EMAIL and restart the panel to enable Let's Encrypt issuance and renewal.".into()),
+                    Some("Set the ACME email in Settings (or PPM_ACME_EMAIL) to enable Let's Encrypt issuance and renewal.".into()),
                 )
             } else if staging {
                 (
@@ -5549,6 +5995,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn setup_token_gate() {
+        // Wave D: PPM_SETUP_TOKEN required until first admin exists.
+        let (st, dir) = test_state("setup-token");
+        std::env::set_var("PPM_SETUP_TOKEN", "tok-1234567890abcdef");
+        let body = |token: Option<&str>| {
+            let mut b = json!({"name":"A","email":"a@x.com","password":"password-10"});
+            if let Some(t) = token {
+                b["setup_token"] = json!(t);
+            }
+            Json(b)
+        };
+        // Status advertises the requirement before setup.
+        let status = setup_status_h(State(st.clone())).await.unwrap();
+        assert_eq!(status.0["setup"], false);
+        assert_eq!(status.0["setup_token_required"], true);
+        // Missing and wrong tokens are refused; no admin is created.
+        for bad_token in [None, Some("wrong-token-000000")] {
+            let e = setup_h(State(st.clone()), body(bad_token)).await.unwrap_err();
+            assert_eq!(e.0, StatusCode::FORBIDDEN);
+            assert_eq!(e.1.0["error"], "setup_token_required");
+        }
+        assert_eq!(st.store.user_count().unwrap(), 0);
+        // Correct token creates the admin.
+        let ok = setup_h(State(st.clone()), body(Some("tok-1234567890abcdef")))
+            .await
+            .unwrap();
+        assert!(ok.0["token"].as_str().is_some());
+        // After setup the token is dead: 409 with or without it, and
+        // status no longer advertises a requirement.
+        let e = setup_h(State(st.clone()), body(Some("tok-1234567890abcdef")))
+            .await
+            .unwrap_err();
+        assert_eq!(e.0, StatusCode::CONFLICT);
+        let status = setup_status_h(State(st.clone())).await.unwrap();
+        assert_eq!(status.0["setup"], true);
+        assert_eq!(status.0["setup_token_required"], false);
+        std::env::remove_var("PPM_SETUP_TOKEN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acme_email_setting_validation() {
+        let (st, dir) = test_state("acme-email");
+        let admin_id = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, admin_id);
+        // Invalid email rejected; valid stored trimmed; empty clears.
+        let e = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"acme_email": "not-an-email"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        let out = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"acme_email": "  ops@x.com  "})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.0["acme_email"], "ops@x.com");
+        assert!(crate::acme::email_configured(&st.store));
+        let out = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"acme_email": ""})),
+        )
+        .await
+        .unwrap();
+        assert!(out.0.get("acme_email").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn non_admin_cannot_manage_users_or_settings_or_download() {
         // SECURITY-REVIEW #1/#2/#5.
         let (st, dir) = test_state("roles");
@@ -6083,6 +6604,13 @@ mod tests {
         format!("{:06}", totp::totp(&bytes, now_unix(), 6))
     }
 
+    /// Code for the next time step (accepted via the +1 window);
+    /// needed when the current counter was already consumed (S5).
+    fn next_totp(secret_b32: &str) -> String {
+        let bytes = totp::decode_secret(secret_b32).unwrap();
+        format!("{:06}", totp::totp(&bytes, now_unix() + 30, 6))
+    }
+
     #[tokio::test]
     async fn profile_update_and_password_change() {
         let (st, dir) = test_state("profile");
@@ -6242,15 +6770,36 @@ mod tests {
         .await
         .unwrap();
         assert!(r.0.get("token").is_some());
+        // Same challenge + same recovery code again: challenge is
+        // consumed (and the code is spent) — rejected either way.
         let e = login_2fa_h(
             State(st.clone()),
             Json(json!({"challenge": challenge, "code": codes[0]})),
         )
         .await
         .unwrap_err();
-        assert_eq!(e.1 .0["error"], json!("invalid_code"));
+        assert_eq!(e.1 .0["error"], json!("invalid_challenge"));
 
-        // TOTP completes the login.
+        // The consumed challenge cannot be replayed, even with a
+        // valid TOTP code (audit S5).
+        let e = login_2fa_h(
+            State(st.clone()),
+            Json(json!({"challenge": challenge, "code": current_totp(&secret)})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.1 .0["error"], json!("invalid_challenge"));
+
+        // TOTP completes the login on a fresh challenge.
+        let login = login_h(
+            State(st.clone()),
+            ConnectInfo(addr),
+            HeaderMap::new(),
+            Json(json!({"email": "otp@x.com", "password": "password-9-chars"})),
+        )
+        .await
+        .unwrap();
+        let challenge = login.0["challenge"].as_str().unwrap().to_string();
         let r = login_2fa_h(
             State(st.clone()),
             Json(json!({"challenge": challenge, "code": current_totp(&secret)})),
@@ -6272,7 +6821,7 @@ mod tests {
         let r = twofa_recovery_regenerate_h(
             State(st.clone()),
             auth.clone(),
-            Json(json!({"code": current_totp(&secret)})),
+            Json(json!({"code": next_totp(&secret)})),
         )
         .await
         .unwrap();
@@ -6289,10 +6838,12 @@ mod tests {
         )
         .await
         .is_err());
+        // Disable with a fresh recovery code (TOTP counters for this
+        // window are spent — replay protection, audit S5).
         assert!(twofa_disable_h(
             State(st.clone()),
             auth.clone(),
-            Json(json!({"code": current_totp(&secret)})),
+            Json(json!({"code": new_codes[0]})),
         )
         .await
         .is_ok());
@@ -6314,6 +6865,146 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[tokio::test]
+    async fn viewer_and_user_are_read_only_for_resources_and_logs() {
+        // Audit S1/S9: viewer/user cannot mutate resources or read
+        // logs/audit/system; reads of resources + dashboard stay open.
+        let (st, dir) = test_state("readonly");
+        let _admin_id = make_user(&st, "admin@x.com", &["admin"]);
+        let viewer_id = make_user(&st, "view@x.com", &["viewer"]);
+        let user_id = make_user(&st, "user@x.com", &["user"]);
+        for id in [viewer_id, user_id] {
+            let a = auth_of(&st, id);
+            let body = json!({"domain_names": ["x.example.com"]});
+            let r = create_h(State(st.clone()), a.clone(), Kind::DeadHosts, Json(body.clone())).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = update_h(State(st.clone()), a.clone(), Kind::DeadHosts, Path(1), Json(body)).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = delete_h(State(st.clone()), a.clone(), Kind::DeadHosts, Path(1)).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = toggle_h(State(st.clone()), a.clone(), Kind::ProxyHosts, Path(1)).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = cert_validate_h(State(st.clone()), a.clone(), Path(1)).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = cert_renew_h(State(st.clone()), a.clone(), Path(1)).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = cert_acme_h(State(st.clone()), a.clone(), Path(1)).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = cert_test_http_h(State(st.clone()), a.clone(), Path(1)).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = audit_h(State(st.clone()), a.clone(), Query(HashMap::new())).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = request_logs_h(State(st.clone()), a.clone(), Query(HashMap::new())).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = logs_h(State(st.clone()), a.clone(), Query(HashMap::new())).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            let r = system_h(State(st.clone()), a.clone()).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
+            // Reads still work.
+            assert!(list_h(State(st.clone()), a.clone(), Kind::ProxyHosts).await.is_ok());
+            assert!(dashboard_h(State(st.clone()), a).await.is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settings_partial_put_merges_and_null_deletes() {
+        // Audit D1.
+        let (st, dir) = test_state("settings-merge");
+        let admin_id = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, admin_id);
+        settings_put_h(State(st.clone()), admin.clone(),
+            Json(json!({"allow_private_upstreams": true, "session_timeout_hours": 9})))
+            .await.unwrap();
+        let out = settings_put_h(State(st.clone()), admin.clone(),
+            Json(json!({"session_timeout_hours": 3}))).await.unwrap();
+        assert_eq!(out.0["allow_private_upstreams"], json!(true), "partial PUT must not delete other keys");
+        assert_eq!(out.0["session_timeout_hours"], json!(3));
+        let out = settings_put_h(State(st.clone()), admin.clone(),
+            Json(json!({"allow_private_upstreams": null}))).await.unwrap();
+        assert!(out.0.get("allow_private_upstreams").is_none(), "explicit null deletes");
+        assert_eq!(out.0["session_timeout_hours"], json!(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn last_admin_and_email_normalization_and_revocation() {
+        let (st, dir) = test_state("last-admin");
+        let admin_id = make_user(&st, "Admin@X.com", &["admin"]);
+        // Stored normalized; lookup case-insensitive.
+        assert!(st.store.user_by_email("ADMIN@x.COM").unwrap().is_some());
+        assert_eq!(st.store.user_by_id(admin_id).unwrap().unwrap().email, "admin@x.com");
+        let admin = auth_of(&st, admin_id);
+        // Demote last admin -> 409. Disable last admin -> 409.
+        let r = user_update_h(State(st.clone()), admin.clone(), Path(admin_id),
+            Json(json!({"name": "A", "roles": ["user"]}))).await;
+        assert_eq!(r.unwrap_err().0, StatusCode::CONFLICT);
+        let r = user_toggle_h(State(st.clone()), admin.clone(), Path(admin_id)).await;
+        assert_eq!(r.unwrap_err().0, StatusCode::CONFLICT);
+        // Second admin: demotion works and revokes the target's sessions.
+        let admin2 = make_user(&st, "admin2@x.com", &["admin"]);
+        let token = issue_token(&st.jwt_secret, admin2, "admin2@x.com",
+            crate::stepup::session_version(&st.store, admin2)).unwrap();
+        assert!(extract(&st, &token).await.is_ok());
+        user_update_h(State(st.clone()), admin.clone(), Path(admin2),
+            Json(json!({"name": "B", "roles": ["viewer"]}))).await.unwrap();
+        assert_eq!(extract(&st, &token).await.unwrap_err(), StatusCode::UNAUTHORIZED);
+        // Toggle disable+enable does not revive old tokens.
+        let user_id = make_user(&st, "u@x.com", &["user"]);
+        let token = issue_token(&st.jwt_secret, user_id, "u@x.com",
+            crate::stepup::session_version(&st.store, user_id)).unwrap();
+        user_toggle_h(State(st.clone()), admin.clone(), Path(user_id)).await.unwrap();
+        user_toggle_h(State(st.clone()), admin.clone(), Path(user_id)).await.unwrap();
+        assert_eq!(extract(&st, &token).await.unwrap_err(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_budget_and_totp_replay_and_challenge_consumption() {
+        // S4: distributed failures soft-lock the account; exempt IPs bypass.
+        let lim = LoginLimiter::new();
+        let t0 = 3_000_000;
+        for i in 0..29 {
+            lim.record_account_failure("a@x.com", t0 + i);
+            assert!(!lim.is_account_locked("a@x.com", false, t0 + i));
+        }
+        lim.record_account_failure("a@x.com", t0 + 30);
+        assert!(lim.is_account_locked("a@x.com", false, t0 + 30));
+        assert!(!lim.is_account_locked("a@x.com", true, t0 + 30), "whitelisted IP never soft-locked");
+        assert!(!lim.is_account_locked("a@x.com", false, t0 + 30 + 15 * 60 + 1));
+        assert_eq!(account_failure_delay(15), Duration::from_millis(0));
+        assert_eq!(account_failure_delay(17), Duration::from_millis(1000));
+        // S5: TOTP counter replay + challenge single-use.
+        let tl = TotpLimiter::new();
+        assert!(tl.check_and_record_totp_counter(7, 100));
+        assert!(!tl.check_and_record_totp_counter(7, 100), "same code replay");
+        assert!(!tl.check_and_record_totp_counter(7, 99), "older window replay");
+        assert!(tl.check_and_record_totp_counter(7, 101));
+        assert!(tl.consume_challenge("jti-1", t0 + 300, t0));
+        assert!(!tl.consume_challenge("jti-1", t0 + 300, t0), "challenge replay");
+        // S8 generic verify budget.
+        for _ in 0..5 { tl.record_failure_key("pw|7", t0); }
+        assert!(tl.is_locked_key("pw|7", t0));
+        tl.record_success_key("pw|7");
+        assert!(!tl.is_locked_key("pw|7", t0));
+    }
+
+    #[tokio::test]
+    async fn streams_udp_and_tls_rejected_at_create() {
+        let (st, dir) = test_state("streams-d2");
+        let admin_id = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, admin_id);
+        for body in [
+            json!({"incoming_port": 9001, "protocol": "udp", "forward_host": "example.com", "forward_port": 53}),
+            json!({"incoming_port": 9002, "protocol": "tcp", "ssl_enabled": true, "forward_host": "example.com", "forward_port": 443}),
+        ] {
+            let r = create_h(State(st.clone()), admin.clone(), Kind::Streams, Json(body)).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::BAD_REQUEST);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn login_ip_ban_across_accounts_and_exemptions() {
         let lim = LoginLimiter::new();
@@ -6328,7 +7019,7 @@ mod tests {
         assert!(lim.is_ip_banned(ip, false, t0 + 27 + 27 * 60 - 1));
         assert!(!lim.is_ip_banned(ip, false, t0 + 27 + 27 * 60 + 1));
         // Exempt IPs are never counted or banned.
-        let owner: IpAddr = crate::ddos::OWNER_IP.parse().unwrap();
+        let owner: IpAddr = "203.0.113.7".parse().unwrap();
         for i in 0..40 {
             lim.record_ip_failure(owner, true, t0 + i);
         }

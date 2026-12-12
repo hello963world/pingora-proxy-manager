@@ -55,6 +55,9 @@
 <h3>Disabling</h3>
 <p>In the security section, click "Disable" and enter a code from the app or a recovery code. Without a valid code, disabling is not possible; this means that someone who only has your password cannot turn two-factor authentication off.</p>
 
+<h2>OTP Step-Up for Sensitive Operations</h2>
+<p>Enabling two-factor authentication also activates step-up: sensitive operations (user management, settings, deletes, certificate download, Cloudflare token/purge, checklist fixes, approving assistant changes, and more) ask for a fresh one-time code in a modal, opening a 5-minute window. Recovery codes work for step-up too. Disabling 2FA turns step-up off again — the security checks page will flag it. Changing your password, enabling or disabling 2FA, and regenerating recovery codes revoke all other sessions; your current session receives a fresh token automatically.</p>
+
 <h2>Example</h2>
 <p>Full setup on an admin account:</p>
 <pre><code>1. Profile → Security → "Enable Two-Factor Authentication"

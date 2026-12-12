@@ -43,8 +43,8 @@
 use crate::model::Stream;
 use crate::store::{Kind, Store};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -236,28 +236,89 @@ where
     total
 }
 
+/// S3 connect-time SSRF decision for streams, mirroring the HTTP
+/// data plane (proxy.rs pinned_ip): every resolved address is
+/// checked with the shared predicate; a mixed public+blocked
+/// answer is refused whole. Returns the exact IP to connect to.
+/// Streams have no panel-loopback exemption — that exists only for
+/// the panel-managed proxy host.
+fn pinned_stream_ip(ips: &[IpAddr], allow_private: bool) -> Option<IpAddr> {
+    let first = ips.first().copied()?;
+    if !allow_private && ips.iter().any(|ip| crate::validate::ip_is_blocked(*ip)) {
+        return None;
+    }
+    Some(first)
+}
+
 async fn handle_conn(
     id: i64,
     spec: StreamSpec,
     mut client: TcpStream,
     peer: SocketAddr,
     tracker: Arc<ConnTracker>,
+    allow_private: Arc<AtomicBool>,
 ) {
     let _guard = tracker.track();
     let started = Instant::now();
     let target = format!("{}:{}", spec.forward_host, spec.forward_port);
-    let mut upstream =
-        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
-            Ok(Ok(s)) => s,
+    // Resolve ONCE, check the resolved addresses, connect to that
+    // exact IP — never hand the hostname to TcpStream::connect,
+    // which would resolve again unchecked (DNS-rebinding splice
+    // into loopback/private/metadata, audit S3). The setting is
+    // read per connection from the shared flag the reconcile loop
+    // refreshes from the store, exactly as proxy.rs reads it from
+    // the snapshot per request.
+    let ips: Vec<IpAddr> = if let Ok(ip) = spec.forward_host.parse::<IpAddr>() {
+        vec![ip]
+    } else {
+        match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio::net::lookup_host((spec.forward_host.as_str(), spec.forward_port)),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => {
+                let mut ips: Vec<IpAddr> = Vec::new();
+                for addr in addrs {
+                    if !ips.contains(&addr.ip()) {
+                        ips.push(addr.ip());
+                    }
+                }
+                ips
+            }
             Ok(Err(e)) => {
-                log::warn!("stream {id}: connect to {target} for {peer} failed: {e}");
+                log::warn!("stream {id}: resolve {target} for {peer} failed: {e}");
                 return;
             }
             Err(_) => {
-                log::warn!("stream {id}: connect to {target} for {peer} timed out");
+                log::warn!("stream {id}: resolve {target} for {peer} timed out");
                 return;
             }
-        };
+        }
+    };
+    let Some(ip) = pinned_stream_ip(&ips, allow_private.load(Ordering::Relaxed)) else {
+        log::warn!(
+            "stream {id}: refusing connection for {peer}: {target} resolves to a \
+             loopback/private/link-local address (allow_private_upstreams is off)"
+        );
+        return;
+    };
+    let mut upstream = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        TcpStream::connect(SocketAddr::new(ip, spec.forward_port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            log::warn!("stream {id}: connect to {target} ({ip}) for {peer} failed: {e}");
+            return;
+        }
+        Err(_) => {
+            log::warn!("stream {id}: connect to {target} ({ip}) for {peer} timed out");
+            return;
+        }
+    };
     let (mut cr, mut cw) = client.split();
     let (mut ur, mut uw) = upstream.split();
     let (up, down) = tokio::join!(pump(&mut cr, &mut uw), pump(&mut ur, &mut cw));
@@ -273,6 +334,7 @@ async fn listener_main(
     listener: TcpListener,
     mut shutdown: watch::Receiver<bool>,
     tracker: Arc<ConnTracker>,
+    allow_private: Arc<AtomicBool>,
 ) {
     loop {
         tokio::select! {
@@ -281,7 +343,15 @@ async fn listener_main(
                     Ok((client, peer)) => {
                         let spec = spec.clone();
                         let tracker = tracker.clone();
-                        tokio::spawn(handle_conn(id, spec, client, peer, tracker));
+                        let allow_private = allow_private.clone();
+                        tokio::spawn(handle_conn(
+                            id,
+                            spec,
+                            client,
+                            peer,
+                            tracker,
+                            allow_private,
+                        ));
                     }
                     Err(e) => {
                         log::warn!("stream {id}: accept on :{} failed: {e}", spec.incoming_port);
@@ -311,7 +381,11 @@ async fn listener_main(
 
 /// Bind and spawn one listener. Bind failure is returned synchronously so
 /// the manager can record an accurate status immediately.
-async fn start_listener(id: i64, spec: StreamSpec) -> Result<RunningListener, String> {
+async fn start_listener(
+    id: i64,
+    spec: StreamSpec,
+    allow_private: Arc<AtomicBool>,
+) -> Result<RunningListener, String> {
     let addr = format!("0.0.0.0:{}", spec.incoming_port);
     let listener = TcpListener::bind(&addr)
         .await
@@ -324,7 +398,14 @@ async fn start_listener(id: i64, spec: StreamSpec) -> Result<RunningListener, St
     );
     let (shutdown, rx) = watch::channel(false);
     let tracker = ConnTracker::new();
-    let handle = tokio::spawn(listener_main(id, spec.clone(), listener, rx, tracker));
+    let handle = tokio::spawn(listener_main(
+        id,
+        spec.clone(),
+        listener,
+        rx,
+        tracker,
+        allow_private,
+    ));
     Ok(RunningListener {
         spec,
         shutdown,
@@ -344,6 +425,11 @@ async fn stop_listener(id: i64, mut rl: RunningListener) {
 }
 
 async fn run_loop(store: Arc<Store>, statuses: Arc<RwLock<BTreeMap<i64, ListenerStatus>>>) {
+    // SSRF opt-in shared with every listener; refreshed from the
+    // store on each reconcile tick and read per connection, so a
+    // settings change takes effect without restarting listeners.
+    // Deny by default until the first successful read.
+    let allow_private = Arc::new(AtomicBool::new(false));
     let mut running: BTreeMap<i64, RunningListener> = BTreeMap::new();
     let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
     loop {
@@ -382,6 +468,14 @@ async fn run_loop(store: Arc<Store>, statuses: Arc<RwLock<BTreeMap<i64, Listener
             }
         }
         let plan = plan(&streams);
+        allow_private.store(
+            store
+                .settings_get()
+                .ok()
+                .and_then(|s| s["allow_private_upstreams"].as_bool())
+                .unwrap_or(false),
+            Ordering::Relaxed,
+        );
 
         let running_specs: BTreeMap<i64, StreamSpec> = running
             .iter()
@@ -400,7 +494,7 @@ async fn run_loop(store: Arc<Store>, statuses: Arc<RwLock<BTreeMap<i64, Listener
             if let Some(rl) = running.remove(id) {
                 stop_listener(*id, rl).await;
             }
-            match start_listener(*id, spec.clone()).await {
+            match start_listener(*id, spec.clone(), allow_private.clone()).await {
                 Ok(rl) => {
                     running.insert(*id, rl);
                     statuses
@@ -544,6 +638,99 @@ mod tests {
         assert_eq!(diff(&want, &want), Diff::default());
     }
 
+    #[test]
+    fn pinned_stream_ip_ssrf_decision() {
+        let ips = |list: &[&str]| -> Vec<IpAddr> {
+            list.iter().map(|s| s.parse().unwrap()).collect()
+        };
+        assert_eq!(
+            pinned_stream_ip(&ips(&["8.8.8.8"]), false),
+            Some("8.8.8.8".parse().unwrap())
+        );
+        // Loopback/private/metadata refused without the opt-in —
+        // streams get no panel-loopback exemption.
+        for blocked in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "::1"] {
+            assert_eq!(pinned_stream_ip(&ips(&[blocked]), false), None, "{blocked}");
+            assert_eq!(
+                pinned_stream_ip(&ips(&[blocked]), true),
+                Some(blocked.parse().unwrap()),
+                "{blocked} with opt-in"
+            );
+        }
+        // Mixed answer refused whole.
+        assert_eq!(pinned_stream_ip(&ips(&["8.8.8.8", "127.0.0.1"]), false), None);
+        assert_eq!(pinned_stream_ip(&[], false), None);
+    }
+
+    /// Connect-time guard, live: with allow_private off, a stream to
+    /// a loopback echo server must refuse the splice (client sees
+    /// the connection close with no echoed bytes); flipping the
+    /// shared flag on lets the same listener through.
+    #[tokio::test]
+    async fn stream_ssrf_guard_blocks_loopback_until_opt_in() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = echo.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let allow_private = Arc::new(AtomicBool::new(false));
+        let spec = StreamSpec {
+            incoming_port: listen_port,
+            forward_host: "127.0.0.1".to_string(),
+            forward_port: echo_port,
+        };
+        let running = start_listener(98, spec, allow_private.clone())
+            .await
+            .expect("listener binds");
+
+        // Blocked: write succeeds into the socket buffer, but the
+        // splice is refused so the read hits EOF/reset, never echo.
+        let mut client = TcpStream::connect(("127.0.0.1", listen_port)).await.unwrap();
+        let _ = client.write_all(b"ping").await;
+        let mut buf = [0u8; 4];
+        let blocked_read = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.read_exact(&mut buf),
+        )
+        .await;
+        assert!(
+            matches!(blocked_read, Ok(Err(_))),
+            "loopback stream must be refused with allow_private off: {blocked_read:?}"
+        );
+        drop(client);
+
+        // Opt-in flipped on the shared flag: same listener splices.
+        allow_private.store(true, Ordering::Relaxed);
+        let mut client = TcpStream::connect(("127.0.0.1", listen_port)).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        drop(client);
+
+        stop_listener(98, running).await;
+    }
+
     /// Live smoke test: a real listener proxying to a real echo server,
     /// bytes flowing in both directions, then a graceful stop after
     /// which the port refuses connections.
@@ -583,7 +770,9 @@ mod tests {
             forward_host: "127.0.0.1".to_string(),
             forward_port: echo_port,
         };
-        let running = start_listener(99, spec).await.expect("listener binds");
+        let running = start_listener(99, spec, Arc::new(AtomicBool::new(true)))
+            .await
+            .expect("listener binds");
 
         // Client -> proxy -> echo -> proxy -> client (both directions).
         let mut client = TcpStream::connect(("127.0.0.1", listen_port)).await.unwrap();

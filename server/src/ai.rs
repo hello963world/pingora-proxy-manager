@@ -396,6 +396,9 @@ fn redact_args(v: &Value) -> Value {
         "token",
         "secret",
         "cf_api_token",
+        "panel_secret_path",
+        "ip_whitelist",
+        "ddos_whitelist",
     ];
     match v {
         Value::Object(map) => {
@@ -1157,11 +1160,14 @@ fn summarize(tool: &str, args: &Value) -> String {
     match tool {
         "certificate_renew" => format!("Renew certificate #{}", id.unwrap_or(0)),
         "certificate_delete" => format!("Delete certificate #{}", id.unwrap_or(0)),
-        "settings_set" => format!(
-            "Set setting {} = {}",
-            args["key"].as_str().unwrap_or("?"),
-            redact_args(&args["value"])
-        ),
+        "settings_set" => {
+            let key = args["key"].as_str().unwrap_or("?");
+            if settings_key_is_sensitive(key) {
+                format!("Set setting {key} = ********")
+            } else {
+                format!("Set setting {key} = {}", redact_args(&args["value"]))
+            }
+        }
         "panel_domain_set" => format!(
             "Set panel domain to {}",
             args["domain"].as_str().unwrap_or("?")
@@ -1382,11 +1388,42 @@ fn user_update(st: &AppState, auth_id: i64, id: i64, data: &Value) -> Result<Val
     Ok(u.map(|u| u.to_json()).unwrap_or(Value::Null))
 }
 
+/// Settings keys the assistant must never read (value would leak to
+/// the external provider) or write (security posture changes belong
+/// in the panel, behind step-up): audit M13/M14.
+fn settings_key_is_sensitive(key: &str) -> bool {
+    key == crate::cloudflare::TOKEN_KEY
+        || key == "cf_api_token_hmac"
+        || key == "__encryption_key_check"
+        || key.starts_with("__")
+        || key == "panel_secret_path"
+        || key == "ip_whitelist"
+        || key == "ddos_whitelist"
+        || key.starts_with("ddos_")
+        || key.starts_with("bot_")
+        || key == "allow_private_upstreams"
+        || key == "decoy_redirect_url"
+}
+
 fn settings_public(st: &AppState) -> Result<Value, String> {
     let mut doc = st.store.settings_get()?;
     if let Some(obj) = doc.as_object_mut() {
-        obj.remove(crate::cloudflare::TOKEN_KEY);
-        obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
+        obj.retain(|k, _| !settings_key_is_sensitive(k));
+        // Presence without value: the model may know stealth is on,
+        // never what the secret path is.
+        if st
+            .store
+            .settings_get()
+            .ok()
+            .and_then(|d| {
+                d.get("panel_secret_path")
+                    .and_then(|v| v.as_str())
+                    .map(|v| !v.is_empty())
+            })
+            .unwrap_or(false)
+        {
+            obj.insert("panel_secret_path_set".to_string(), json!(true));
+        }
     }
     Ok(doc)
 }
@@ -1401,11 +1438,11 @@ fn settings_set(st: &AppState, auth_id: i64, args: &Value) -> Result<Value, Stri
             "the Cloudflare token is managed only via the Cloudflare page".to_string(),
         );
     }
-    if key == crate::stepup::SESSION_VERSIONS_KEY
-        || key.starts_with("__")
-        || key == "cf_api_token_hmac"
-    {
-        return Err("that key is internal and cannot be set".to_string());
+    if settings_key_is_sensitive(key) {
+        return Err(
+            "that setting is security-sensitive and can only be changed in the panel settings page"
+                .to_string(),
+        );
     }
     if args.get("value").is_none() {
         return Err("value is required".to_string());
@@ -2816,6 +2853,45 @@ pub async fn chat_confirm_h(
     let (message_id, mut meta, action) = found.ok_or_else(|| {
         err(StatusCode::NOT_FOUND, "pending action not found")
     })?;
+    // Atomic claim (audit M15): mark the action decided in the DB
+    // under a process-wide lock BEFORE executing, so concurrent
+    // confirms cannot execute the same pending action twice. The
+    // loser re-reads, sees a non-pending status, and 404s.
+    {
+        static CONFIRM_CLAIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CONFIRM_CLAIM.lock().unwrap();
+        let fresh = st
+            .store
+            .ai_messages_list(conversation_id)
+            .map_err(|e| bad(&e))?;
+        let mut claimed = false;
+        for m in &fresh {
+            if m.id != message_id {
+                continue;
+            }
+            let Some(fresh_meta) = &m.meta else { continue };
+            let mut fresh_meta = fresh_meta.clone();
+            if let Some(arr) = fresh_meta["pending_actions"].as_array_mut() {
+                for a in arr.iter_mut() {
+                    if a["action_id"].as_str() == Some(action_id.as_str())
+                        && a["status"].as_str() == Some("pending")
+                    {
+                        a["status"] = json!(if approve { "approved" } else { "rejected" });
+                        claimed = true;
+                    }
+                }
+            }
+            if claimed {
+                st.store
+                    .ai_message_update_meta(message_id, &fresh_meta)
+                    .map_err(|e| bad(&e))?;
+                meta = fresh_meta;
+            }
+        }
+        if !claimed {
+            return Err(err(StatusCode::NOT_FOUND, "pending action not found"));
+        }
+    }
     let tool = action["tool"].as_str().unwrap_or("").to_string();
     let tool_call_id = action["tool_call_id"].as_str().unwrap_or("").to_string();
     let summary = action["summary"].as_str().unwrap_or("").to_string();

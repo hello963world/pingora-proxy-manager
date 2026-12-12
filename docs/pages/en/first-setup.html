@@ -31,3 +31,6 @@
   <li>Certificate private keys and the JWT secret are created on disk with 0600 permissions, and downloading a private key is possible only for an admin and with a record in the audit log.</li>
   <li>If you lose the admin password, there is no recovery from inside the panel; you must have direct access to the database in the <code>/data</code> volume — so guard access to the server like the password itself.</li>
 </ul>
+
+<h2>After the First Admin</h2>
+<p>Two things are worth doing immediately: enable two-factor authentication in Profile (it also activates OTP step-up for sensitive operations), and run the panel-hygiene and security checklists — they evaluate your fresh installation live and fix what they can in one click. The setup endpoint closes permanently once the first admin exists; keep port 81 on localhost until the panel has its own HTTPS domain.</p>

@@ -479,7 +479,74 @@ fn proxy_args() -> Vec<Arg> {
         "websocket", "websocket", "no-websocket", "no-websocket",
         "WebSocket support",
     ));
+    args.extend(a_bool_pair(
+        "error-pages", "error-pages", "no-error-pages", "no-error-pages",
+        "Branded error pages (default on)",
+    ));
+    args.extend(a_bool_pair(
+        "ddos-protection", "ddos-protection", "no-ddos-protection", "no-ddos-protection",
+        "Per-host DDoS protection (default on)",
+    ));
+    args.extend(a_bool_pair(
+        "bot-protection", "bot-protection", "no-bot-protection", "no-bot-protection",
+        "Bot challenge for datacenter/automation visitors",
+    ));
+    args.push(a_append(
+        "upstream", "upstream", "HOST:PORT[:WEIGHT]",
+        "Load-balancer upstream (repeatable; replaces single forward target)",
+    ));
+    args.push(
+        Arg::new("lb-algorithm")
+            .long("lb-algorithm")
+            .value_name("ALGO")
+            .value_parser(["round_robin", "least_connections", "weighted", "ip_hash"])
+            .help("Load-balancing algorithm"),
+    );
+    args.push(a_append(
+        "geo-rule", "geo-rule", "CC[,CC]=HOST:PORT",
+        "GeoIP routing rule, e.g. IR,DE=10.0.0.5:8080 (repeatable)",
+    ));
+    args.extend(a_bool_pair(
+        "health-check", "health-check", "no-health-check", "no-health-check",
+        "Active health checks for the upstream pool",
+    ));
+    args.push(a_str("health-path", "health-path", "PATH", "Health-check probe path (default /)"));
+    args.push(
+        Arg::new("health-interval")
+            .long("health-interval")
+            .value_name("SECONDS")
+            .value_parser(clap::value_parser!(u64))
+            .help("Health-check interval in seconds (5..600)"),
+    );
+    args.push(a_u16(
+        "health-expected-status", "health-expected-status", "CODE",
+        "Expected probe status (0 = any below 500)",
+    ));
+    args.push(
+        Arg::new("ddos-rate")
+            .long("ddos-rate")
+            .value_name("PER_MINUTE")
+            .value_parser(clap::value_parser!(u64))
+            .help("Per-host DDoS rate override in requests/minute (0 = global)"),
+    );
     args
+}
+
+/// Parse `host:port` (port last, so IPv6 hosts keep their colons
+/// when bracketed or bare) for --upstream / --geo-rule values.
+fn parse_host_port(raw: &str) -> Result<(String, u16)> {
+    let (host, port) = raw
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("expected HOST:PORT, got '{raw}'"))?;
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        bail!("empty host in '{raw}'");
+    }
+    let port: u16 = port
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid port in '{raw}'"))?;
+    Ok((host.to_string(), port))
 }
 
 fn proxy_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
@@ -497,6 +564,76 @@ fn proxy_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
     set_bool(m, obj, "hsts", "no-hsts", "hsts_enabled");
     set_bool(m, obj, "block-exploits", "no-block-exploits", "block_exploits");
     set_bool(m, obj, "websocket", "no-websocket", "websocket_support");
+    set_bool(m, obj, "error-pages", "no-error-pages", "error_pages");
+    set_bool(m, obj, "ddos-protection", "no-ddos-protection", "ddos_protection");
+    set_bool(m, obj, "bot-protection", "no-bot-protection", "bot_protection");
+    let upstreams = get_many(m, "upstream");
+    if !upstreams.is_empty() {
+        let mut pool = Vec::new();
+        for raw in &upstreams {
+            // HOST:PORT or HOST:PORT:WEIGHT (weight only when the
+            // last segment parses and a port segment remains).
+            let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
+            let (host_port, weight) = if parts.len() == 3 {
+                match parts[0].trim().parse::<u64>() {
+                    Ok(w) => (format!("{}:{}", parts[2], parts[1]), w),
+                    Err(_) => (raw.clone(), 1),
+                }
+            } else {
+                (raw.clone(), 1)
+            };
+            let (host, port) = parse_host_port(&host_port)?;
+            pool.push(json!({ "host": host, "port": port, "weight": weight }));
+        }
+        obj["upstreams"] = json!(pool);
+    }
+    set_str(m, obj, "lb-algorithm", "lb_algorithm");
+    let geo = get_many(m, "geo-rule");
+    if !geo.is_empty() {
+        let mut rules = Vec::new();
+        for raw in &geo {
+            let (countries, target) = raw
+                .split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("expected CC[,CC]=HOST:PORT, got '{raw}'"))?;
+            let countries: Vec<String> = countries
+                .split(',')
+                .map(|c| c.trim().to_ascii_uppercase())
+                .filter(|c| !c.is_empty())
+                .collect();
+            if countries.is_empty() || countries.iter().any(|c| c.len() != 2) {
+                bail!("geo-rule countries must be ISO alpha-2 codes: '{raw}'");
+            }
+            let (host, port) = parse_host_port(target)?;
+            rules.push(json!({ "countries": countries, "host": host, "port": port }));
+        }
+        obj["geo_rules"] = json!(rules);
+    }
+    // Health check is a nested object: merge over whatever the
+    // stored document already has (update path) or defaults.
+    let hc_touched = flag_bool(m, "health-check", "no-health-check").is_some()
+        || get_str(m, "health-path").is_some()
+        || m.get_one::<u64>("health-interval").is_some()
+        || get_u16(m, "health-expected-status").is_some();
+    if hc_touched {
+        if !obj["health_check"].is_object() {
+            obj["health_check"] = json!({});
+        }
+        if let Some(v) = flag_bool(m, "health-check", "no-health-check") {
+            obj["health_check"]["enabled"] = json!(v);
+        }
+        if let Some(v) = get_str(m, "health-path") {
+            obj["health_check"]["path"] = json!(v);
+        }
+        if let Some(v) = m.get_one::<u64>("health-interval") {
+            obj["health_check"]["interval_seconds"] = json!(v);
+        }
+        if let Some(v) = get_u16(m, "health-expected-status") {
+            obj["health_check"]["expected_status"] = json!(v);
+        }
+    }
+    if let Some(v) = m.get_one::<u64>("ddos-rate") {
+        obj["ddos_rate_per_minute"] = json!(v);
+    }
     Ok(())
 }
 
@@ -511,6 +648,8 @@ const PROXY_SPEC: Spec = Spec {
         "id", "domain_names", "forward_scheme", "forward_host", "forward_port",
         "certificate_id", "ssl_forced", "http2_support", "hsts_enabled",
         "block_exploits", "websocket_support", "access_list_id", "locations",
+        "error_pages", "upstreams", "lb_algorithm", "health_check", "geo_rules",
+        "ddos_protection", "ddos_rate_per_minute", "bot_protection",
         "enabled", "created_at", "updated_at",
     ],
     field_args: proxy_args,

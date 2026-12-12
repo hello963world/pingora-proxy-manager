@@ -1,33 +1,44 @@
 <h1>Overview</h1>
-<p class="lede">Pingora Proxy Manager is a reverse-proxy management platform built on <a href="https://github.com/cloudflare/pingora">Pingora</a>, Cloudflare's Rust framework for programmable network services. From a single admin panel, you route domains to your services, terminate TLS, and manage certificates — without writing a single config file by hand.</p>
-
-<p>The data plane is entirely Pingora: routes and certificates are held in memory and swapped atomically, so every change in the panel takes effect immediately, with no restart and without dropping a single open connection.</p>
+<p class="lede">Pingora Proxy Manager is a reverse-proxy management platform built on <a href="https://github.com/cloudflare/pingora">Pingora</a>, Cloudflare's Rust framework for programmable network services. From a single admin panel, you route domains to your services, terminate TLS, balance load, route by country, and manage certificates — without writing a single config file by hand.</p>
+<p>The data plane is entirely Pingora: routes and certificates are held in memory and swapped atomically, so every change in the panel takes effect immediately, with no restart and without dropping a single open connection. The same state is reachable from a CLI, an MCP server, and an in-panel AI assistant.</p>
 
 <h2>Features</h2>
 <div class="cards">
   <div class="feature-card">
     <h3>Dynamic Routing</h3>
-    <p>Proxy, redirect, 404, and stream hosts are managed from the panel and applied atomically to the Pingora data plane.</p>
+    <p>Proxy, redirect, 404, and stream hosts are managed from the panel and applied atomically to the Pingora data plane, with branded error pages for 19 status codes.</p>
+  </div>
+  <div class="feature-card">
+    <h3>Load Balancing and Geo Routing</h3>
+    <p>Weighted upstreams with round-robin, weighted, least-connections, and IP-hash algorithms, health checks and failover; country-to-upstream rules backed by a self-refreshing GeoIP database.</p>
   </div>
   <div class="feature-card">
     <h3>Built-in ACME</h3>
-    <p>Free Let's Encrypt certificates with automatic renewal, per-SNI selection, and support for uploading custom certificates.</p>
+    <p>Free Let's Encrypt certificates with automatic renewal, per-SNI selection, custom certificate uploads, and Cloudflare Origin CA certificates issued from the panel.</p>
   </div>
   <div class="feature-card">
-    <h3>Access Control</h3>
-    <p>Per-host access lists with IP allow/deny rules and Basic authentication, user roles, and an audit log.</p>
+    <h3>DDoS and Bot Protection</h3>
+    <p>Per-IP and per-host rate limiting with automatic bans and alerts, an IP whitelist, and an optional datacenter-IP bot challenge with a verified good-bot allowlist.</p>
+  </div>
+  <div class="feature-card">
+    <h3>Checklists and Security Checks</h3>
+    <p>10 guided checklists (64 items) and 30 live security checks evaluated against real state, with one-click fixes; TOTP two-factor authentication with OTP step-up for sensitive operations.</p>
+  </div>
+  <div class="feature-card">
+    <h3>AI Assistant, CLI, and MCP</h3>
+    <p>An in-panel assistant (9 built-in providers plus custom endpoints, 60 tools, confirmation-gated changes), the <code>ppm</code> CLI, and an MCP server with 72 tools — all on the same API.</p>
+  </div>
+  <div class="feature-card">
+    <h3>Cloudflare Control</h3>
+    <p>DNS records, zone settings, cache purge and cache settings, and Origin CA — managed from this panel without opening the Cloudflare dashboard.</p>
   </div>
   <div class="feature-card">
     <h3>Complete Admin Panel</h3>
-    <p>Dashboard, hosts, certificates, access lists, users, monitoring, logs, and settings — in Persian (fully RTL) and English.</p>
-  </div>
-  <div class="feature-card">
-    <h3>Per-Host Security</h3>
-    <p>Force SSL, HSTS, WebSocket support, and common-exploit blocking; configured separately for each host and enforced in the data plane.</p>
+    <p>Dashboard with live gauges, hosts, certificates, access lists, users, monitoring, logs, GeoDNS, checklists, security, performance, assistant, and settings — in Persian (fully RTL) and English.</p>
   </div>
   <div class="feature-card">
     <h3>One Binary, One Image</h3>
-    <p>A single Rust binary — the Pingora data plane on ports 80/443 plus the control-plane API on port 81 — packaged as a Docker image with all state in a single <code>/data</code> volume.</p>
+    <p>A single Rust binary — the Pingora data plane on ports 80/443 plus the control-plane API on port 81 — packaged as a Docker image (prebuilt for amd64 and arm64) with all state in a single <code>/data</code> volume.</p>
   </div>
 </div>
 
@@ -35,65 +46,37 @@
 <div class="cards">
   <a class="card-link" href="#/install">
     <h3>Install and Run</h3>
-    <p>Build the image and run the service with Docker Compose, environment variables, and ports.</p>
+    <p>One-command installer, prebuilt amd64/arm64 images, or build from source; environment variables and ports.</p>
   </a>
   <a class="card-link" href="#/first-setup">
     <h3>First Setup</h3>
-    <p>Create the first administrator account from the setup wizard and sign in to the panel.</p>
+    <p>Create the first administrator account and sign in to the panel.</p>
   </a>
   <a class="card-link" href="#/proxy-hosts">
     <h3>Proxy Hosts</h3>
-    <p>Connect your first domain to your service and get a certificate for it.</p>
+    <p>Connect your first domain to your service, add load balancing or geo rules, and get a certificate for it.</p>
   </a>
-  <a class="card-link" href="#/cli">
-    <h3>Command-Line Interface</h3>
-    <p>Everything the panel does, from the terminal with the <code>ppm</code> command; suited to scripts and automation.</p>
+  <a class="card-link" href="#/checklists">
+    <h3>Checklists</h3>
+    <p>Evaluate security, performance, SSL, DNS, and onboarding against live state and apply fixes in one click.</p>
   </a>
 </div>
 
 <h2>Quick Start</h2>
-<p>One Compose file is enough. By default, the admin panel binds to localhost only:</p>
-<pre><code>services:
-  app:
-    image: 'pingora-proxy-manager:0.1.0'
-    restart: unless-stopped
-    ports:
-      - '80:80'
-      - '443:443'
-      - '127.0.0.1:81:81'
-    volumes:
-      - ./data:/data
-      - ./letsencrypt:/etc/letsencrypt</code></pre>
-<pre><code>docker compose up -d</code></pre>
-<p>Then open the panel at <code>http://127.0.0.1:81</code> and complete the setup wizard to create the first administrator account. Full details are on the <a href="#/install">Install and Run</a> page.</p>
+<p>One command (Docker with the Compose plugin and <code>curl</code>; <code>git</code> is used to clone the repository). The admin panel binds to localhost only:</p>
+<pre><code>curl -fsSL https://raw.githubusercontent.com/hello963world/pingora-proxy-manager/main/install.sh | sh</code></pre>
+<p>Prebuilt images for linux/amd64 and linux/arm64 are also in the repository's <code>releases/</code> directory — no compilation needed. Full details are on the <a href="#/install">Install and Run</a> page. Then open the panel at <code>http://127.0.0.1:81</code> and create the first administrator account.</p>
 
 <h2>Architecture</h2>
 <table>
   <thead><tr><th>Layer</th><th>Technology</th></tr></thead>
   <tbody>
-    <tr><td>Data plane</td><td>Pingora 0.9.1 (Rust, BoringSSL), in-memory route and certificate snapshots</td></tr>
+    <tr><td>Data plane</td><td>Pingora 0.9.1 (Rust, BoringSSL): routing, TLS, load balancing, geo routing, DDoS limits, bot gate, error pages; in-memory route and certificate snapshots</td></tr>
     <tr><td>Control plane</td><td>Rust, axum 0.8.9, SQLite at <code>/data/database.sqlite</code></td></tr>
     <tr><td>User interface</td><td>React 19, TypeScript, Vite, coss components on Base UI — inside the same image</td></tr>
-    <tr><td>Certificates</td><td>Custom uploads and a built-in ACME client (HTTP-01) with an automatic renewal scheduler</td></tr>
-    <tr><td>Tools</td><td>A CLI with the <code>ppm</code> command and an MCP server for agents — both on top of the same API</td></tr>
-  </tbody>
-</table>
-
-<h2>Tech Stack</h2>
-<p>The project always tracks the latest stable versions. Current pins:</p>
-<table>
-  <thead><tr><th>Component</th><th>Version</th></tr></thead>
-  <tbody>
-    <tr><td>Rust (toolchain)</td><td>1.100.1</td></tr>
-    <tr><td>Pingora</td><td>0.9.1</td></tr>
-    <tr><td>axum</td><td>0.8.9</td></tr>
-    <tr><td>tokio</td><td>1.54.1</td></tr>
-    <tr><td>rusqlite (bundled SQLite)</td><td>0.44.0</td></tr>
-    <tr><td>jsonwebtoken</td><td>12.0.0</td></tr>
-    <tr><td>bcrypt</td><td>0.19.3</td></tr>
-    <tr><td>React / React DOM</td><td>19.3.1</td></tr>
-    <tr><td>Vite</td><td>8.4.2</td></tr>
-    <tr><td>TypeScript</td><td>7.0.2</td></tr>
+    <tr><td>Certificates</td><td>Custom uploads, a built-in ACME client (HTTP-01) with an automatic renewal scheduler, and Cloudflare Origin CA</td></tr>
+    <tr><td>Secrets</td><td>AES-256-GCM encryption at rest (assistant chats, provider keys, Cloudflare token, TOTP secrets) with HMAC-SHA256 integrity</td></tr>
+    <tr><td>Tools</td><td>The <code>ppm</code> CLI, an MCP server for agents, and the in-panel AI assistant — all on top of the same API</td></tr>
   </tbody>
 </table>
 

@@ -204,7 +204,7 @@ function ChangePasswordFrame() {
 		const errs: typeof errors = {};
 		if (!current) errs.current = t("validationRequired");
 		if (!next) errs.next = t("validationRequired");
-		else if (next.length < 9) errs.next = t("validationPassword");
+		else if (next.length < 10) errs.next = t("validationPassword");
 		if (!confirm) errs.confirm = t("validationRequired");
 		else if (confirm !== next) errs.confirm = t("passwordMismatch");
 		setErrors(errs);

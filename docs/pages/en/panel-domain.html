@@ -57,3 +57,6 @@
   <p class="callout-title">Automatic Renewal</p>
   <p>The panel domain's certificate, like all other certificates, is part of the automatic ACME renewal cycle (a 30-day window), and renewal is published to the data plane without a restart; you do not need to do anything for renewal.</p>
 </div>
+
+<h2>Hiding the Panel Further</h2>
+<p>Once the panel domain is active you can additionally set a secret panel path and decoy redirect in Settings: the panel then exists only under <code dir="ltr">/&lt;secret&gt;/</code> and the domain root redirects elsewhere. See <a href="#/stealth-bot">Panel Stealth and Bot Protection</a>.</p>

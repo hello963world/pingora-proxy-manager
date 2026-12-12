@@ -45,7 +45,7 @@ POST /api/setup    → ساخت ادمین اول {name, email, password}
 <tr><td><code>GET /api/health</code></td><td>وضعیت سرویس، نسخه و وضعیت ماژول ACME (بدون احراز هویت)</td></tr>
 <tr><td><code>GET /api/dashboard</code></td><td>شمارش هاست‌ها/استریم‌ها/گواهی‌ها/کاربران، گواهی‌های نزدیک به انقضا و نسخه</td></tr>
 <tr><td><code>GET /api/system</code></td><td>مصرف لحظه‌ای منابع هاست و کانتینر (CPU، حافظه، دیسک، load، uptime)</td></tr>
-<tr><td><code>GET /api/system/history?minutes=N</code></td><td>تاریخچهٔ نمونه‌برداری هر ۱۰ ثانیه؛ <code>minutes</code> پیش‌فرض ۳۰ و محدود به بازهٔ ۵ تا ۱۴۴۰؛ نمونه‌های قدیمی‌تر تجمیع (میانگین ۶۰ یا ۳۰۰ ثانیه‌ای) می‌شوند و داده بیش از ۴۸ ساعت نگه داشته نمی‌شود</td></tr>
+<tr><td><code>GET /api/system/history?minutes=N</code></td><td>تاریخچهٔ نمونه‌برداری هر ۱۰ ثانیه؛ <code>minutes</code> پیش‌فرض ۳۰ و محدود به بازهٔ ۱ تا ۱۰۰۸۰ (۱ دقیقه تا ۱ هفته)؛ نمونه‌های قدیمی‌تر تجمیع (میانگین ۶۰، ۳۰۰ یا ۳۶۰۰ ثانیه‌ای) می‌شوند و داده ۸ روز نگه داشته می‌شود</td></tr>
 </tbody>
 </table>
 
@@ -95,7 +95,6 @@ POST /api/setup    → ساخت ادمین اول {name, email, password}
 <tbody>
 <tr><td><code>GET /api/certificates</code> · <code>POST /api/certificates</code></td><td>فهرست / ساخت گواهی (Let's Encrypt یا آپلود custom با PEM)</td></tr>
 <tr><td><code>GET|PUT|DELETE /api/certificates/{id}</code></td><td>خواندن / ویرایش / حذف گواهی</td></tr>
-<tr><td><code>POST /api/certificates/{id}/toggle</code></td><td>فعال/غیرفعال‌کردن رکورد گواهی</td></tr>
 <tr><td><code>POST /api/certificates/{id}/renew</code></td><td>صف‌کردن تمدید ACME</td></tr>
 <tr><td><code>GET /api/certificates/{id}/acme</code></td><td>آخرین درخواست ACME و وضعیت صف این گواهی</td></tr>
 <tr><td><code>POST /api/certificates/{id}/validate</code></td><td>بازرسی فایل ذخیره‌شده: زنجیره، اعتبار زمانی و تطابق گواهی و کلید</td></tr>
@@ -146,3 +145,40 @@ POST /api/setup    → ساخت ادمین اول {name, email, password}
 </table>
 <p>کلیدهای منتخب تنظیمات زون: <code>ssl</code>، <code>always_use_https</code>، <code>automatic_https_rewrites</code>، <code>min_tls_version</code>، <code>tls_1_3</code>، <code>opportunistic_encryption</code>، <code>security_level</code>، <code>challenge_ttl</code>، <code>browser_check</code>، <code>hotlink_protection</code>، <code>cache_level</code>، <code>browser_cache_ttl</code>، <code>development_mode</code>، <code>always_online</code>، <code>websockets</code>، <code>http3</code>، <code>rocket_loader</code>.</p>
 <div class="callout"><p>همهٔ عملیات تغییر‌دهنده در لاگ حسابرسی ثبت می‌شوند؛ اکشن‌های کلودفلر با resource برابر <code>cloudflare</code> و نام‌هایی مثل <code>cloudflare_dns_create</code> و <code>cloudflare_purge</code> ثبت می‌شوند.</p></div>
+
+<h2>امنیت، عملکرد و عملیات (فقط مدیر)</h2>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code dir="ltr">GET /api/security/checks</code></td><td>۳۰ بررسی امنیتی زنده: <code dir="ltr">{summary:{pass,warn,fail,info}, checks:[{id,status,title,detail,remediation}]}</code></td></tr>
+<tr><td><code dir="ltr">POST /api/perf/test</code> · <code dir="ltr">GET /api/perf/runs</code></td><td>اجرای تست عملکرد (هدف هاست یا URL) و فهرست تاریخچهٔ اجراها</td></tr>
+<tr><td><code dir="ltr">POST /api/cache/clear</code></td><td>پاک‌سازی کش زون‌های کلودفلر و کش‌های محلی؛ با <code dir="ltr">Clear-Site-Data: "cache"</code> پاسخ می‌دهد</td></tr>
+<tr><td><code dir="ltr">GET /api/geoip/status</code> · <code dir="ltr">POST /api/geoip/update</code></td><td>وضعیت دیتابیس GeoIP و تازه‌سازی دستی</td></tr>
+<tr><td><code dir="ltr">GET /api/ddos/status</code> · <code dir="ltr">POST /api/ddos/unban</code></td><td>شمارنده‌های DDoS، بن‌های فعال، رویدادها؛ رفع بن یک آی‌پی</td></tr>
+<tr><td><code dir="ltr">GET /api/bot/status</code> · <code dir="ltr">POST /api/bot/update</code></td><td>وضعیت محافظت بات (دیتابیس ASN، رنج‌های ربات خوب، شمارنده‌ها) و تازه‌سازی رنج‌ها</td></tr>
+<tr><td><code dir="ltr">GET /api/checklists</code> · <code dir="ltr">GET /api/checklists/{category}?domain=</code> · <code dir="ltr">POST /api/checklists/{category}/apply</code></td><td>۱۰ دستهٔ چک‌لیست (۶۴ مورد): فهرست، ارزیابی بر اساس وضعیت زنده، اعمال اصلاح‌های انتخاب‌شده</td></tr>
+<tr><td><code dir="ltr">GET|POST /api/auth/step-up</code></td><td>وضعیت step-up ‏<code dir="ltr">{required, active_until}</code>؛ با <code dir="ltr">{code}</code> تأیید کنید تا پنجرهٔ ۵ دقیقه‌ای باز شود</td></tr>
+</tbody>
+</table>
+<p>نوشتن‌های حساس وقتی حساب TOTP دارد و step-up نشده است <code dir="ltr">403 {"error":"step_up_required"}</code> برمی‌گردانند؛ با <code dir="ltr">POST /api/auth/step-up</code> تأیید و دوباره تلاش کنید.</p>
+
+<h2>دستیار هوش مصنوعی (فقط مدیر)</h2>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code dir="ltr">GET|POST /api/ai/providers</code> · <code dir="ltr">PUT|DELETE /api/ai/providers/{id}</code> · <code dir="ltr">POST /api/ai/providers/{id}/test</code></td><td>مدیریت ارائه‌دهنده‌ها (کلیدها ماسک‌شده و در ذخیره رمزنگاری‌شده) و تست اتصال</td></tr>
+<tr><td><code dir="ltr">GET /api/ai/conversations</code> · <code dir="ltr">GET|DELETE /api/ai/conversations/{id}</code></td><td>گفتگوهای آرشیوشده؛ جزئیات صفحه‌بندی‌شده است (<code dir="ltr">limit</code>، <code dir="ltr">before</code>) و اقدام‌های در انتظار را شامل می‌شود</td></tr>
+<tr><td><code dir="ltr">POST /api/ai/chat</code></td><td>ارسال پیام؛ پاسخ جواب، اقدام‌های تأیید در انتظار و <code dir="ltr">navigate_to</code> اختیاری را دارد</td></tr>
+<tr><td><code dir="ltr">POST /api/ai/chat/confirm</code></td><td>تأیید یا رد اقدام در انتظار (تأیید گیت step-up دارد)</td></tr>
+</tbody>
+</table>
+
+<h2>گواهی‌های Origin کلودفلر (فقط مدیر)</h2>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code dir="ltr">GET /api/cloudflare/zones/{zid}/origin-certificates</code></td><td>فهرست گواهی‌های Origin CA زون</td></tr>
+<tr><td><code dir="ltr">POST /api/cloudflare/zones/{zid}/origin-certificates</code></td><td>صدور یکی: <code dir="ltr">{hostnames, validity_days, key_type, install?}</code>؛ جفت کلید و CSR محلی ساخته می‌شوند</td></tr>
+<tr><td><code dir="ltr">DELETE /api/cloudflare/origin-certificates/{id}</code></td><td>لغو گواهی Origin CA</td></tr>
+</tbody>
+</table>

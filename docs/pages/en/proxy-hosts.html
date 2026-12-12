@@ -60,6 +60,22 @@
 <h2>SSRF Protection on the Destination</h2>
 <p>By default, destinations that point to loopback, private network, or link-local addresses (including <code dir="ltr">169.254.169.254</code>) are rejected. If your upstream is intentionally on an internal network, enable the "Allow Private Upstreams" option on the "Settings" page. The only exception is the managed host of your panel domain, which connects to <code dir="ltr">127.0.0.1:81</code>.</p>
 
+<h2>Load Balancing</h2>
+<p>The form's Load Balancing frame turns one host into a pool: add upstream rows (host, port, weight) and pick an algorithm — round-robin, weighted (smooth weighted round-robin), least-connections, or IP-hash (stable per client IP). With no rows, the main forward destination is used as before; one row warns that it behaves like a single destination. Health handling is automatic: a member that fails to connect or resolve is marked down with backoff (30 seconds doubling to 5 minutes) and traffic fails over to healthy members; if every member is down, the pool fails open rather than dropping requests. With two or more members you can also enable active health probes (path, interval, expected status; 0 means any status below 500) — two consecutive failures mark a member down, one success brings it back. The hosts table shows an <code>LB ×N</code> badge.</p>
+
+<h2>Geo Routing</h2>
+<p>The Geo Routing frame adds country rules: pick countries (searchable multi-select) and the upstream those visitors go to. Selection order per request is location → geo rule → load-balancer pool → main destination. The frame shows the GeoIP database status with an update button; the <a href="#/geodns">GeoDNS</a> page is the overview of all rules.</p>
+
+<h2>Protection Toggles</h2>
+<table>
+<thead><tr><th>Switch</th><th>Behavior</th><th>Default</th></tr></thead>
+<tbody>
+<tr><td>Branded error pages</td><td>Proxy-generated errors (502/503/504/52x, 404, 429, …) render the branded Cloudflare-style page in English/Persian; off serves a plain response. Behind the Cloudflare CDN the branded page is suppressed automatically because Cloudflare serves its own</td><td>On</td></tr>
+<tr><td>DDoS protection</td><td>This host is covered by the rate limiter and automatic bans; an optional per-host rate overrides the global one. See <a href="#/ddos">DDoS Protection</a></td><td>On</td></tr>
+<tr><td>Bot protection</td><td>Datacenter-IP visitors must pass the bot challenge before reaching this host. See <a href="#/stealth-bot">Panel Stealth and Bot Protection</a></td><td>Off</td></tr>
+</tbody>
+</table>
+
 <h2>Example</h2>
 <p>A service runs on an internal server at <code dir="ltr">10.0.0.5:8080</code> and must be reachable under the domain <code dir="ltr">app.example.com</code>:</p>
 <pre><code>Domains:           app.example.com

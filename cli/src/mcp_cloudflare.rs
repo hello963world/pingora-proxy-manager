@@ -262,6 +262,29 @@ fn cache_set(client: &Client, args: &Value) -> Result<Value> {
     )
 }
 
+
+fn origin_certs_list(client: &Client, args: &Value) -> Result<Value> {
+    let zid = zone_id(args)?;
+    client.get(&format!("{ZONES_PATH}/{zid}/origin-certificates"))
+}
+
+fn origin_certs_create(client: &Client, args: &Value) -> Result<Value> {
+    let zid = zone_id(args)?;
+    let hostnames = args
+        .get("hostnames")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
+        .ok_or_else(|| anyhow!("'hostnames' must be a non-empty array of strings"))?;
+    let mut body = json!({ "hostnames": hostnames });
+    copy_optional(args, &["validity_days", "key_type", "install"], body.as_object_mut().expect("object"));
+    client.post(&format!("{ZONES_PATH}/{zid}/origin-certificates"), body)
+}
+
+fn origin_certs_revoke(client: &Client, args: &Value) -> Result<Value> {
+    let id = req_str(args, "certificate_id")?;
+    client.delete(&format!("/api/cloudflare/origin-certificates/{id}"))
+}
+
 /* ================= tool registry ================= */
 
 pub fn tools() -> Vec<ToolDef> {
@@ -444,6 +467,59 @@ pub fn tools() -> Vec<ToolDef> {
                 &["zone_id"],
             ),
             handler: cache_set,
+        },
+        ToolDef {
+            name: "ppm_cloudflare_origin_certs_list",
+            description: "List Cloudflare Origin CA certificates for a zone (valid only behind the Cloudflare proxy).",
+            schema: zone_schema(),
+            handler: origin_certs_list,
+        },
+        ToolDef {
+            name: "ppm_cloudflare_origin_certs_create",
+            description: "Create a Cloudflare Origin CA certificate; the panel generates the keypair and CSR. With install=true it is stored as a panel custom certificate; otherwise the certificate and private key are returned once in the response and must be saved immediately.",
+            schema: object_schema(
+                json!({
+                    "zone_id": {
+                        "type": "string",
+                        "description": "Cloudflare zone id, as returned by ppm_cloudflare_zones."
+                    },
+                    "hostnames": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Hostnames to cover."
+                    },
+                    "validity_days": {
+                        "type": "integer",
+                        "enum": [7, 30, 90, 365, 730, 1095, 5475],
+                        "description": "Certificate validity in days (default 5475)."
+                    },
+                    "key_type": {
+                        "type": "string",
+                        "enum": ["rsa", "ecc"],
+                        "description": "Key type (default rsa)."
+                    },
+                    "install": {
+                        "type": "boolean",
+                        "description": "Install into the panel as a custom certificate."
+                    }
+                }),
+                &["zone_id", "hostnames"],
+            ),
+            handler: origin_certs_create,
+        },
+        ToolDef {
+            name: "ppm_cloudflare_origin_certs_revoke",
+            description: "Revoke a Cloudflare Origin CA certificate by id.",
+            schema: object_schema(
+                json!({
+                    "certificate_id": {
+                        "type": "string",
+                        "description": "Origin CA certificate id, as returned by ppm_cloudflare_origin_certs_list."
+                    }
+                }),
+                &["certificate_id"],
+            ),
+            handler: origin_certs_revoke,
         },
     ]
 }

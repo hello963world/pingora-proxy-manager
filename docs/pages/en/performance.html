@@ -1,0 +1,25 @@
+<h1>Performance Test</h1>
+<p>The Performance page measures how a host or URL actually responds through the full public path — DNS, TLS, data plane, upstream — and keeps a history of runs so you can compare before and after a change. It is administrator-only and every run is audited.</p>
+
+<h2>Running a Test</h2>
+<table>
+<thead><tr><th>Option</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>Target</td><td>A proxy host (its first non-wildcard domain; HTTPS when it has a certificate) or an arbitrary URL</td></tr>
+<tr><td>Requests</td><td>1 to 200, default 20</td></tr>
+<tr><td>Concurrency</td><td>1 to 20 parallel requests, default 5</td></tr>
+</tbody>
+</table>
+<p>A run is capped at 30 seconds total and 10 seconds per request, follows at most 3 redirects, and reads at most 10 MiB per response. URL targets pass the same SSRF guard as upstreams, with the validated IP pinned so DNS rebinding cannot redirect the probe; non-HTTP(S) schemes and URLs with credentials are rejected.</p>
+
+<h2>Results</h2>
+<p>Each run reports success/failure counts (success is a final status below 400), status-code distribution, total bytes, throughput, and latency percentiles — minimum, average, p50, p95, p99, maximum — plus time-to-first-byte average and p95, with a latency distribution chart. The newest 200 runs are kept in the history table under the form.</p>
+<div class="callout">
+<p>Use the performance checklist category (<a href="#/checklists">Checklists</a>) to check whether a host has a recent baseline run; onboarding a domain ends with one.</p>
+</div>
+
+<h2>Cache Clear</h2>
+<p>The header's clear-cache button (admin only) purges every connected Cloudflare zone's cache, drops the cached Cloudflare-proxied hostname set and the upstream DNS cache, and asks your browser to drop its HTTP cache for the panel origin — language, theme, and session survive. It requires OTP step-up when two-factor authentication is on.</p>
+
+<h2>Example</h2>
+<p>Before enabling Cloudflare cache settings for a host, run 50 requests at concurrency 10 against the host and note p95. Enable the settings, purge once from the Cloudflare tab, wait a minute, and run the same test; compare p95 and TTFB in the history table.</p>

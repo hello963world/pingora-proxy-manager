@@ -81,9 +81,44 @@
      "icon": "product-network"
     },
     {
+     "slug": "performance",
+     "title": "Performance Test",
+     "icon": "gauge"
+    },
+    {
      "slug": "logs",
      "title": "Logs",
      "icon": "product-logs"
+    },
+    {
+     "slug": "security",
+     "title": "Security",
+     "icon": "shield"
+    },
+    {
+     "slug": "ddos",
+     "title": "DDoS Protection",
+     "icon": "shield"
+    },
+    {
+     "slug": "geodns",
+     "title": "GeoDNS and Geo Routing",
+     "icon": "globe"
+    },
+    {
+     "slug": "checklists",
+     "title": "Checklists",
+     "icon": "checklist"
+    },
+    {
+     "slug": "assistant",
+     "title": "AI Assistant",
+     "icon": "bot"
+    },
+    {
+     "slug": "stealth-bot",
+     "title": "Panel Stealth and Bot Protection",
+     "icon": "eye-off"
     },
     {
      "slug": "profile-2fa",

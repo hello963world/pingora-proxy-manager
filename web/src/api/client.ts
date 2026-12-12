@@ -436,9 +436,12 @@ function normalizeChecklistApplyResults(raw: unknown): ChecklistApplyResult[] {
 }
 
 export const api = {
-	setupStatus: () => request<{ setup: boolean }>("/setup"),
-	setup: (body: { name: string; email: string; password: string }) =>
-		request<{ token?: string }>("/setup", { method: "POST", body: JSON.stringify(body) }),
+	setupStatus: () => request<{ setup: boolean; setup_token_required?: boolean }>("/setup"),
+	setup: (body: { name: string; email: string; password: string; setup_token?: string }) =>
+		request<{ token?: string; user?: import("./types").User }>("/setup", {
+			method: "POST",
+			body: JSON.stringify(body),
+		}),
 	login: (email: string, password: string) =>
 		request<LoginResult>("/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
 	login2fa: (challenge: string, code: string) =>

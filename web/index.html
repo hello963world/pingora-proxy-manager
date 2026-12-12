@@ -14,9 +14,10 @@
 		     HTML parse means the right font is ready before first paint
 		     and the swap is not visible. crossorigin is required: font
 		     fetches are CORS-mode even same-origin. -->
+		<!-- Only the Persian text weight preloads: Bold + Inter used to
+		     preload too (94 KB more on the critical path) and starved
+		     the JS bundle on slow links; they load via CSS with swap. -->
 		<link rel="preload" href="/fonts/iransans/IRANSans-Regular.woff2" as="font" type="font/woff2" crossorigin />
-		<link rel="preload" href="/fonts/iransans/IRANSans-Bold.woff2" as="font" type="font/woff2" crossorigin />
-		<link rel="preload" href="/fonts/inter/Inter-var.woff2" as="font" type="font/woff2" crossorigin />
 		<style>
 			/* Boot paint: match the app background before the bundle's
 			   stylesheet arrives, so there is no flash of unstyled

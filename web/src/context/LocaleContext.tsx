@@ -1,5 +1,4 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { en } from "../i18n/en";
 import { fa, type Dict } from "../i18n/fa";
 
 export type { Dict };
@@ -27,7 +26,17 @@ export function isLang(value: string | null): value is Lang {
 	return LOCALES.some((l) => l.code === value);
 }
 
-const dicts: Record<Lang, Dict> = { fa, en };
+/* fa ships in the initial chunk (default language); en loads on
+   demand so the login first paint does not download both catalogs. */
+const dicts: Partial<Record<Lang, Dict>> = { fa };
+let enLoading: Promise<Dict> | null = null;
+function loadEn(): Promise<Dict> {
+	enLoading ??= import("../i18n/en").then((m) => {
+		dicts.en = m.en;
+		return m.en;
+	});
+	return enLoading;
+}
 
 interface Ctx {
 	lang: Lang;
@@ -42,16 +51,26 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
 		const stored = localStorage.getItem("ppm_lang");
 		return isLang(stored) ? stored : "fa";
 	});
+	const [, setDictTick] = useState(0);
+	useEffect(() => {
+		if (lang === "en" && !dicts.en) {
+			void loadEn().then(() => setDictTick((n) => n + 1));
+		}
+	}, [lang]);
 	const setLang = (l: Lang) => {
 		localStorage.setItem("ppm_lang", l);
-		setLangState(l);
+		if (l === "en" && !dicts.en) {
+			void loadEn().then(() => setLangState(l));
+		} else {
+			setLangState(l);
+		}
 	};
 	useEffect(() => {
 		document.documentElement.lang = lang;
 		document.documentElement.dir = localeMeta(lang)?.dir ?? "ltr";
 	}, [lang]);
 	return (
-		<LocaleCtx.Provider value={{ lang, setLang, t: (k) => dicts[lang][k] ?? String(k) }}>
+		<LocaleCtx.Provider value={{ lang, setLang, t: (k) => dicts[lang]?.[k] ?? fa[k] ?? String(k) }}>
 			{children}
 		</LocaleCtx.Provider>
 	);

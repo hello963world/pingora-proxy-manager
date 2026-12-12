@@ -1,56 +1,50 @@
 <h1>Dashboard</h1>
-<p>The dashboard is the first page of the panel after signing in and shows an overview of the system status at a glance: the number of hosts and certificates, the system status, and warnings for certificates nearing expiry. This page is read-only and no setting is changed from it; data is read from <code dir="ltr">GET /api/dashboard</code>.</p>
+<p>The dashboard is the first page after signing in: live resource gauges, key statistics, traffic, security and DDoS status, recent activity, and quick actions — everything at a glance. It is read-only; every tile and panel links to the page that manages it. Data comes from <code dir="ltr">GET /api/dashboard</code>, <code dir="ltr">GET /api/system</code> and its history, the request-log statistics, and (for administrators) the security checks and DDoS status. Each panel loads independently, so one failing source never blanks the page.</p>
 
-<h2>Statistic Cards</h2>
-<p>At the top of the page are four statistic cards. Each card has a label, a main number, and an explanatory subline:</p>
+<h2>Resource Gauges</h2>
+<p>Four semicircular gauges show live pressure, refreshed every 10 seconds (paused while the tab is hidden, keeping the last good data):</p>
 <table>
-<thead>
-<tr><th>Card</th><th>Main number</th><th>Subline</th></tr>
-</thead>
+<thead><tr><th>Gauge</th><th>Value</th></tr></thead>
 <tbody>
-<tr><td>Proxy Host</td><td>Number of defined proxy hosts</td><td>The share of proxy hosts out of all hosts, as a percentage</td></tr>
-<tr><td>Certificate</td><td>Total number of certificates</td><td>If a certificate is nearing expiry: their count; otherwise "No upcoming expiry"</td></tr>
-<tr><td>Stream</td><td>Number of defined streams</td><td>—</td></tr>
-<tr><td>User</td><td>Number of registered panel users</td><td>—</td></tr>
+<tr><td>Server CPU</td><td>Host CPU usage percentage</td></tr>
+<tr><td>Server memory</td><td>Host memory usage percentage (used = total − available)</td></tr>
+<tr><td>Disk</td><td>Root disk usage percentage</td></tr>
+<tr><td>Container memory</td><td>Application container memory as a percentage of its limit</td></tr>
 </tbody>
 </table>
+<p>The arc is green below 70%, orange from 70% to 90%, and red at 90% and above; the percentage sits in the middle of the arc in the panel's accent color.</p>
 
-<h2>Certificate Expiry Warning</h2>
-<p>If at least one certificate is about to expire (30 days or less of validity remaining), a yellow warning appears above the overview cards showing the number of certificates nearing expiry, and the "Certificates" button takes you directly to the Certificates page. When no certificate is nearing expiry, this warning is not displayed.</p>
+<h2>Statistic Tiles</h2>
+<p>Six linked tiles summarize the installation:</p>
+<table>
+<thead><tr><th>Tile</th><th>Shows</th><th>Links to</th></tr></thead>
+<tbody>
+<tr><td>Proxy hosts</td><td>Host count, with load-balancer and geo-rule counts</td><td>Proxy Hosts</td></tr>
+<tr><td>Certificates</td><td>Certificate count; expiring-soon count highlighted</td><td>Certificates</td></tr>
+<tr><td>Requests today</td><td>Today's request count and average latency</td><td>Logs</td></tr>
+<tr><td>Error rate</td><td>Share of 5xx responses</td><td>Logs</td></tr>
+<tr><td>DDoS blocked</td><td>Requests blocked in the last hour and active bans (admin)</td><td>Settings</td></tr>
+<tr><td>Security score</td><td>Passed checks out of the total, with the fail count (admin)</td><td>Security</td></tr>
+</tbody>
+</table>
+<p>Non-administrator users see four tiles — the security and DDoS tiles and panels are hidden and the grid reflows without gaps.</p>
+
+<h2>Traffic, Security, and Hosts Panels</h2>
+<ul>
+<li><strong>Network traffic</strong> — inbound/outbound area chart with a range selector: 1 minute, 5 minutes (default), 1 hour, 1 week. Short ranges refresh automatically; longer ranges are static snapshots.</li>
+<li><strong>Security summary</strong> (admin) — pass/warn/fail/info segmented bar over the 30 live checks, with the most important problems listed and linked to the <a href="#/security">Security</a> page.</li>
+<li><strong>Hosts overview</strong> — every proxy host with its domain (linked), forward target, load-balancer and geo badges, and certificate expiry state.</li>
+</ul>
+
+<h2>Activity, DDoS Events, and Quick Actions</h2>
+<ul>
+<li><strong>Recent activity</strong> — the latest audit-log entries with localized action labels.</li>
+<li><strong>DDoS events</strong> (admin) — recent rate-limit and ban events, or an explicit "no attacks" state, plus the whitelist size. A new ban also raises a notification with sound wherever you are in the panel.</li>
+<li><strong>Quick actions</strong> — shortcuts to create a proxy host, run a performance test, open security checks, Cloudflare, and the assistant (monitoring and logs for non-admins).</li>
+</ul>
 <div class="callout">
-<p><span dir="ltr">Let's Encrypt</span> certificates with automatic renewal enabled are renewed automatically in this same window (30 days before expiry or less than one third of the certificate's lifetime remaining); details are on the "Certificates" page.</p>
+<p>A background health check runs every 5 minutes while the panel is open (disk, memory, ACME failures, security-check regressions). New problems raise a danger notification with a distinct sound; recovery clears silently. See <a href="#/security">Security</a>.</p>
 </div>
 
-<h2>Hosts Overview Card</h2>
-<p>This card shows a breakdown count of all host types as label/value rows:</p>
-<table>
-<thead>
-<tr><th>Row</th><th>Meaning</th></tr>
-</thead>
-<tbody>
-<tr><td>Proxy Host</td><td>Number of records on the "Proxy Hosts" page</td></tr>
-<tr><td>Redirection Host</td><td>Number of records on the "Redirection Hosts" page</td></tr>
-<tr><td>404 Host</td><td>Number of records on the "404 Hosts" page</td></tr>
-<tr><td>Stream</td><td>Number of records on the "Streams" page</td></tr>
-<tr><td>Certificate</td><td>Number of records on the "Certificates" page</td></tr>
-<tr><td>User</td><td>Number of records on the "Users" page</td></tr>
-</tbody>
-</table>
-<p>The card title also shows the total number of hosts (proxy + redirection + 404). In a fresh installation where no record has been created yet, the card shows an empty state with the hint "Items you create will be displayed here" instead of the table.</p>
-
-<h2>System Status Card</h2>
-<table>
-<thead>
-<tr><th>Row</th><th>Meaning</th></tr>
-</thead>
-<tbody>
-<tr><td>Version</td><td>The running version of Pingora Proxy Manager</td></tr>
-<tr><td>Total hosts</td><td>Sum of proxy, redirection, and 404 hosts</td></tr>
-<tr><td>Access lists</td><td>Number of defined access lists</td></tr>
-<tr><td>Certificates nearing expiry</td><td>Number of certificates with 30 days or less remaining until expiry; if greater than zero it is displayed in a warning color</td></tr>
-</tbody>
-</table>
-<p>For server and container resource usage charts (CPU, memory, disk, and network traffic), go to the "Monitoring" page; the dashboard keeps only the counts and the overall status.</p>
-
 <h2>Example</h2>
-<p>After the initial setup, the dashboard of a healthy installation usually looks like this: the "Proxy Host" card shows the number 1 (a 100% share of all hosts), the "Certificate" card shows the number 1 with the subline "No upcoming expiry", and in the system status card the current version and total hosts = 1. If the certificate card's subline changed to "1 nearing expiry", enter the Certificates page from that same warning and check the renewal.</p>
+<p>After initial setup, a healthy dashboard shows gauges well below 70%, a security score with at most a few warnings (typically: enable two-factor authentication, enable HSTS), zero DDoS blocks, and your first host in the overview with a green certificate state. If the certificates tile highlights an expiring certificate, open Certificates from that tile and check renewal.</p>

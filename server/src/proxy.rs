@@ -249,6 +249,23 @@ pub struct Ctx {
     /// Client IP charged with a DDoS in-flight connection slot
     /// (ddos.rs); released exactly once in the logging phase.
     ddos_conn_ip: Option<IpAddr>,
+    /// LB connect-retry state (D4): index of the candidate most
+    /// recently handed to Pingora, the first index not yet tried,
+    /// how many distinct candidates have been handed out, and
+    /// whether the next upstream_peer call must advance past the
+    /// failed candidate (set by fail_to_connect; an
+    /// error_while_proxy retry of a stale pooled connection leaves
+    /// it false and re-serves the same candidate).
+    current_candidate: Option<usize>,
+    next_candidate: usize,
+    connect_attempts: usize,
+    advance_candidate: bool,
+    /// fail_to_connect already charged passive health for the
+    /// current failure; fail_to_proxy must not double-mark it.
+    connect_failure_marked: bool,
+    /// Host has WebSocket support: long-lived upgraded connections
+    /// keep the longer read-idle timeout (see apply_peer_timeouts).
+    websocket_support: bool,
 }
 
 /// Client-supplied forwarding/identity headers are spoofable and must
@@ -328,13 +345,17 @@ fn write_access_log(data_dir: &std::path::Path, line: &str) {
     }
 }
 
-/// Short-TTL upstream DNS cache: hostname -> resolved IP (None =
+/// Short-TTL upstream DNS cache: hostname -> resolved IPs (None =
 /// resolution failed). Successes cache 60s, failures 10s, so a dead
-/// origin does not hammer the resolver on every request.
+/// origin does not hammer the resolver on every request. The cache
+/// holds addresses only; the SSRF predicate is re-checked against
+/// the cached IPs at every connect (see pinned_ip), so a cached
+/// answer can never smuggle a blocked address past a settings
+/// change or a predicate fix.
 fn dns_cache(
-) -> &'static Mutex<HashMap<String, (std::time::Instant, Option<IpAddr>)>> {
+) -> &'static Mutex<HashMap<String, (std::time::Instant, Option<Vec<IpAddr>>)>> {
     static CACHE: std::sync::OnceLock<
-        Mutex<HashMap<String, (std::time::Instant, Option<IpAddr>)>>,
+        Mutex<HashMap<String, (std::time::Instant, Option<Vec<IpAddr>>)>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -349,17 +370,20 @@ pub(crate) fn clear_dns_cache() {
 /// `HttpPeer::new` do it: Pingora 0.9 resolves inside `new()` with
 /// `unwrap()`, so an unresolvable upstream hostname would panic the
 /// worker instead of producing the branded 523 page. IP literals
-/// skip DNS entirely.
-async fn resolve_upstream_ip(host: &str, port: u16) -> Option<IpAddr> {
+/// skip DNS entirely. This is the ONLY resolution on the connect
+/// path (S3): the caller SSRF-checks these exact addresses and
+/// builds the peer from one of them, so there is no second
+/// resolution between check and connect for DNS rebinding to race.
+async fn resolve_upstream_ips(host: &str, port: u16) -> Option<Vec<IpAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(ip);
+        return Some(vec![ip]);
     }
     {
         let cache = dns_cache().lock().unwrap();
-        if let Some((at, ip)) = cache.get(host) {
-            let ttl = if ip.is_some() { 60 } else { 10 };
+        if let Some((at, ips)) = cache.get(host) {
+            let ttl = if ips.is_some() { 60 } else { 10 };
             if at.elapsed() < std::time::Duration::from_secs(ttl) {
-                return *ip;
+                return ips.clone();
             }
         }
     }
@@ -369,14 +393,138 @@ async fn resolve_upstream_ip(host: &str, port: u16) -> Option<IpAddr> {
     )
     .await
     {
-        Ok(Ok(mut addrs)) => addrs.next().map(|a| a.ip()),
+        Ok(Ok(addrs)) => {
+            let mut ips: Vec<IpAddr> = Vec::new();
+            for addr in addrs {
+                if !ips.contains(&addr.ip()) {
+                    ips.push(addr.ip());
+                }
+            }
+            if ips.is_empty() { None } else { Some(ips) }
+        }
         _ => None,
     };
     dns_cache()
         .lock()
         .unwrap()
-        .insert(host.to_string(), (std::time::Instant::now(), resolved));
+        .insert(host.to_string(), (std::time::Instant::now(), resolved.clone()));
     resolved
+}
+
+/// Why a resolved candidate cannot be pinned.
+#[derive(Debug, PartialEq, Eq)]
+enum PinError {
+    /// A resolved address is in a blocked range (the offending IP).
+    Blocked(IpAddr),
+    /// Resolution produced no addresses.
+    Empty,
+}
+
+/// S3 pin decision: choose the exact IP to connect to from the one
+/// resolution, after SSRF-checking EVERY resolved address with the
+/// shared predicate (`validate::ip_is_blocked`). A name returning
+/// both public and blocked addresses is refused whole — the same
+/// semantics validation has always applied — rather than quietly
+/// using the public one. `allow_private` is the operator opt-in.
+/// `panel_loopback_exempt` is the single narrow exemption: the
+/// panel-managed host forwarding to a loopback literal; it covers
+/// loopback addresses only, never private/link-local/metadata.
+fn pinned_ip(
+    ips: &[IpAddr],
+    allow_private: bool,
+    panel_loopback_exempt: bool,
+) -> Result<IpAddr, PinError> {
+    let first = ips.first().copied().ok_or(PinError::Empty)?;
+    if allow_private {
+        return Ok(first);
+    }
+    for ip in ips {
+        if panel_loopback_exempt && ip.is_loopback() {
+            continue;
+        }
+        if crate::validate::ip_is_blocked(*ip) {
+            return Err(PinError::Blocked(*ip));
+        }
+    }
+    Ok(first)
+}
+
+/// The panel-loopback exemption applies only when the configured
+/// target itself is a loopback IP literal on the panel-managed
+/// host — a hostname that merely resolves to loopback gets no
+/// exemption (unchanged from the pre-pin guard).
+fn panel_loopback_exempt(panel_managed: bool, host: &str) -> bool {
+    panel_managed
+        && host
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+// ---------- upstream timeouts (D3) ----------
+
+/// TCP connect timeout: a blackholed origin answers branded 522
+/// after 5s instead of hanging the client.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Whole connect phase including the TLS handshake (3-6-9 ladder).
+const TOTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(9);
+/// First-byte / read-idle timeout: an origin that accepts and then
+/// stalls answers branded 524 after 30s.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Read-idle for WebSocket-enabled hosts: upgraded connections are
+/// legitimately idle between messages/pings far longer than 30s.
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(96);
+
+fn apply_peer_timeouts(peer: &mut HttpPeer, websocket_support: bool) {
+    peer.options.connection_timeout = Some(CONNECT_TIMEOUT);
+    peer.options.total_connection_timeout = Some(TOTAL_CONNECT_TIMEOUT);
+    peer.options.read_timeout = Some(if websocket_support {
+        WS_READ_TIMEOUT
+    } else {
+        READ_TIMEOUT
+    });
+    peer.options.write_timeout = Some(Duration::from_secs(96));
+    peer.options.idle_timeout = Some(Duration::from_secs(126));
+}
+
+// ---------- LB connect retry (D4) ----------
+
+/// Hard cap on connect attempts per request, however large the pool.
+const MAX_CONNECT_ATTEMPTS: usize = 3;
+
+/// Error types that mean "the connection was never established, no
+/// request bytes were sent" — the only failures safe to retry on
+/// the next pool member for any method. TLS handshake failures are
+/// connect-phase too; an invalid certificate is not retried (it is
+/// a configuration/trust failure, answered 526).
+fn is_connect_phase_error(etype: &pingora::ErrorType) -> bool {
+    use pingora::ErrorType::*;
+    matches!(
+        etype,
+        ConnectRefused
+            | ConnectTimedout
+            | ConnectNoRoute
+            | ConnectError
+            | SocketError
+            | TLSHandshakeFailure
+            | TLSHandshakeTimedout
+            | HandshakeError
+    )
+}
+
+/// Retry decision for fail_to_connect: connect-phase failure, an
+/// untried candidate remains, and the attempt budget (pool size,
+/// capped at MAX_CONNECT_ATTEMPTS) is not spent. `attempts_made`
+/// counts distinct candidates already handed out.
+fn should_retry_connect(
+    etype: &pingora::ErrorType,
+    attempts_made: usize,
+    candidates_remaining: usize,
+    candidate_count: usize,
+) -> bool {
+    is_connect_phase_error(etype)
+        && candidates_remaining > 0
+        && attempts_made < candidate_count.min(MAX_CONNECT_ATTEMPTS)
 }
 
 // ---------- load balancing + geo routing (Wave G) ----------
@@ -791,27 +939,32 @@ fn probe_loop(cfg: ProbeConfig, stop: Arc<AtomicBool>) {
 /// down without connecting.
 fn probe_one(cfg: &ProbeConfig, member: &Upstream) -> bool {
     use std::io::{Read, Write};
-    if !cfg.allow_private {
-        let panel_loopback = cfg.panel_managed
-            && member
-                .host
-                .parse::<IpAddr>()
-                .map(|ip| ip.is_loopback())
-                .unwrap_or(false);
-        if !panel_loopback
-            && crate::validate::forward_target_error(&member.host, false).is_some()
-        {
-            return false;
-        }
-    }
+    // S3 pinning, same as the data plane: resolve ONCE, SSRF-check
+    // every resolved address, connect to that exact IP. The old
+    // shape checked one resolution (forward_target_error) and then
+    // connected to a second, unchecked one.
     use std::net::ToSocketAddrs;
-    let Some(addr) = (member.host.as_str(), member.port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut a| a.next())
-    else {
+    let ips: Vec<IpAddr> = if let Ok(ip) = member.host.parse::<IpAddr>() {
+        vec![ip]
+    } else {
+        match (member.host.as_str(), member.port).to_socket_addrs() {
+            Ok(addrs) => {
+                let mut ips: Vec<IpAddr> = Vec::new();
+                for addr in addrs {
+                    if !ips.contains(&addr.ip()) {
+                        ips.push(addr.ip());
+                    }
+                }
+                ips
+            }
+            Err(_) => return false,
+        }
+    };
+    let exempt = panel_loopback_exempt(cfg.panel_managed, &member.host);
+    let Ok(ip) = pinned_ip(&ips, cfg.allow_private, exempt) else {
         return false;
     };
+    let addr = SocketAddr::new(ip, member.port);
     let timeout = Duration::from_secs(3);
     let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
         return false;
@@ -888,6 +1041,12 @@ impl ProxyHttp for ManagerProxy {
             error_override: None,
             final_status: None,
             ddos_conn_ip: None,
+            current_candidate: None,
+            next_candidate: 0,
+            connect_attempts: 0,
+            advance_candidate: false,
+            connect_failure_marked: false,
+            websocket_support: false,
             start: std::time::Instant::now(),
         }
     }
@@ -1169,6 +1328,7 @@ impl ProxyHttp for ManagerProxy {
         }
 
         ctx.hsts = entry.hsts_enabled;
+        ctx.websocket_support = entry.websocket_support;
         // Mark the panel-managed host (id carried in the snapshot from
         // settings at build time) so upstream_peer can exempt exactly
         // this host's loopback upstream from the SSRF guard.
@@ -1200,47 +1360,42 @@ impl ProxyHttp for ManagerProxy {
         if ctx.candidates.is_empty() {
             return Err(Error::new_str("no route resolved"));
         }
-        // SSRF guard at connect time (SECURITY-REVIEW #6): re-check
-        // every candidate against the live snapshot's opt-in on every
-        // new connection, so a DNS name that has started resolving to
-        // a loopback/private/link-local address since validation is
-        // still refused (the API validates at write time as well).
-        // Candidates are tried in preference order (Wave G): a
-        // guard-blocked or unresolvable selected member falls through
-        // to the next alternative; the branded 503/523 is answered
-        // only when no candidate can be used.
+        // S3 pinned connect: resolve each candidate ONCE, SSRF-check
+        // the resolved addresses themselves against the live
+        // snapshot's opt-in, and build the peer from that exact IP
+        // (SNI keeps the configured hostname for TLS; the downstream
+        // Host header is forwarded unchanged). No second resolution
+        // exists between check and connect, and cached answers are
+        // re-checked here on every connection, so DNS rebinding and
+        // settings changes are both covered. Candidates are tried
+        // in preference order (Wave G): a guard-blocked or
+        // unresolvable member falls through to the next; branded
+        // 503/523 only when no candidate can be used.
+        //
+        // D4 retry: after a connect failure, fail_to_connect sets
+        // advance_candidate and Pingora calls us again — start past
+        // the failed member. Without that flag (first call, or an
+        // error_while_proxy retry of a stale pooled connection)
+        // re-serve the current candidate.
         let allow_private = self.snapshot.read().unwrap().allow_private_upstreams;
+        ctx.error_override = None;
+        ctx.connect_failure_marked = false;
+        let start = if ctx.advance_candidate {
+            ctx.next_candidate
+        } else {
+            ctx.current_candidate.unwrap_or(0)
+        };
+        ctx.advance_candidate = false;
         let mut saw_dns_failure = false;
-        for cand in ctx.candidates.clone() {
-            if !allow_private {
-                // Single narrow exemption: the panel-managed host
-                // forwards to the admin API on loopback by design
-                // (panel domain feature). Only a loopback literal,
-                // only for that host — every other blocked target
-                // (private, link-local, metadata, and any
-                // non-loopback target even on the panel host) is
-                // still refused here.
-                let panel_loopback = ctx.panel_managed
-                    && cand
-                        .host
-                        .parse::<IpAddr>()
-                        .map(|ip| ip.is_loopback())
-                        .unwrap_or(false);
-                if !panel_loopback {
-                    if let Some(msg) =
-                        crate::validate::forward_target_error(&cand.host, false)
-                    {
-                        log::warn!("refusing upstream connection: {msg}");
-                        continue;
-                    }
-                }
-            }
-            // Resolve first (see resolve_upstream_ip): the peer is
-            // built from the address so Pingora never resolves — and
-            // never panics — on its own. A DNS failure marks a pool
-            // member down (passive health) and moves to the next
-            // candidate; 523 only when nothing resolves.
-            let Some(ip) = resolve_upstream_ip(&cand.host, cand.port).await else {
+        for idx in start..ctx.candidates.len() {
+            let cand = ctx.candidates[idx].clone();
+            // Resolve first (see resolve_upstream_ips): the peer is
+            // built from the pinned address so Pingora never
+            // resolves — and never panics — on its own. A DNS
+            // failure marks a pool member down (passive health) and
+            // moves to the next candidate; 523 only when nothing
+            // resolves.
+            let Some(ips) = resolve_upstream_ips(&cand.host, cand.port).await else {
                 log::warn!("upstream DNS resolution failed for {}", cand.host);
                 saw_dns_failure = true;
                 if let Some(member) = &cand.member {
@@ -1248,6 +1403,26 @@ impl ProxyHttp for ManagerProxy {
                 }
                 continue;
             };
+            let exempt = panel_loopback_exempt(ctx.panel_managed, &cand.host);
+            let ip = match pinned_ip(&ips, allow_private, exempt) {
+                Ok(ip) => ip,
+                Err(PinError::Blocked(blocked)) => {
+                    log::warn!(
+                        "refusing upstream connection: {} resolves to blocked address {blocked}",
+                        cand.host
+                    );
+                    continue;
+                }
+                Err(PinError::Empty) => {
+                    saw_dns_failure = true;
+                    continue;
+                }
+            };
+            if ctx.current_candidate != Some(idx) {
+                ctx.connect_attempts += 1;
+            }
+            ctx.current_candidate = Some(idx);
+            ctx.next_candidate = idx + 1;
             // Charge the in-flight count to the member actually used.
             let same_member = match (&ctx.lb_member, &cand.member) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -1265,16 +1440,12 @@ impl ProxyHttp for ManagerProxy {
             }
             ctx.upstream = Some((cand.scheme.clone(), cand.host.clone(), cand.port));
             let use_tls = cand.scheme == "https";
+            // SNI + certificate hostname verification use the
+            // configured hostname, never the pinned IP.
             let sni = if use_tls { cand.host.clone() } else { String::new() };
             let mut peer =
                 Box::new(HttpPeer::new(SocketAddr::new(ip, cand.port), use_tls, sni));
-            // 3-6-9 timeout ladder (seconds), as proven in production use.
-            peer.options.connection_timeout = Some(std::time::Duration::from_secs(6));
-            peer.options.total_connection_timeout =
-                Some(std::time::Duration::from_secs(12));
-            peer.options.read_timeout = Some(std::time::Duration::from_secs(96));
-            peer.options.write_timeout = Some(std::time::Duration::from_secs(96));
-            peer.options.idle_timeout = Some(std::time::Duration::from_secs(126));
+            apply_peer_timeouts(&mut peer, ctx.websocket_support);
             return Ok(peer);
         }
         if saw_dns_failure {
@@ -1322,6 +1493,49 @@ impl ProxyHttp for ManagerProxy {
         Ok(())
     }
 
+    /// Connect-phase failure (D4): no request bytes were sent, so
+    /// retrying the next pool member inside the same request is
+    /// safe for every method. Mark the failed member down (passive
+    /// health) and tell Pingora to re-run upstream_peer, which
+    /// advances past it — bounded by should_retry_connect (pool
+    /// size, capped at 3 attempts). Pingora's own max_retries (16
+    /// by default) stays the outer bound.
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Self::CTX,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        if is_connect_phase_error(e.etype()) {
+            if let Some(member) = &ctx.lb_member {
+                member.mark_connect_failure(Instant::now());
+                ctx.connect_failure_marked = true;
+            }
+        }
+        let remaining = ctx
+            .candidates
+            .len()
+            .saturating_sub(ctx.next_candidate);
+        let retry = should_retry_connect(
+            e.etype(),
+            ctx.connect_attempts,
+            remaining,
+            ctx.candidates.len(),
+        );
+        if retry {
+            ctx.advance_candidate = true;
+            log::warn!(
+                "upstream connect failed ({}); retrying next pool member (attempt {} of {})",
+                e.etype().as_str(),
+                ctx.connect_attempts + 1,
+                ctx.candidates.len().min(MAX_CONNECT_ATTEMPTS)
+            );
+        }
+        e.set_retry(retry);
+        e
+    }
+
     /// Fatal proxy error: answer with the branded error page mapped
     /// from Pingora's error type/source (errpage::status_for_error —
     /// Cloudflare 52x scheme), honoring the per-host opt-out and
@@ -1335,8 +1549,11 @@ impl ProxyHttp for ManagerProxy {
     ) -> FailToProxy {
         // Passive health (Wave G): an upstream connect failure marks
         // the pool member down with backoff, so subsequent requests
-        // shift to surviving members.
-        if let Some(member) = &ctx.lb_member {
+        // shift to surviving members. fail_to_connect already marked
+        // connect-phase failures (D4); marking again here would
+        // double the member's backoff for one failure.
+        if !ctx.connect_failure_marked {
+            if let Some(member) = &ctx.lb_member {
             use pingora::ErrorType::*;
             if matches!(e.esource(), pingora::ErrorSource::Upstream)
                 && matches!(
@@ -1349,6 +1566,7 @@ impl ProxyHttp for ManagerProxy {
                 )
             {
                 member.mark_connect_failure(Instant::now());
+            }
             }
         }
         if let Some(written) = session.response_written() {
@@ -1939,6 +2157,96 @@ mod tests {
         std::fs::remove_file(&key).unwrap();
         assert!(store.load(3).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_ip_checks_every_resolved_address() {
+        let ips = |list: &[&str]| -> Vec<IpAddr> {
+            list.iter().map(|s| s.parse().unwrap()).collect()
+        };
+        // Public answer pins its first address.
+        assert_eq!(
+            pinned_ip(&ips(&["8.8.8.8", "1.1.1.1"]), false, false),
+            Ok("8.8.8.8".parse().unwrap())
+        );
+        // Blocked literal / rebinding answer refused.
+        assert_eq!(
+            pinned_ip(&ips(&["169.254.169.254"]), false, false),
+            Err(PinError::Blocked("169.254.169.254".parse().unwrap()))
+        );
+        assert_eq!(
+            pinned_ip(&ips(&["127.0.0.1"]), false, false),
+            Err(PinError::Blocked("127.0.0.1".parse().unwrap()))
+        );
+        // Mixed public+private answer refused whole, either order.
+        assert!(matches!(
+            pinned_ip(&ips(&["8.8.8.8", "10.0.0.5"]), false, false),
+            Err(PinError::Blocked(_))
+        ));
+        assert!(matches!(
+            pinned_ip(&ips(&["10.0.0.5", "8.8.8.8"]), false, false),
+            Err(PinError::Blocked(_))
+        ));
+        // Operator opt-in permits private targets.
+        assert_eq!(
+            pinned_ip(&ips(&["10.0.0.5"]), true, false),
+            Ok("10.0.0.5".parse().unwrap())
+        );
+        // Panel exemption covers loopback only, never private or
+        // metadata addresses riding along.
+        assert_eq!(
+            pinned_ip(&ips(&["127.0.0.1"]), false, true),
+            Ok("127.0.0.1".parse().unwrap())
+        );
+        assert!(matches!(
+            pinned_ip(&ips(&["127.0.0.1", "169.254.169.254"]), false, true),
+            Err(PinError::Blocked(_))
+        ));
+        assert!(matches!(
+            pinned_ip(&ips(&["192.168.1.1"]), false, true),
+            Err(PinError::Blocked(_))
+        ));
+        assert_eq!(pinned_ip(&[], false, false), Err(PinError::Empty));
+        // Exemption requires a loopback literal on the panel host.
+        assert!(panel_loopback_exempt(true, "127.0.0.1"));
+        assert!(panel_loopback_exempt(true, "::1"));
+        assert!(!panel_loopback_exempt(true, "localhost.example.com"));
+        assert!(!panel_loopback_exempt(true, "10.0.0.1"));
+        assert!(!panel_loopback_exempt(false, "127.0.0.1"));
+    }
+
+    #[test]
+    fn connect_retry_decision() {
+        use pingora::ErrorType::*;
+        // Dead first member of two: retry the survivor.
+        assert!(should_retry_connect(&ConnectRefused, 1, 1, 2));
+        assert!(should_retry_connect(&ConnectTimedout, 1, 2, 3));
+        assert!(should_retry_connect(&TLSHandshakeFailure, 2, 1, 3));
+        // Budget spent: pool size, capped at 3.
+        assert!(!should_retry_connect(&ConnectRefused, 2, 0, 2));
+        assert!(!should_retry_connect(&ConnectRefused, 3, 2, 5));
+        assert!(should_retry_connect(&ConnectRefused, 2, 3, 5));
+        // Single upstream: nothing to retry onto.
+        assert!(!should_retry_connect(&ConnectRefused, 1, 0, 1));
+        // Post-connect failures never retry here (request may have
+        // been sent); read timeout is 524, not a failover trigger.
+        assert!(!should_retry_connect(&ReadTimedout, 1, 1, 2));
+        assert!(!should_retry_connect(&WriteTimedout, 1, 1, 2));
+        assert!(!should_retry_connect(&InvalidCert, 1, 1, 2));
+        assert!(!should_retry_connect(&ConnectionClosed, 1, 1, 2));
+    }
+
+    #[test]
+    fn peer_timeouts_match_d3() {
+        let addr: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let mut peer = HttpPeer::new(addr, true, "example.com".to_string());
+        apply_peer_timeouts(&mut peer, false);
+        assert_eq!(peer.options.connection_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(peer.options.read_timeout, Some(Duration::from_secs(30)));
+        // WebSocket hosts keep the long read-idle.
+        apply_peer_timeouts(&mut peer, true);
+        assert_eq!(peer.options.read_timeout, Some(Duration::from_secs(96)));
+        assert_eq!(peer.options.connection_timeout, Some(Duration::from_secs(5)));
     }
 
     #[test]

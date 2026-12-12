@@ -105,6 +105,25 @@ function formatPercent(value: number | null | undefined, intl: string, digits = 
 	}).format(clampPercent(value) / 100);
 }
 
+/* Gauge numerals use Latin digits: IRANSans' Persian zero is a small
+   dot that reads as punctuation at gauge size, and Latin digits keep
+   the percent sign placement unambiguous inside the LTR arc. */
+function formatGaugePercent(value: number | null, intl: string): string {
+	if (value == null || !Number.isFinite(value)) return "—";
+	const latin = intl.startsWith("fa") ? "fa-IR-u-nu-latn" : intl;
+	return formatPercent(value, latin);
+}
+
+/* Percent values rendered inside RTL text get an LTR bidi isolate so
+   the sign stays after the digits instead of jumping to the left. */
+function PercentValue({ value, intl, digits = 0 }: { value: number; intl: string; digits?: number }) {
+	return (
+		<span dir="ltr" className="tabular-nums">
+			{formatPercent(value, intl, digits)}
+		</span>
+	);
+}
+
 function formatBytes(bytes: number | null | undefined, intl: string): string {
 	if (bytes == null || !Number.isFinite(bytes)) return "—";
 	const units = ["B", "KB", "MB", "GB", "TB"];
@@ -307,7 +326,7 @@ function GaugeCard({
 				</div>
 
 				<div className="relative mx-auto mt-[6px] w-full max-w-[180px]" dir="ltr">
-					<svg viewBox="0 0 180 108" className="block w-full" role="img" aria-label={`${label}: ${formatPercent(value, intl)}`}>
+					<svg viewBox="0 0 180 108" className="block w-full" role="img" aria-label={`${label}: ${formatGaugePercent(value, intl)}`}>
 						<path
 							d="M 18 90 A 72 72 0 0 1 162 90"
 							fill="none"
@@ -352,8 +371,8 @@ function GaugeCard({
 						</text>
 					</svg>
 					<div className="pointer-events-none absolute inset-x-0 bottom-[18px] text-center">
-						<span className="text-[24px] font-semibold leading-none tabular-nums text-icon">
-							{formatPercent(value, intl)}
+						<span dir="ltr" className="text-[24px] font-semibold leading-none tabular-nums text-icon">
+							{formatGaugePercent(value, intl)}
 						</span>
 					</div>
 				</div>
@@ -389,14 +408,14 @@ function StatTile({
 			className="block h-full min-w-0 rounded-2xl outline-none transition-transform duration-150 hover:-translate-y-px focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
 		>
 			<Card className="h-full transition-colors hover:border-primary/40">
-				<CardPanel className="flex h-full items-start justify-between gap-[12px] p-[18px]">
-					<div className="flex min-w-0 flex-col gap-[3px]">
+				<CardPanel className="flex h-full items-center p-[18px]">
+					<div className="flex min-w-0 flex-1 flex-col gap-[3px]">
 						<div className="ppm-stat-label flex items-center gap-[6px]">
 							<span className="shrink-0 text-icon">{icon}</span>
 							<span className="leading-5">{label}</span>
 						</div>
 						<div className={`ppm-stat-value tabular-nums ${valueClassName}`}>{value}</div>
-						<div className={`ppm-stat-sub leading-5 ${subClassName}`}>{sub}</div>
+						<div className={`ppm-stat-sub line-clamp-2 leading-5 ${subClassName}`}>{sub}</div>
 					</div>
 				</CardPanel>
 			</Card>
@@ -1277,7 +1296,7 @@ export function DashboardPage() {
 		{
 			key: "errors",
 			label: t("dashErrorRate"),
-			value: stats ? formatPercent(errorRate, intl, errorRate > 0 && errorRate < 1 ? 2 : 1) : "—",
+			value: stats ? <PercentValue value={errorRate} intl={intl} digits={errorRate > 0 && errorRate < 1 ? 2 : 1} /> : "—",
 			sub: stats
 				? `${formatNumber(stats.s5xx, intl)} ${t("dashOfTotal")} ${formatNumber(stats.total, intl)}`
 				: t("dashDataUnavailable"),
@@ -1301,7 +1320,7 @@ export function DashboardPage() {
 					{
 						key: "security",
 						label: t("dashSecurityScore"),
-						value: securityScore == null ? "—" : formatPercent(securityScore, intl),
+						value: securityScore == null ? "—" : <PercentValue value={securityScore} intl={intl} />,
 						sub: security.data
 							? `${formatNumber(securitySummary.counts.fail, intl)} ${t("dashFailedChecks")} · ${formatNumber(securitySummary.counts.pass, intl)} ${t("dashPassedChecks")}`
 							: t("dashDataUnavailable"),
@@ -1349,11 +1368,11 @@ export function DashboardPage() {
 									<div className="flex flex-wrap items-center gap-x-[18px] gap-y-[6px] text-xs text-muted-foreground">
 										<span className="flex items-center gap-[6px]">
 											<IconServer size={15} stroke={1.5} className="text-icon" />
-											{t("uptime")}: <strong className="font-semibold text-foreground tabular-nums">{formatUptime(systemData.host.uptime_seconds, intl)}</strong>
+											<span>{t("uptime")}:</span> <strong className="font-semibold text-foreground tabular-nums"><bdi>{formatUptime(systemData.host.uptime_seconds, intl)}</bdi></strong>
 										</span>
 										<span className="flex items-center gap-[6px]">
 											<IconBolt size={15} stroke={1.5} className="text-icon" />
-											{t("version")}: <strong className="font-semibold text-foreground" dir="ltr">{systemData.version || dashboard.data?.version || "—"}</strong>
+											<span>{t("version")}:</span> <strong className="font-semibold text-foreground" dir="ltr">{systemData.version || dashboard.data?.version || "—"}</strong>
 										</span>
 									</div>
 								) : null}

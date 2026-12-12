@@ -1,104 +1,108 @@
 <h1>استقرار و عملیات</h1>
-<p>Pingora Proxy Manager یک باینری واحد است: دیتا‌پلین Pingora روی پورت‌های ۸۰ و ۴۴۳ و API و رابط وب روی پورت ۸۱، همه در یک پروسه. روش پشتیبانی‌شدهٔ اجرا، کانتینر داکر است؛ ایمیج فقط باینری Rust و فرانت‌اند ازپیش‌ساخته‌شده (<code>web/dist</code>) را دارد و در زمان اجرا هیچ بیلدی انجام نمی‌شود.</p>
+<p>Pingora Proxy Manager یک باینری واحد است: دیتا‌پلین Pingora روی پورت‌های ۸۰ و ۴۴۳ و API و رابط وب روی پورت ۸۱، همه در یک پروسس. راه پشتیبانی‌شدهٔ اجرایش کانتینر داکر است — یا ایمیج آمادهٔ amd64/arm64 از پوشهٔ <code dir="ltr">releases/</code> ریپو یا ایمیج ساخته‌شده از سورس. ایمیج فقط باینری Rust و فرانت‌اند آماده را دارد و در زمان اجرا هیچ بیلدی انجام نمی‌شود.</p>
 
 <h2>اجرا با داکر</h2>
-<pre><code># روی هاست (کانتینر با کاربر غیرروت uid 10001 اجرا می‌شود):
-mkdir -p data letsencrypt
-sudo chown 10001:10001 data letsencrypt
-
-docker compose up -d</code></pre>
-<p>فایل <code>docker-compose.yml</code> مخزن همین قرارداد را دارد:</p>
+<p>فایل <code dir="ltr">docker-compose.yml</code> ریپو قرارداد است؛ هیچ آماده‌سازی پوشه یا دسترسی روی هاست لازم نیست:</p>
 <table>
-<thead><tr><th>قلم</th><th>مقدار</th></tr></thead>
+<thead><tr><th>مورد</th><th>مقدار</th></tr></thead>
 <tbody>
-<tr><td>ایمیج</td><td><code>pingora-proxy-manager:0.1.0</code></td></tr>
-<tr><td>پورت‌ها</td><td><code>80:80</code> و <code>443:443</code> عمومی؛ <code>127.0.0.1:81:81</code> — پورت مدیریت فقط روی لوکال‌هاست هاست بسته می‌شود</td></tr>
-<tr><td>ولوم‌ها</td><td><code>./data:/data</code> و <code>./letsencrypt:/etc/letsencrypt</code></td></tr>
-<tr><td>ری‌استارت</td><td><code>unless-stopped</code></td></tr>
-<tr><td>سقف لاگ کانتینر</td><td><code>json-file</code> با <code>max-size: 10m</code> و <code>max-file: 3</code></td></tr>
+<tr><td>ایمیج</td><td><code dir="ltr">pingora-proxy-manager:0.1.0</code></td></tr>
+<tr><td>پورت‌ها</td><td><code dir="ltr">80:80</code> و <code dir="ltr">443:443</code> عمومی؛ <code dir="ltr">127.0.0.1:81:81</code> — پورت مدیریت فقط به localhost هاست بسته می‌شود</td></tr>
+<tr><td>ولوم</td><td>ولوم نام‌دار <code dir="ltr">ppm-data</code> روی <code dir="ltr">/data</code> (بدون بایند و بدون <code dir="ltr">chown</code>)</td></tr>
+<tr><td>ری‌استارت</td><td><code dir="ltr">unless-stopped</code></td></tr>
+<tr><td>سقف لاگ کانتینر</td><td><code dir="ltr">json-file</code> با <code dir="ltr">max-size: 10m</code> و <code dir="ltr">max-file: 3</code></td></tr>
+<tr><td>محیط</td><td><code dir="ltr">PPM_ACME_EMAIL</code> از محیط هاست عبور می‌کند؛ خالی یعنی صدور غیرفعال</td></tr>
 </tbody>
 </table>
-<div class="callout"><p>پورت ۸۱ را هرگز مستقیم روی اینترنت باز نکنید. دسترسی مدیریت از راه دور باید از تونل SSH یا VPN باشد: <code>ssh -L 81:127.0.0.1:81 &lt;server&gt;</code> و بعد بازکردن <code>http://127.0.0.1:81</code>. برای مصرف منابع محدود روی هاست‌های کوچک، سقف هم بگذارید: <code>--memory 512m --cpus 1</code>.</p></div>
+<pre><code>PPM_ACME_EMAIL=you@example.com docker compose up -d --build
+curl -fsS http://127.0.0.1:81/api/health</code></pre>
+<div class="callout"><p>هرگز پورت ۸۱ را مستقیم به اینترنت باز نکنید. دسترسی مدیریت از راه دور باید از تونل SSH یا VPN بگذرد: <code dir="ltr">ssh -L 81:127.0.0.1:81 &lt;server&gt;</code> و بعد <code dir="ltr">http://127.0.0.1:81</code> — یا به پنل دامنهٔ HTTPS خودش را بدهید (صفحهٔ <a href="#/panel-domain">دامنهٔ پنل</a>). برای محدودکردن مصرف روی هاست‌های کوچک سقف هم بگذارید: <code dir="ltr">--memory 512m --cpus 1</code>.</p></div>
 
 <h2>متغیرهای محیطی</h2>
 <table>
 <thead><tr><th>متغیر</th><th>پیش‌فرض</th><th>توضیح</th></tr></thead>
 <tbody>
-<tr><td><code>PPM_DATA_DIR</code></td><td><code>/data</code></td><td>پوشهٔ همهٔ داده‌های ماندگار</td></tr>
-<tr><td><code>PPM_ADMIN_ADDR</code></td><td><code>0.0.0.0:81</code></td><td>آدرس شنیدن API و پنل (داخل کانتینر)</td></tr>
-<tr><td><code>PPM_HTTP_ADDR</code></td><td><code>0.0.0.0:80</code></td><td>آدرس HTTP دیتا‌پلین (چالش ACME و ریدایرکت به HTTPS)</td></tr>
-<tr><td><code>PPM_HTTPS_ADDR</code></td><td><code>0.0.0.0:443</code></td><td>آدرس HTTPS دیتا‌پلین</td></tr>
-<tr><td><code>PPM_WEB_DIR</code></td><td><code>/app/frontend</code></td><td>مسیر فایل‌های استاتیک رابط وب داخل ایمیج</td></tr>
-<tr><td><code>PPM_DISABLE_IPV6</code></td><td>—</td><td>با مقدار <code>true</code> رفتار شنیدن IPv6 غیرفعال می‌شود (هاست‌های بدون IPv6)</td></tr>
+<tr><td><code dir="ltr">PPM_DATA_DIR</code></td><td><code dir="ltr">/data</code></td><td>پوشهٔ همهٔ دادهٔ پایدار</td></tr>
+<tr><td><code dir="ltr">PPM_ADMIN_ADDR</code></td><td><code dir="ltr">0.0.0.0:81</code></td><td>آدرس شنود API و پنل (داخل کانتینر)</td></tr>
+<tr><td><code dir="ltr">PPM_HTTP_ADDR</code></td><td><code dir="ltr">0.0.0.0:80</code></td><td>آدرس HTTP دیتا‌پلین (چالش ACME و ریدایرکت به HTTPS)</td></tr>
+<tr><td><code dir="ltr">PPM_HTTPS_ADDR</code></td><td><code dir="ltr">0.0.0.0:443</code></td><td>آدرس HTTPS دیتا‌پلین</td></tr>
+<tr><td><code dir="ltr">PPM_WEB_DIR</code></td><td><code dir="ltr">/app/frontend</code></td><td>مسیر فایل‌های استاتیک رابط وب داخل ایمیج</td></tr>
+<tr><td><code dir="ltr">PPM_ACME_EMAIL</code></td><td>—</td><td>ایمیل حساب ACME؛ برای صدور گواهی لازم است</td></tr>
+<tr><td><code dir="ltr">PPM_ACME_STAGING</code> / <code dir="ltr">PPM_ACME_DIRECTORY</code> / <code dir="ltr">PPM_ACME_ROOT_CA</code></td><td>—</td><td>دایرکتوری staging، URL دایرکتوری ACME سفارشی و Root CA برای سرورهای ACME خصوصی</td></tr>
+<tr><td><code dir="ltr">PPM_ENCRYPTION_KEY</code></td><td>—</td><td>کلید اصلی ۳۲ بایتی base64؛ بدون آن <code dir="ltr">/data/encryption.key</code> ساخته می‌شود</td></tr>
+<tr><td><code dir="ltr">PPM_PANEL_SECRET_PATH</code></td><td>—</td><td>مسیر مخفی پنل را روشن/خاموش اجبار می‌کند — راه بازیابی</td></tr>
 </tbody>
 </table>
 
-<h2>داده‌ها کجا زندگی می‌کنند</h2>
-<p>همهٔ وضعیت ماندگار در <code>/data</code> است و ایمیج هیچ وضعیتی ندارد؛ تعویض کانتینر بدون از دست‌رفتن داده انجام می‌شود:</p>
+<h2>داده کجا زندگی می‌کند؟</h2>
+<p>همهٔ وضعیت پایدار در <code dir="ltr">/data</code> است و ایمیج هیچ وضعیتی ندارد؛ تعویض کانتینر بدون ازدست‌رفتن داده انجام می‌شود:</p>
 <table>
 <thead><tr><th>مسیر</th><th>محتوا</th></tr></thead>
 <tbody>
-<tr><td><code>/data/database.sqlite</code></td><td>دیتابیس SQLite: کاربران، هاست‌ها، گواهی‌ها (فراداده)، تنظیمات، لاگ درخواست‌ها، لاگ حسابرسی و نمونه‌های مانیتورینگ</td></tr>
-<tr><td><code>/data/certs/&lt;id&gt;.crt</code> و <code>.key</code></td><td>فایل‌های PEM گواهی‌ها و کلیدهای خصوصی؛ کلیدها با مجوز <code>600</code></td></tr>
-<tr><td><code>/data/jwt.secret</code></td><td>سکرت امضای JWT؛ در اولین بوت به‌صورت خودکار ساخته می‌شود، مجوز <code>600</code> از لحظهٔ ساخت</td></tr>
-<tr><td><code>/data/snapshot.json</code></td><td>اسنپ‌شات پیکربندی دیتا‌پلین که هر ۵ ثانیه خوانده می‌شود</td></tr>
-<tr><td><code>/data/acme/account.json</code></td><td>حساب ACME؛ مجوز <code>600</code></td></tr>
-<tr><td><code>/data/logs/</code></td><td>لاگ‌های متنی دیتا‌پلین</td></tr>
+<tr><td><code dir="ltr">/data/database.sqlite</code></td><td>دیتابیس SQLite: کاربران، هاست‌ها، گواهی‌ها (متادیتا)، تنظیمات، لاگ درخواست‌ها، لاگ حسابرسی، نمونه‌های مانیتورینگ، گفتگوهای دستیار (رمزنگاری‌شده)</td></tr>
+<tr><td><code dir="ltr">/data/certs/&lt;id&gt;.crt</code> و <code dir="ltr">.key</code></td><td>فایل‌های PEM گواهی و کلید خصوصی؛ کلیدها با دسترسی <code dir="ltr">600</code></td></tr>
+<tr><td><code dir="ltr">/data/jwt.secret</code></td><td>سکرت امضای JWT؛ در اولین بوت خودکار ساخته می‌شود، از لحظهٔ ساخت با دسترسی <code dir="ltr">600</code></td></tr>
+<tr><td><code dir="ltr">/data/encryption.key</code></td><td>کلید اصلی رمزنگاری در حالت ذخیره (۰۶۰۰). بدون آن چت‌ها و سکرت‌های رمزنگاری‌شده قابل بازیابی نیستند — باید در هر بکاپ باشد</td></tr>
+<tr><td><code dir="ltr">/data/snapshot.json</code></td><td>اسنپ‌شات پیکربندی دیتا‌پلین، هر ۵ ثانیه خوانده می‌شود</td></tr>
+<tr><td><code dir="ltr">/data/acme/account.json</code></td><td>حساب ACME؛ دسترسی <code dir="ltr">600</code></td></tr>
+<tr><td><code dir="ltr">/data/geoip-country.mmdb</code>، <code dir="ltr">/data/dbip-asn.mmdb</code></td><td>دیتابیس‌های کشور GeoIP و ASN؛ خودکار دانلود و تازه می‌شوند</td></tr>
+<tr><td><code dir="ltr">/data/logs/</code></td><td>لاگ‌های متنی دیتا‌پلین</td></tr>
 </tbody>
 </table>
-<p>دیتا‌پلین اسنپ‌شات را از همین پوشه می‌خواند؛ توقف یا تعویض کانتینر روی داده اثری ندارد، ولی حذف ولوم <code>/data</code> یعنی از دست‌رفتن کامل دیتابیس و گواهی‌ها.</p>
+<p>حذف ولوم <code dir="ltr">ppm-data</code> یعنی ازدست‌رفتن کامل دیتابیس، گواهی‌ها و کلید رمزنگاری.</p>
 
-<h2>بکاپ و ریستور</h2>
-<pre><code># بکاپ (کانتینر را نگه دارید تا دیتابیس SQLite در وضعیت سازگار باشد):
-docker compose stop
-tar -czf ppm-backup-$(date +%F).tar.gz data letsencrypt
-docker compose start
+<h2>بکاپ و بازیابی</h2>
+<pre><code># Backup the whole volume (includes encryption.key):
+docker run --rm -v ppm-data:/data -v "$PWD":/backup alpine \
+  tar czf /backup/ppm-data.tgz -C /data .
 
-# ریستور روی هاست تازه:
-sudo chown -R 10001:10001 data letsencrypt   # بعد از بازکردن بکاپ
+# Restore on a fresh host:
+docker volume create ppm-data
+docker run --rm -v ppm-data:/data -v "$PWD":/backup alpine \
+  tar xzf /backup/ppm-data.tgz -C /data
 docker compose up -d
 curl -fsS http://127.0.0.1:81/api/health</code></pre>
 <ul>
-<li>بکاپِ شامل <code>jwt.secret</code> را مثل خود کلیدها حساس نگه دارید؛ هر کس آن را داشته باشد می‌تواند توکن جعل کند.</li>
-<li>ریستور <code>jwt.secret</code> یعنی نشست‌های قبلی معتبر می‌مانند؛ اگر بکاپ لو رفته است، بعد از ریستور فایل سکرت را حذف کنید تا در بوت بعدی سکرت تازه ساخته شود (همهٔ نشست‌ها باطل می‌شوند).</li>
+<li>با بکاپ مثل دسترسی root رفتار کنید: کلیدهای خصوصی، <code dir="ltr">jwt.secret</code> و <code dir="ltr">encryption.key</code> داخل آن است. هر کس <code dir="ltr">jwt.secret</code> را داشته باشد می‌تواند توکن نشست جعل کند؛ هر کس <code dir="ltr">encryption.key</code> را با دیتابیس داشته باشد می‌تواند چت‌ها و سکرت‌های رمزنگاری‌شده را بخواند.</li>
+<li>اگر بکاپ لو رفته است، بعد از بازیابی <code dir="ltr">jwt.secret</code> را حذف کنید تا در بوت بعدی سکرت تازه ساخته شود (همهٔ نشست‌ها باطل می‌شوند) و توکن کلودفلر و کلیدهای ارائه‌دهندهٔ هوش مصنوعی را بچرخانید.</li>
+<li>دستهٔ بکاپ در چک‌لیست‌های پنل (صفحهٔ <a href="#/checklists">چک‌لیست‌ها</a>) هشدارهای مربوط به بکاپ را صادقانه گزارش می‌کند؛ هنوز بکاپ زمان‌بندی‌شدهٔ داخلی وجود ندارد.</li>
 </ul>
 
 <h2>ACME و گواهی‌ها</h2>
-<p>صدور و تمدید گواهی Let's Encrypt با ماژول داخلی ACME و چالش HTTP-01 روی پورت ۸۰ انجام می‌شود (پیش از روتینگ و ریدایرکت پاسخ داده می‌شود). پیکربندی فقط از متغیر محیطی است:</p>
+<p>صدور و تمدید گواهی‌های Let's Encrypt با ماژول ACME داخلی و چالش HTTP-01 روی پورت ۸۰ انجام می‌شود (پیش از مسیریابی و ریدایرکت پاسخ داده می‌شود). پیکربندی فقط با متغیر محیطی است:</p>
 <table>
 <thead><tr><th>متغیر</th><th>توضیح</th></tr></thead>
 <tbody>
-<tr><td><code>PPM_ACME_EMAIL</code></td><td>ایمیل حساب ACME — <strong>اجباری برای صدور</strong>؛ بدون آن ماژول «پیکربندی‌نشده» گزارش می‌شود و صدور غیرفعال می‌ماند (بقیهٔ سرویس سالم کار می‌کند)</td></tr>
-<tr><td><code>PPM_ACME_STAGING=1</code></td><td>استفاده از دایرکتوری staging لتس‌انکریپت (گواهی آزمایشی، بدون سقف نرخ تولید)</td></tr>
-<tr><td><code>PPM_ACME_DIRECTORY</code></td><td>URL دایرکتوری ACME دلخواه؛ بر staging اولویت دارد (برای CA خصوصی مثل Pebble یا step-ca)</td></tr>
-<tr><td><code>PPM_ACME_ROOT_CA</code></td><td>مسیر PEM روت CA برای اعتماد به دایرکتوری خصوصی</td></tr>
+<tr><td><code dir="ltr">PPM_ACME_EMAIL</code></td><td>ایمیل حساب ACME — <strong>برای صدور لازم است</strong>؛ بدون آن ماژول «پیکربندی‌نشده» گزارش می‌شود و صدور غیرفعال می‌ماند (بقیهٔ سرویس سالم کار می‌کند)</td></tr>
+<tr><td><code dir="ltr">PPM_ACME_STAGING=1</code></td><td>استفاده از دایرکتوری staging مربوط به Let's Encrypt (گواهی تست، بدون سقف نرخ تولید)</td></tr>
+<tr><td><code dir="ltr">PPM_ACME_DIRECTORY</code></td><td>URL دایرکتوری ACME سفارشی؛ بر staging اولویت دارد (برای CA خصوصی مثل Pebble یا step-ca)</td></tr>
+<tr><td><code dir="ltr">PPM_ACME_ROOT_CA</code></td><td>مسیر PEM مربوط به Root CA برای اعتماد به دایرکتوری خصوصی</td></tr>
 </tbody>
 </table>
 <ul>
-<li>اسکن تمدید در بوت و هر ۲۴ ساعت اجرا می‌شود؛ گواهی‌هایی که ۳۰ روز یا کمتر (یا یک‌سوم عمرشان) مانده باشد وارد صف تمدید می‌شوند.</li>
-<li>خطاهای گذرا با نردبان تلاش مجدد ۱ ساعت، ۶ ساعت و ۲۴ ساعت تکرار می‌شوند؛ خطای اعتبارسنجی CA نهایی است و تکرار نمی‌شود.</li>
-<li>وضعیت زندهٔ ماژول در <code>GET /api/health</code> و وضعیت هر گواهی در <code>GET /api/certificates/{id}/acme</code> دیده می‌شود.</li>
-<li>نکتهٔ عملیاتی: حساب ذخیره‌شده به دایرکتوری خودش گره خورده است؛ جابه‌جایی staging و production روی یک <code>/data</code> مشترک، حساب قبلی را کنار می‌گذارد تا گواهی محیط اشتباه صادر نشود.</li>
+<li>اسکن تمدید در بوت و هر ۲۴ ساعت اجرا می‌شود؛ گواهی‌هایی با ۳۰ روز یا کمتر مانده (یا یک‌سوم عمرشان) وارد صف تمدید می‌شوند.</li>
+<li>خطاهای گذرا با نردبان ۱ ساعت، ۶ ساعت و ۲۴ ساعت دوباره تلاش می‌شوند؛ خطای اعتبارسنجی CA نهایی است و دوباره تلاش نمی‌شود.</li>
+<li>وضعیت زندهٔ ماژول در <code dir="ltr">GET /api/health</code> و وضعیت هر گواهی در <code dir="ltr">GET /api/certificates/{id}/acme</code> دیده می‌شود.</li>
+<li>حساب ذخیره‌شده به دایرکتوری خودش بسته است؛ جابه‌جایی میان staging و تولید روی <code dir="ltr">/data</code> مشترک، حساب قبلی را کنار می‌گذارد تا گواهی محیط اشتباه صادر نشود.</li>
 </ul>
 
-<h2>به‌روزرسانی و بازگشت</h2>
+<h2>ارتقا و بازگشت</h2>
 <ol>
-<li>ایمیج تازه را با یک تگ تازه بسازید (تگ قبلی را بازاستفاده نکنید) و به سرور منتقل کنید؛ روی سرور بیلد انجام نمی‌شود.</li>
-<li>کانتینر را با همان ولوم‌ها و همان متغیرها با ایمیج تازه جایگزین کنید؛ داده در <code>/data</code> دست‌نخورده می‌ماند و نیازی به مهاجرت نیست.</li>
-<li>سلامت را با <code>GET /api/health</code> و چند درخواست واقعی روی دامنه‌ها بررسی کنید.</li>
-<li>بازگشت (rollback) همان جایگزینی با تگ قبلی است؛ فقط ایمیج جاری و قبلی را روی سرور نگه دارید.</li>
+<li>اول از ولوم بکاپ بگیرید (بالا).</li>
+<li>ایمیج جدید را با تگ جدید لود یا بیلد کنید؛ روی سرور تولید ضعیف بیلد نکنید — محلی بسازید یا از ایمیج‌های آمادهٔ <code dir="ltr">releases/</code> استفاده کنید و تاربال را منتقل کنید.</li>
+<li>کانتینر را با ایمیج جدید و همان ولوم و متغیرها جایگزین کنید؛ دیتابیس در بوت خودش را مهاجرت می‌دهد.</li>
+<li>سلامت را با <code dir="ltr">GET /api/health</code>، صفحهٔ بررسی‌های امنیتی و چند درخواست واقعی روی دامنه‌ها چک کنید.</li>
+<li>بازگشت همان جایگزینی با تگ قبلی است؛ فقط ایمیج فعلی و قبلی را روی سرور نگه دارید.</li>
 </ol>
 
 <h2>محدودیت‌ها و نکات امنیتی</h2>
-<p>جمع‌بندی صادقانه از بازبینی امنیتی پروژه (۲۰۲۶-۱۲-۱۱) و وضعیت فعلی:</p>
 <ul>
-<li>در بازبینی، یافتهٔ بحرانی (P0) صفر بود. یافته‌های سطح P1 همان بازبینی — اجرای نقش در extractor و گیت ادمین، ماسک‌شدن هش‌های Basic Auth، گارد SSRF برای آدرس‌های داخلی و متادیتای کلود، محدودکنندهٔ تلاش ورود، ساخت فایل‌های حساس با مجوز ۶۰۰ از لحظهٔ ایجاد، چک تطابق گواهی و کلید هنگام آپلود و گارد حذف منابع در حال استفاده — در موج اصلاح پس از بازبینی رفع شده‌اند.</li>
-<li><strong>توکن JWT در localStorage مرورگر نگه داشته می‌شود.</strong> ریسک پذیرفته‌شدهٔ فعلی است: هر XSS در پنل مساوی سرقت توکن است؛ پورت ۸۱ را محدود و پنل را فقط از مسیر امن در دسترس بگذارید.</li>
-<li><strong>محدودکننده‌های نرخ (ورود و تلاش دومرحله‌ای) در حافظه‌اند</strong> و با ری‌استارت صفر می‌شوند؛ برای چند نمونهٔ هم‌زمان طراحی نشده‌اند — PPM تک‌نمونه‌ای است.</li>
-<li><strong>گارد SSRF در زمان اتصال IP را pin نمی‌کند</strong>؛ بین resolve و اتصال یک پنجرهٔ کوچک TOCTOU (DNS rebinding) باقی است.</li>
-<li>پرچم HTTP/2 در سطح لیسنر سراسری است؛ فیلد per-host آن فعلاً فقط ذخیره می‌شود.</li>
-<li>استریم UDP و استریم با ختم TLS صریحاً پشتیبانی نمی‌شوند و خطای روشن برمی‌گردانند؛ فقط TCP.</li>
-<li>دانلود کلید خصوصی گواهی از API ممکن است (فقط ادمین) و هر دانلود در لاگ حسابرسی ثبت می‌شود؛ این دسترسی را مثل دسترسی root روی گواهی‌ها حساب کنید.</li>
-<li>خطاهای داخلی دیتابیس ممکن است در متن خطای API دیده شوند؛ پنل را به کاربران ناشناس ندهید.</li>
+<li><strong>توکن JWT در localStorage مرورگر نگه داشته می‌شود.</strong> این ریسک فعلاً پذیرفته شده است: هر XSS در پنل یعنی سرقت توکن. پنل CSP سخت‌گیرانه و هدرهای امنیتی دارد؛ با این حال پورت ۸۱ را از اینترنت عمومی دور نگه دارید یا پشت دامنهٔ HTTPS پنل بگذارید.</li>
+<li><strong>محدودکننده‌های نرخ در حافظه‌اند</strong> (ورود، دومرحله‌ای، step-up، سطل‌های DDoS، بن‌ها) و با ری‌استارت صفر می‌شوند؛ PPM ذاتاً تک‌نمونه‌ای است.</li>
+<li><strong>گارد SSRF آی‌پی را هنگام اتصال پین نمی‌کند</strong> برای آپ‌استریم‌های پروکسی‌شده؛ پنجرهٔ TOCTOU کوچکی (DNS rebinding) میان resolve و connect می‌ماند. حالت URL در تست عملکرد آی‌پی اعتبارسنجی‌شده را پین می‌کند.</li>
+<li>پرچم HTTP/2 در سطح شنونده سراسری است؛ فیلد per-host آن فعلاً فقط ذخیره می‌شود. <code dir="ltr">advanced_config</code> هم ذخیره می‌شود و مصرف‌کننده‌ای در دیتا‌پلین ندارد.</li>
+<li>استریم UDP و استریم با خاتمهٔ صریح TLS پشتیبانی نمی‌شوند و خطای روشن برمی‌گردانند؛ فقط TCP.</li>
+<li>دانلود کلید خصوصی گواهی از API ممکن است (فقط ادمین، با تأیید OTP وقتی 2FA روشن است) و هر دانلود در لاگ حسابرسی ثبت می‌شود؛ با این دسترسی مثل دسترسی root به گواهی‌ها رفتار کنید.</li>
+<li>تشخیص دیتاسنتر برای چالش بات هیوریستیک ASN است؛ هاستر کوچک با ASN ناشناخته ممکن است مسکونی خوانده شود. آمازون رنج رسمی ربات منتشر نمی‌کند، پس ASNهایش دیتاسنتر حساب می‌شوند — آی‌پی خودتان را وایت‌لیست کنید.</li>
 </ul>
-<div class="callout"><p>انضباط منابع: نمونه‌برداری مانیتورینگ هر ۱۰ ثانیه است و دادهٔ بیش از ۴۸ ساعت هرس می‌شود؛ لاگ درخواست‌ها سقف ۵۰٬۰۰۰ رکورد دارد؛ هیچ فراخوانی پس‌زمینه‌ای به کلودفلر انجام نمی‌شود (فقط هنگام درخواست کاربر)؛ و رابط وب به‌صورت تنبل، صفحه‌به‌صفحه بارگذاری می‌شود تا لود اولیه سبک بماند.</p></div>
+<div class="callout"><p>انضباط منابع: نمونه‌برداری مانیتورینگ هر ۱۰ ثانیه با نگه‌داری ۸ روز است؛ لاگ درخواست‌ها سقف ۵۰٬۰۰۰ رکورد با نگه‌داری قابل تنظیم دارد؛ هیچ تماس پس‌زمینه‌ای با کلودفلر گرفته نمی‌شود (فقط با درخواست کاربر)؛ دیتابیس‌های GeoIP/ASN حداکثر روزانه تازه می‌شوند؛ و رابط وب صفحه‌به‌صفحه و تنبل لود می‌شود.</p></div>

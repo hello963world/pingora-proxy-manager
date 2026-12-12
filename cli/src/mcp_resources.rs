@@ -318,7 +318,7 @@ fn id_data_schema(data_description: &'static str) -> Value {
 
 /* ================= `data` field descriptions (from server/src/model.rs) ================= */
 
-const PROXY_HOSTS_DATA: &str = "Proxy host fields: domain_names (string array, required on create), forward_scheme ('http' or 'https'), forward_host, forward_port, certificate_id (integer or null), ssl_forced, http2_support, hsts_enabled, block_exploits, websocket_support, access_list_id (integer or null), locations (array of {path, forward_scheme, forward_host, forward_port}), enabled.";
+const PROXY_HOSTS_DATA: &str = "Proxy host fields: domain_names (string array, required on create), forward_scheme ('http' or 'https'), forward_host, forward_port, certificate_id (integer or null), ssl_forced, http2_support, hsts_enabled, block_exploits, websocket_support, access_list_id (integer or null), locations (array of {path, forward_scheme, forward_host, forward_port}), error_pages (default true), upstreams (load-balancer pool: array of {host, port, weight}; empty = single forward target), lb_algorithm ('round_robin', 'least_connections', 'weighted' or 'ip_hash'), health_check ({enabled, path, interval_seconds, expected_status}), geo_rules (array of {countries: [ISO alpha-2], host, port}), ddos_protection (default true), ddos_rate_per_minute (integer or null), bot_protection, enabled.";
 
 const REDIRECTION_HOSTS_DATA: &str = "Redirection host fields: domain_names (string array, required on create), forward_scheme ('http' or 'https'), forward_domain, status_code (301, 302, 307 or 308), preserve_path, certificate_id (integer or null), ssl_forced, enabled.";
 

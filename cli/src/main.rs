@@ -14,8 +14,10 @@ mod client;
 mod cloudflare_cmd;
 mod config;
 mod core;
+mod extras;
 mod mcp;
 mod mcp_cloudflare;
+mod mcp_extras;
 mod mcp_resources;
 mod output;
 mod resources;
@@ -52,6 +54,7 @@ fn build_app() -> Command {
     let app = core::register(app);
     let app = resources::register(app);
     let app = cloudflare_cmd::register(app);
+    let app = extras::register(app);
     app.subcommand(
         Command::new("mcp")
             .about("Run the Model Context Protocol server over stdio"),
@@ -84,7 +87,8 @@ fn run() -> Result<()> {
 
     let result = core::dispatch(&ctx, name, sub)
         .or_else(|| resources::dispatch(&ctx, name, sub))
-        .or_else(|| cloudflare_cmd::dispatch(&ctx, name, sub));
+        .or_else(|| cloudflare_cmd::dispatch(&ctx, name, sub))
+        .or_else(|| extras::dispatch(&ctx, name, sub));
 
     match result {
         Some(r) => r,

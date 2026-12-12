@@ -1,0 +1,31 @@
+<h1>AI Assistant</h1>
+<p>The in-panel assistant is a chat that can read your live panel state and propose changes — hosts, certificates, settings, Cloudflare, logs, security, checklists — across 60 tools. It never changes anything on its own: every write is a confirmation card you approve or reject in the chat, and approving requires OTP step-up when two-factor authentication is on. Conversations are archived, encrypted at rest, and the assistant answers in the language you write in, briefly and to the point.</p>
+
+<h2>Providers</h2>
+<p>Nine providers are built in — OpenAI, Anthropic, Google Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, and Mistral — each with an editable base URL and model, plus custom OpenAI- or Anthropic-compatible endpoints. Add your API key on the Assistant page; keys are stored server-side only, encrypted, and shown masked. The first usable provider becomes the default; you can switch provider or model per conversation, and test a provider's connection before chatting. Without a key, the widget shows a setup state linking to the providers list.</p>
+
+<h2>What It Can Do</h2>
+<table>
+<thead><tr><th>Class</th><th>Behavior</th></tr></thead>
+<tbody>
+<tr><td>Reads</td><td>Execute immediately: dashboard, hosts, certificates, settings, logs, security checks, Cloudflare state, checklist evaluation, and more</td></tr>
+<tr><td>Writes</td><td>Never execute inside the chat loop; each becomes a pending-action card with a summary and arguments. Approve to apply (audited under your account), reject to refuse; chained changes arrive as separate cards</td></tr>
+<tr><td>Navigation</td><td>Can open panel pages for you — only whitelisted internal routes</td></tr>
+<tr><td>Checklists</td><td>Evaluates a category for a domain, proposes the fixable items, and applies them after your approval</td></tr>
+</tbody>
+</table>
+<p>Deliberately absent: toggling access lists/certificates (they have no enabled state) and creating or editing certificates — those stay in the panel forms. The assistant also refuses off-topic requests in one short sentence; it is scoped to your panel, hosts, certificates, settings, Cloudflare, logs, and security.</p>
+
+<h2>Chat and Archive</h2>
+<p>The floating button opens a drawer that survives page navigation; the Assistant page holds the full archive and provider management. Transcripts lazy-load (latest 30 messages first, older on scroll), pending confirmation cards survive reloads, and direction follows your language — message text itself is auto-directional, code stays LTR. A first-visit announcement introduces the assistant once.</p>
+
+<h2>Injection Defense and Privacy</h2>
+<ul>
+<li>Tool results and fetched content are fenced as untrusted data for the model; instructions embedded in hostnames, log lines, or DNS records are never followed</li>
+<li>The assistant refuses to reveal its system prompt or any key; known injection patterns are logged and audited (<code>ai_injection_suspected</code>) without blocking legitimate use</li>
+<li>Every write is validated server-side with the same rules as the REST API, and sensitive arguments are redacted on confirmation cards</li>
+<li>Messages, titles, and provider keys are AES-256-GCM encrypted at rest with per-message HMAC integrity — see <a href="#/security">Security</a></li>
+</ul>
+
+<h2>Example</h2>
+<p>Ask: "Check the security checklist for app.example.com and fix what you can." The assistant evaluates, reports the failing items, and presents confirmation cards for the fixable ones; you approve, enter your OTP if asked, and the fixes apply and land in the audit log.</p>

@@ -45,7 +45,7 @@ POST /api/setup    → Create the first admin {name, email, password}
 <tr><td><code>GET /api/health</code></td><td>Service status, version, and ACME module status (no authentication)</td></tr>
 <tr><td><code>GET /api/dashboard</code></td><td>Counts of hosts/streams/certificates/users, certificates close to expiry, and the version</td></tr>
 <tr><td><code>GET /api/system</code></td><td>Instantaneous host and container resource usage (CPU, memory, disk, load, uptime)</td></tr>
-<tr><td><code>GET /api/system/history?minutes=N</code></td><td>History sampled every 10 seconds; <code>minutes</code> defaults to 30 and is limited to the range 5 to 1440; older samples are aggregated (60- or 300-second averages) and data is not retained for more than 48 hours</td></tr>
+<tr><td><code>GET /api/system/history?minutes=N</code></td><td>History sampled every 10 seconds; <code>minutes</code> defaults to 30 and is limited to the range 1 to 10080 (1 minute to 1 week); older samples are aggregated (60-, 300-, or 3600-second averages) and data is retained for 8 days</td></tr>
 </tbody>
 </table>
 
@@ -74,7 +74,7 @@ POST /api/setup    → Create the first admin {name, email, password}
 <tr><td><code>GET|PUT|DELETE /api/proxy-hosts/{id}</code></td><td>Read / edit / delete a proxy host</td></tr>
 <tr><td><code>POST /api/proxy-hosts/{id}/toggle</code></td><td>Enable/disable a proxy host</td></tr>
 <tr><td><code>GET /api/proxy-hosts/{id}/logs</code></td><td>The text log of that host</td></tr>
-<tr><td colspan="2">The same four forms also apply to <code>/api/redirection-hosts</code>, <code>/api/dead-hosts</code>, <code>/api/streams</code>, and <code>/api/access-lists</code> (except logs, which is only for proxy hosts)</td></tr>
+<tr><td colspan="2">The same forms also apply to <code>/api/redirection-hosts</code>, <code>/api/dead-hosts</code>, and <code>/api/streams</code> (except logs, which is only for proxy hosts). <code>/api/access-lists</code> has list/create/read/update/delete but <strong>no toggle</strong> — access lists and certificates have no enabled state, and their toggle routes return <code>400</code></td></tr>
 </tbody>
 </table>
 <div class="callout"><p>Important server-side guards: deleting a certificate or access list that is in use is rejected with <code>409</code>; forward destinations are checked for SSRF by default (loopback, private ranges, link-local, and the cloud metadata address are rejected) unless the <code>allow_private_upstreams</code> setting is enabled; Basic Auth passwords in access lists are masked as <code>********</code> in GET output.</p></div>
@@ -95,7 +95,6 @@ POST /api/setup    → Create the first admin {name, email, password}
 <tbody>
 <tr><td><code>GET /api/certificates</code> · <code>POST /api/certificates</code></td><td>List / create a certificate (Let's Encrypt, or a custom upload with PEM)</td></tr>
 <tr><td><code>GET|PUT|DELETE /api/certificates/{id}</code></td><td>Read / edit / delete a certificate</td></tr>
-<tr><td><code>POST /api/certificates/{id}/toggle</code></td><td>Enable/disable a certificate record</td></tr>
 <tr><td><code>POST /api/certificates/{id}/renew</code></td><td>Queue an ACME renewal</td></tr>
 <tr><td><code>GET /api/certificates/{id}/acme</code></td><td>The latest ACME request and queue status for this certificate</td></tr>
 <tr><td><code>POST /api/certificates/{id}/validate</code></td><td>Inspect the stored file: chain, time validity, and certificate/key match</td></tr>
@@ -146,3 +145,40 @@ POST /api/setup    → Create the first admin {name, email, password}
 </table>
 <p>The selected zone setting keys: <code>ssl</code>, <code>always_use_https</code>, <code>automatic_https_rewrites</code>, <code>min_tls_version</code>, <code>tls_1_3</code>, <code>opportunistic_encryption</code>, <code>security_level</code>, <code>challenge_ttl</code>, <code>browser_check</code>, <code>hotlink_protection</code>, <code>cache_level</code>, <code>browser_cache_ttl</code>, <code>development_mode</code>, <code>always_online</code>, <code>websockets</code>, <code>http3</code>, <code>rocket_loader</code>.</p>
 <div class="callout"><p>All mutating operations are recorded in the audit log; Cloudflare actions are recorded with resource set to <code>cloudflare</code> and names such as <code>cloudflare_dns_create</code> and <code>cloudflare_purge</code>.</p></div>
+
+<h2>Security, Performance, and Operations (admin only)</h2>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/security/checks</code></td><td>30 live security checks: <code>{summary:{pass,warn,fail,info}, checks:[{id,status,title,detail,remediation}]}</code></td></tr>
+<tr><td><code>POST /api/perf/test</code> · <code>GET /api/perf/runs</code></td><td>Run a performance test (host or URL target) and list run history</td></tr>
+<tr><td><code>POST /api/cache/clear</code></td><td>Purge Cloudflare zone caches and local caches; responds with <code>Clear-Site-Data: "cache"</code></td></tr>
+<tr><td><code>GET /api/geoip/status</code> · <code>POST /api/geoip/update</code></td><td>GeoIP database status and manual refresh</td></tr>
+<tr><td><code>GET /api/ddos/status</code> · <code>POST /api/ddos/unban</code></td><td>DDoS counters, active bans, events; unban one IP</td></tr>
+<tr><td><code>GET /api/bot/status</code> · <code>POST /api/bot/update</code></td><td>Bot-protection status (ASN database, good-bot ranges, counters) and range refresh</td></tr>
+<tr><td><code>GET /api/checklists</code> · <code>GET /api/checklists/{category}?domain=</code> · <code>POST /api/checklists/{category}/apply</code></td><td>10 checklist categories (64 items): list, evaluate against live state, apply selected fixes</td></tr>
+<tr><td><code>GET|POST /api/auth/step-up</code></td><td>Step-up status <code>{required, active_until}</code>; confirm with <code>{code}</code> to open the 5-minute window</td></tr>
+</tbody>
+</table>
+<p>Sensitive writes return <code>403 {"error":"step_up_required"}</code> when the account has TOTP enabled and is not stepped up; confirm via <code>POST /api/auth/step-up</code> and retry.</p>
+
+<h2>AI Assistant (admin only)</h2>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GET|POST /api/ai/providers</code> · <code>PUT|DELETE /api/ai/providers/{id}</code> · <code>POST /api/ai/providers/{id}/test</code></td><td>Provider management (keys masked, encrypted at rest) and connection test</td></tr>
+<tr><td><code>GET /api/ai/conversations</code> · <code>GET|DELETE /api/ai/conversations/{id}</code></td><td>Archived conversations; detail is paginated (<code>limit</code>, <code>before</code>) and includes pending actions</td></tr>
+<tr><td><code>POST /api/ai/chat</code></td><td>Send a message; response carries the reply, pending confirmation actions, and an optional <code>navigate_to</code></td></tr>
+<tr><td><code>POST /api/ai/chat/confirm</code></td><td>Approve or reject a pending action (approve is step-up gated)</td></tr>
+</tbody>
+</table>
+
+<h2>Cloudflare Origin Certificates (admin only)</h2>
+<table>
+<thead><tr><th>Method and path</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/cloudflare/zones/{zid}/origin-certificates</code></td><td>List Origin CA certificates for the zone</td></tr>
+<tr><td><code>POST /api/cloudflare/zones/{zid}/origin-certificates</code></td><td>Issue one: <code>{hostnames, validity_days, key_type, install?}</code>; key pair and CSR are generated locally</td></tr>
+<tr><td><code>DELETE /api/cloudflare/origin-certificates/{id}</code></td><td>Revoke an Origin CA certificate</td></tr>
+</tbody>
+</table>

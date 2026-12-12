@@ -302,7 +302,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 											<PaginationItem>
 												<PaginationLink
 													href="#"
-													aria-label="Previous page"
+													aria-label={t("previousPage")}
 													onClick={goTo(page - 1)}
 													className={page <= 1 ? "pointer-events-none opacity-50" : undefined}
 												>
@@ -318,6 +318,8 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 													<PaginationItem key={item}>
 														<PaginationLink
 															href="#"
+															aria-label={t("pageNumber").replace("{n}", String(item))}
+															aria-current={item === page ? "page" : undefined}
 															isActive={item === page}
 															onClick={goTo(item)}
 															className="tabular-nums"
@@ -330,7 +332,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 											<PaginationItem>
 												<PaginationLink
 													href="#"
-													aria-label="Next page"
+													aria-label={t("nextPage")}
 													onClick={goTo(page + 1)}
 													className={
 														page >= totalPages ? "pointer-events-none opacity-50" : undefined

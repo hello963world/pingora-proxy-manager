@@ -1,5 +1,4 @@
 import { useEffect } from "react";
-import Lenis from "lenis";
 
 /**
  * SmoothScroll — Lenis-powered smooth scrolling on the window scroller.
@@ -59,6 +58,29 @@ export default function SmoothScroll() {
 		if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
 			return;
 		}
+		/* Lenis is deferred out of the initial chunk: smooth scrolling
+		   is an enhancement, never a first-paint dependency. */
+		let cancelled = false;
+		let cleanup: (() => void) | undefined;
+		const start = () => {
+			void Promise.all([import("lenis"), import("lenis/dist/lenis.css")]).then(([{ default: Lenis }]) => {
+				if (cancelled) return;
+				cleanup = init(Lenis);
+			});
+		};
+		const idle = window.requestIdleCallback?.(start, { timeout: 2000 });
+		const timer = idle === undefined ? window.setTimeout(start, 300) : undefined;
+		return () => {
+			cancelled = true;
+			if (idle !== undefined) window.cancelIdleCallback?.(idle);
+			if (timer !== undefined) window.clearTimeout(timer);
+			cleanup?.();
+		};
+	}, []);
+	return null;
+}
+
+function init(Lenis: typeof import("lenis").default): () => void {
 
 		const root = document.documentElement;
 		/* Lenis drives programmatic scrolls itself; the CSS
@@ -107,7 +129,4 @@ export default function SmoothScroll() {
 			root.classList.remove("ppm-lenis-active");
 			root.style.scrollBehavior = previousScrollBehavior;
 		};
-	}, []);
-
-	return null;
 }

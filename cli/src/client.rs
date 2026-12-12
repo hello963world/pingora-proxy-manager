@@ -10,10 +10,35 @@ use serde_json::Value;
 use std::time::Duration;
 use ureq::Agent;
 
+/// Settings keys the server protects: it strips/preserves them on
+/// PUT, so writing them through the generic settings document is a
+/// silent no-op. CLI and MCP refuse them up front with a clear error
+/// instead of reporting a misleading success (audit D1). The
+/// Cloudflare token has its own endpoint (`ppm cloudflare connect`);
+/// `__*` keys are internal server state (session versions, token
+/// HMAC companions, key-check proofs).
+pub fn check_settings_key(key: &str) -> Result<()> {
+    if key == "cf_api_token" {
+        return Err(anyhow!(
+            "settings key 'cf_api_token' is protected and cannot be set here; \
+             use `ppm cloudflare connect` to store a Cloudflare API token"
+        ));
+    }
+    if key.starts_with("__") {
+        return Err(anyhow!(
+            "settings key '{key}' is internal server state and cannot be set"
+        ));
+    }
+    Ok(())
+}
+
 pub struct Client {
     base: String,
     token: Option<String>,
     agent: Agent,
+    /// Long-timeout agent for slow operations (perf tests run up to
+    /// 30s server-side; GeoIP/bot database updates download files).
+    slow_agent: Agent,
 }
 
 impl Client {
@@ -27,10 +52,16 @@ impl Client {
             .timeout_global(Some(Duration::from_secs(30)))
             .build()
             .into();
+        let slow_agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(180)))
+            .build()
+            .into();
         Client {
             base: base.trim_end_matches('/').to_string(),
             token,
             agent,
+            slow_agent,
         }
     }
 
@@ -42,8 +73,13 @@ impl Client {
         self.token.is_some()
     }
 
-    fn request(
+    fn request(&self, method: &str, path: &str, body: Option<Value>, auth: bool) -> Result<Value> {
+        self.request_agent(&self.agent, method, path, body, auth)
+    }
+
+    fn request_agent(
         &self,
+        agent: &Agent,
         method: &str,
         path: &str,
         body: Option<Value>,
@@ -61,9 +97,9 @@ impl Client {
         let mut resp = match (method, body) {
             ("POST", Some(b)) | ("PUT", Some(b)) | ("PATCH", Some(b)) => {
                 let mut req = match method {
-                    "POST" => self.agent.post(&url),
-                    "PUT" => self.agent.put(&url),
-                    _ => self.agent.patch(&url),
+                    "POST" => agent.post(&url),
+                    "PUT" => agent.put(&url),
+                    _ => agent.patch(&url),
                 };
                 if let Some(h) = &bearer {
                     req = req.header("Authorization", h);
@@ -74,9 +110,9 @@ impl Client {
             }
             ("GET", None) | ("DELETE", None) => {
                 let mut req = if method == "GET" {
-                    self.agent.get(&url)
+                    agent.get(&url)
                 } else {
-                    self.agent.delete(&url)
+                    agent.delete(&url)
                 };
                 if let Some(h) = &bearer {
                     req = req.header("Authorization", h);
@@ -138,8 +174,27 @@ impl Client {
         self.request("DELETE", path, None, true)
     }
 
+    /// POST with the long timeout (perf test, database updates).
+    pub fn post_slow(&self, path: &str, body: Value) -> Result<Value> {
+        self.request_agent(&self.slow_agent, "POST", path, Some(body), true)
+    }
+
     /// POST without the Authorization header (login, setup).
     pub fn post_no_auth(&self, path: &str, body: Value) -> Result<Value> {
         self.request("POST", path, Some(body), false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_settings_key;
+
+    #[test]
+    fn protected_settings_keys_are_refused() {
+        assert!(check_settings_key("cf_api_token").is_err());
+        assert!(check_settings_key("__session_versions").is_err());
+        assert!(check_settings_key("__anything").is_err());
+        assert!(check_settings_key("ddos_enabled").is_ok());
+        assert!(check_settings_key("allow_private_upstreams").is_ok());
     }
 }

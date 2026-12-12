@@ -1,0 +1,31 @@
+<h1>Panel Stealth and Bot Protection</h1>
+<p>Two optional layers hide and defend the panel and your hosts: a secret panel path with a decoy redirect, and a datacenter-IP bot challenge. Both are off by default, configured in Settings, and the IP whitelist always bypasses them so you cannot lock yourself out.</p>
+
+<h2>Secret Panel Path</h2>
+<p>Set a secret path (8–64 characters, generated for you in Settings) and the panel SPA and API exist only under <code dir="ltr">/&lt;secret&gt;/...</code> — on the panel domain and on direct port 81 alike. Outside the path the API returns 404 and the panel domain root redirects to the decoy. Changing the path requires OTP step-up when two-factor authentication is on, and a warning dialog makes you keep the new URL before saving. Recovery: set <code dir="ltr">PPM_PANEL_SECRET_PATH</code> in the container environment (empty forces stealth off); the active path is also printed in the boot log.</p>
+
+<h2>Decoy Redirect</h2>
+<p>Requests to the panel domain outside the secret path get a 302 to a configurable decoy — Google by default, or FBI, or any custom URL. Honest advice: a Google or neutral target attracts less attention than an FBI redirect; the choice is yours in Settings. Other hosts and the ACME challenge path are never decoyed.</p>
+
+<h2>Bot Challenge</h2>
+<p>When bot protection is enabled, visitors from datacenter/hosting IPs must pass a challenge page before reaching the panel domain or any proxy host with its bot-protection toggle on:</p>
+<table>
+<thead><tr><th>Signal</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Whitelisted IP/CIDR</td><td>Passes directly</td></tr>
+<tr><td>Verified good bot</td><td>Googlebot, Bingbot, or Cloudflare edge — official published ranges <em>and</em> matching user-agent — passes</td></tr>
+<tr><td>Datacenter/hosting IP</td><td>Hard challenge: heavy proof-of-work plus a distorted arithmetic puzzle</td></tr>
+<tr><td>Obvious automation user-agent from a residential IP</td><td>Standard proof-of-work challenge</td></tr>
+<tr><td>Normal residential visitor</td><td>Passes</td></tr>
+</tbody>
+</table>
+<p>Passing sets a signed, IP-bound cookie valid for 24 hours. Non-navigation requests (API/XHR) without a pass cookie get a 403 JSON response instead of the challenge page. Verify attempts are rate-limited and abuse is audited. Datacenter detection uses an auto-downloaded ASN database with a known-hosting ASN set and organization-name keywords — a heuristic: a small hoster with an unknown ASN may read as residential, and without the database the gate fails open. Amazon publishes no official bot ranges, so its ASNs count as datacenter; whitelist your own IP if it lives there.</p>
+
+<h2>Status</h2>
+<p>Settings → Bot Protection shows the ASN database state, good-bot range counts with their update time, and challenged/passed/failed counters for the last 24 hours. Ranges refresh daily while protection is on; <code dir="ltr">POST /api/bot/update</code> forces a refresh (admin, step-up gated).</p>
+<div class="callout">
+<p>Enable in this order: whitelist your IP first, turn on bot protection, verify you still get in, then set the secret path and bookmark the full URL. Each layer is independent; you can run any subset.</p>
+</div>
+
+<h2>Example</h2>
+<p>With stealth and bot protection on, a scanner hitting your panel domain root is redirected to Google; a botnet node from a hosting ASN that somehow finds the secret path still faces the hard challenge; your whitelisted IP opens the panel directly; Googlebot keeps indexing your public site.</p>

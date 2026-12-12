@@ -52,6 +52,18 @@
 <p>The prerequisite for the panel domain is that the domain's DNS points to this server and port 80 is open for the ACME challenge — exactly as with issuing any other certificate on the "Certificates" page.</p>
 </div>
 
+<h2>DDoS Protection Frame</h2>
+<p>Limits, burst, connection cap, ban duration, and the IP/CIDR whitelist, with live counters, active bans, recent events, and one-click unban. Full behavior is on the <a href="#/ddos">DDoS Protection</a> page.</p>
+
+<h2>Panel Stealth and Bot Protection Frames</h2>
+<p>The stealth frame sets the secret panel path (with a generate button, full-URL preview, and copy) and the decoy redirect target (Google / FBI / custom). The bot frame toggles the datacenter challenge, its difficulty, and the IP whitelist, and shows ASN database and good-bot range status with 24-hour counters. Both are off by default; see <a href="#/stealth-bot">Panel Stealth and Bot Protection</a>.</p>
+
+<h2>Log Retention and Cache Clear</h2>
+<p>Request-log retention (default 30 days) and audit-log retention (default forever) are set in Settings; 0 disables age pruning, and the 50,000-row request-log cap always applies. The header's clear-cache button purges Cloudflare zone caches and local caches — see <a href="#/performance">Performance Test</a>.</p>
+
+<h2>Step-Up Nudge</h2>
+<p>The security frame explains OTP step-up: it activates automatically when your account has two-factor authentication, and links to Profile when it does not. Saving settings itself is a step-up-gated operation once 2FA is on.</p>
+
 <h2>Example</h2>
 <p>Activating the panel domain:</p>
 <pre><code>1. DNS record: ppm.example.com → A → server IP

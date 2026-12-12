@@ -118,21 +118,65 @@ pub fn is_gated_route(method: &Method, path: &str) -> bool {
         ("POST", ["api", "ddos", "unban"]) => true,
         ("POST", ["api", "geoip", "update"]) => true,
         ("POST", ["api", "bot", "update"]) => true,
-        // Cloudflare credential + destructive cache / Origin CA ops.
+        // Cloudflare credential + every Cloudflare write (DNS,
+        // zone settings, cache settings, purge, Origin CA).
         ("PUT" | "DELETE", ["api", "cloudflare", "token"]) => true,
+        ("POST", ["api", "cloudflare", "zones", _, "dns"]) => true,
+        ("PUT" | "DELETE", ["api", "cloudflare", "zones", _, "dns", _]) => true,
+        ("PATCH", ["api", "cloudflare", "zones", _, "settings", _]) => true,
+        ("PATCH", ["api", "cloudflare", "zones", _, "cache-settings"]) => true,
         ("POST", ["api", "cloudflare", "zones", _, "purge"]) => true,
         ("POST", ["api", "cloudflare", "zones", _, "origin-certificates"]) => true,
         ("DELETE", ["api", "cloudflare", "origin-certificates", _]) => true,
+        // AI provider credentials + conversation deletion.
+        ("POST", ["api", "ai", "providers"]) => true,
+        ("PUT" | "DELETE", ["api", "ai", "providers", _]) => true,
+        ("POST", ["api", "ai", "providers", _, "test"]) => true,
+        ("DELETE", ["api", "ai", "conversations", _]) => true,
+        // Performance test generates outbound traffic on demand.
+        ("POST", ["api", "perf", "test"]) => true,
+        // Certificate actions that mutate or probe.
+        ("POST", ["api", "certificates", _, "renew"]) => true,
+        ("POST", ["api", "certificates", _, "validate"]) => true,
+        ("POST", ["api", "certificates", _, "test-http"]) => true,
+        // Self-service credential changes (password / 2FA lifecycle).
+        // Profile name/email PUT is body-dependent and gated by the
+        // caller only when the email actually changes.
+        ("PUT", ["api", "auth", "password"]) => true,
+        ("POST", ["api", "auth", "2fa", "setup"]) => true,
+        ("POST", ["api", "auth", "2fa", "enable"]) => true,
+        ("POST", ["api", "auth", "2fa", "disable"]) => true,
+        ("POST", ["api", "auth", "2fa", "recovery", "regenerate"]) => true,
         // Certificate private-key download (GET included on purpose).
         ("GET" | "HEAD" | "POST", ["api", "certificates", _, "download"]) => true,
-        // Resource deletes.
+        // Resource mutations: create / update / toggle / delete for
+        // every managed resource (audit S6 — previously only deletes
+        // were gated, so a stolen session could reroute traffic).
         (
-            "DELETE",
+            "POST",
+            [
+                "api",
+                "proxy-hosts" | "redirection-hosts" | "dead-hosts" | "streams"
+                | "certificates" | "access-lists",
+            ],
+        ) => true,
+        (
+            "PUT" | "DELETE",
             [
                 "api",
                 "proxy-hosts" | "redirection-hosts" | "dead-hosts" | "streams"
                 | "certificates" | "access-lists",
                 _,
+            ],
+        ) => true,
+        (
+            "POST",
+            [
+                "api",
+                "proxy-hosts" | "redirection-hosts" | "dead-hosts" | "streams"
+                | "certificates" | "access-lists",
+                _,
+                "toggle",
             ],
         ) => true,
         _ => false,
@@ -200,6 +244,34 @@ mod tests {
             ("POST", "/api/ddos/unban"),
             ("POST", "/api/geoip/update"),
             ("POST", "/api/bot/update"),
+            ("POST", "/api/proxy-hosts"),
+            ("PUT", "/api/proxy-hosts/3"),
+            ("POST", "/api/proxy-hosts/3/toggle"),
+            ("POST", "/api/redirection-hosts"),
+            ("PUT", "/api/dead-hosts/3"),
+            ("POST", "/api/streams"),
+            ("PUT", "/api/streams/3"),
+            ("POST", "/api/certificates"),
+            ("PUT", "/api/access-lists/3"),
+            ("POST", "/api/certificates/3/renew"),
+            ("POST", "/api/certificates/3/validate"),
+            ("POST", "/api/certificates/3/test-http"),
+            ("POST", "/api/ai/providers"),
+            ("PUT", "/api/ai/providers/3"),
+            ("DELETE", "/api/ai/providers/3"),
+            ("POST", "/api/ai/providers/3/test"),
+            ("DELETE", "/api/ai/conversations/3"),
+            ("POST", "/api/perf/test"),
+            ("POST", "/api/cloudflare/zones/z1/dns"),
+            ("PUT", "/api/cloudflare/zones/z1/dns/r1"),
+            ("DELETE", "/api/cloudflare/zones/z1/dns/r1"),
+            ("PATCH", "/api/cloudflare/zones/z1/settings/ssl"),
+            ("PATCH", "/api/cloudflare/zones/z1/cache-settings"),
+            ("PUT", "/api/auth/password"),
+            ("POST", "/api/auth/2fa/setup"),
+            ("POST", "/api/auth/2fa/enable"),
+            ("POST", "/api/auth/2fa/disable"),
+            ("POST", "/api/auth/2fa/recovery/regenerate"),
         ];
         for (m, p) in gated {
             assert!(
@@ -215,17 +287,19 @@ mod tests {
             ("GET", "/api/cloudflare/status"),
             ("GET", "/api/cloudflare/zones/z1/origin-certificates"),
             ("GET", "/api/proxy-hosts"),
-            ("POST", "/api/proxy-hosts"),
-            ("PUT", "/api/proxy-hosts/3"),
-            ("POST", "/api/proxy-hosts/3/toggle"),
-            ("POST", "/api/certificates/3/renew"),
+            ("GET", "/api/proxy-hosts/3"),
+            ("GET", "/api/certificates/3/acme"),
             ("POST", "/api/auth/step-up"),
             ("GET", "/api/auth/step-up"),
+            ("GET", "/api/auth/me"),
             ("GET", "/api/checklists"),
             ("GET", "/api/bot/status"),
             ("GET", "/api/checklists/security"),
             ("POST", "/api/ai/chat"),
-            ("DELETE", "/api/ai/conversations/3"),
+            ("GET", "/api/ai/providers"),
+            ("GET", "/api/cloudflare/zones/z1/dns"),
+            ("GET", "/api/cloudflare/zones/z1/settings"),
+            ("GET", "/api/perf/runs"),
         ];
         for (m, p) in open {
             assert!(

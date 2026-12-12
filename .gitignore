@@ -6,3 +6,17 @@ dist/
 data/
 letsencrypt/
 .cargo-home/
+
+# Local-only working files — never publish
+KICKOFF.md
+TEST-SERVER.md
+DEPLOY.md
+SECURITY-REVIEW.md
+inventory-*.txt
+org-profile-README.md
+.push_*.py
+.delete_*.py
+__pycache__/
+deploy/*.log
+deploy/*.tar
+.env

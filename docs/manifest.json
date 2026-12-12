@@ -79,9 +79,44 @@
      "icon": "product-network"
     },
     {
+     "slug": "performance",
+     "title": "تست عملکرد",
+     "icon": "gauge"
+    },
+    {
      "slug": "logs",
      "title": "لاگ‌ها",
      "icon": "product-logs"
+    },
+    {
+     "slug": "security",
+     "title": "امنیت",
+     "icon": "shield"
+    },
+    {
+     "slug": "ddos",
+     "title": "محافظت DDoS",
+     "icon": "shield"
+    },
+    {
+     "slug": "geodns",
+     "title": "GeoDNS و مسیریابی جغرافیایی",
+     "icon": "globe"
+    },
+    {
+     "slug": "checklists",
+     "title": "چک‌لیست‌ها",
+     "icon": "checklist"
+    },
+    {
+     "slug": "assistant",
+     "title": "دستیار هوش مصنوعی",
+     "icon": "bot"
+    },
+    {
+     "slug": "stealth-bot",
+     "title": "پنهان‌سازی پنل و محافظت بات",
+     "icon": "eye-off"
     },
     {
      "slug": "profile-2fa",

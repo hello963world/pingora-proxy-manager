@@ -7,11 +7,16 @@
 #            separately (npm build, outside Docker); this Dockerfile only
 #            copies the ready-made web/dist into the image. There is no
 #            Node stage in this image on purpose (owner decision).
-#   /data                PPM_DATA_DIR (SQLite DB, ACME account, certificates)
-#   /etc/letsencrypt     certificate mirror volume (standard certbot layout)
+#   /data    PPM_DATA_DIR (SQLite DB, ACME account, certificates,
+#            encryption key). In production this is the named Docker
+#            volume "ppm-data" (see docker-compose.yml) — no host
+#            directory permissions need preparing.
 #
-# Build is LOCAL ONLY (owner rule): the test server never builds, it only
-# receives the finished image as a tarball and runs `docker load`.
+# The published release images (releases/) and this Dockerfile share one
+# runtime lineage: ubuntu:24.04. install.sh downloads the prebuilt image
+# by default; this Dockerfile is the --from-source path and must produce
+# an equivalent image tagged pingora-proxy-manager:0.1.0.
+#
 # Before building the image, make sure web/dist exists and is fresh
 # (the integration wave guarantees this).
 
@@ -21,6 +26,8 @@
 # Pinned toolchain (latest stable Rust). BoringSSL (pingora `boringssl`
 # feature) needs a C/C++ toolchain, cmake, perl, Go and libclang at build
 # time — same dependency set already proven by the pingora-edge image.
+# The binary is built against bookworm's glibc and runs on ubuntu:24.04's
+# newer glibc (forward compatible).
 FROM rust:1.100.1-slim-bookworm AS server
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -42,10 +49,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---------------------------------------------------------------------------
 # Stage 2 — runtime: binary + prebuilt frontend dist only
 # ---------------------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
-# curl is required by the HEALTHCHECK below; libcap2-bin provides setcap.
+FROM ubuntu:24.04 AS runtime
+# curl is required by the HEALTHCHECK below; libcap2-bin provides setcap;
+# tar is used by install.sh for volume backup/restore via
+# `docker run --entrypoint tar pingora-proxy-manager:0.1.0`.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl libcap2-bin \
+ && apt-get install -y --no-install-recommends ca-certificates curl libcap2-bin tar \
  && rm -rf /var/lib/apt/lists/*
 
 # Non-root runtime user.
@@ -53,13 +62,11 @@ RUN apt-get update \
 # bind them. Instead of running as root, the binary gets the
 # CAP_NET_BIND_SERVICE file capability (setcap below), which grants exactly
 # the bind permission and nothing else.
-# Known integration point: the bind-mounted host directories ./data and
-# ./letsencrypt must be writable by uid 10001 on the host
-# (one-time `chown 10001:10001 data letsencrypt`), or set
-# `user: "0:0"` on the compose service to fall back to running as root.
+# /data is the named volume "ppm-data"; Docker seeds a fresh named volume
+# with this directory's ownership, so uid 10001 can write from first boot.
 RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin ppm \
- && mkdir -p /app/frontend /data /etc/letsencrypt \
- && chown -R ppm:ppm /data /etc/letsencrypt
+ && mkdir -p /app/frontend /data \
+ && chown -R ppm:ppm /data
 
 WORKDIR /app
 COPY --from=server /out-binary /app/pingora-proxy-manager
@@ -75,9 +82,12 @@ ENV PPM_DATA_DIR=/data \
 USER ppm
 EXPOSE 80 81 443
 
-# Assumption (registered in tests/README.md): the API exposes
-# GET /api/health on the admin port returning HTTP 200 when healthy.
+# GET /api/health on the admin port returns HTTP 200 when healthy. When a
+# secret panel path is configured the panel (health included) is served
+# under /<PPM_PANEL_SECRET_PATH>, so the check prefixes it when set.
+# The \$ escapes stop the Docker builder from expanding the variables at
+# build time; the shell inside the container expands them at run time.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:81/api/health || exit 1
+  CMD-SHELL curl -fsS "http://127.0.0.1:81\${PPM_PANEL_SECRET_PATH:+/\$PPM_PANEL_SECRET_PATH}/api/health" || exit 1
 
 ENTRYPOINT ["/app/pingora-proxy-manager"]
