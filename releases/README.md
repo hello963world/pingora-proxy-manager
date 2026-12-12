@@ -1,17 +1,24 @@
 # Prebuilt Docker images — v0.1.0
 
 Two architectures: **linux/amd64** and **linux/arm64** (Raspberry Pi 4/5,
-ARM servers). Each tarball is split in two parts (GitHub API file-size
-limit). Join, verify, load:
+ARM servers). Easiest path: the one-command installer downloads and
+verifies these for you:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hello963world/pingora-proxy-manager/main/install.sh | sh
+```
+
+Manual: each tarball is split in two parts (GitHub API file-size limit).
+Join, verify, load:
 
 ```sh
 # amd64
 cat pingora-proxy-manager-0.1.0.tar.part1 pingora-proxy-manager-0.1.0.tar.part2 > pingora-proxy-manager-0.1.0.tar
-echo "ab395f1efea2336f334808f6914b5b9922a525ed1568001d4c3e817ae75d1b87  pingora-proxy-manager-0.1.0.tar" | sha256sum -c
+echo "1f0770b9ca9e406188672792e1fc4fc41183847291fb28bb00304415f9e2512d  pingora-proxy-manager-0.1.0.tar" | sha256sum -c
 
 # arm64
 cat pingora-proxy-manager-0.1.0-arm64.tar.part1 pingora-proxy-manager-0.1.0-arm64.tar.part2 > pingora-proxy-manager-0.1.0-arm64.tar
-echo "dab4085d0ffc17a47a465a335912e8de4aa8116e6af99bbe0716a1e3aec9ece8  pingora-proxy-manager-0.1.0-arm64.tar" | sha256sum -c
+echo "614a75886dc9f77ad986acb71aac9f332f5e4d9d07b50199cea8053cfdcfb1e7  pingora-proxy-manager-0.1.0-arm64.tar" | sha256sum -c
 
 docker load -i pingora-proxy-manager-0.1.0.tar        # or the -arm64 tarball
 docker run -d --name ppm --restart unless-stopped \
@@ -22,5 +29,5 @@ docker run -d --name ppm --restart unless-stopped \
 ```
 
 SHA-256:
-- amd64 tarball: `ab395f1efea2336f334808f6914b5b9922a525ed1568001d4c3e817ae75d1b87`
-- arm64 tarball: `dab4085d0ffc17a47a465a335912e8de4aa8116e6af99bbe0716a1e3aec9ece8`
+- amd64 tarball: `1f0770b9ca9e406188672792e1fc4fc41183847291fb28bb00304415f9e2512d`
+- arm64 tarball: `614a75886dc9f77ad986acb71aac9f332f5e4d9d07b50199cea8053cfdcfb1e7`
