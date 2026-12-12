@@ -3,6 +3,7 @@ import {
 	IconFileText,
 	IconGauge,
 	IconHistory,
+	IconListCheck,
 	IconLogout,
 	IconRobot,
 	IconArrowsExchange,
@@ -71,6 +72,7 @@ const SecurityPage = lazy(() => import("./pages/Security").then((m) => ({ defaul
 const PerformancePage = lazy(() => import("./pages/Performance").then((m) => ({ default: m.PerformancePage })));
 const AssistantPage = lazy(() => import("./pages/Assistant").then((m) => ({ default: m.AssistantPage })));
 const GeodnsPage = lazy(() => import("./pages/Geodns").then((m) => ({ default: m.GeodnsPage })));
+const ChecklistsPage = lazy(() => import("./pages/Checklists").then((m) => ({ default: m.ChecklistsPage })));
 const AssistantWidget = lazy(() =>
 	import("./components/AssistantWidget").then((m) => ({ default: m.AssistantWidget })),
 );
@@ -246,6 +248,11 @@ function Shell({
 					icon: <IconShieldLock size={16} stroke={1.5} className="text-icon" />,
 					label: t("securityChecks"),
 				},
+				{
+					to: "/checklists",
+					icon: <IconListCheck size={16} stroke={1.5} className="text-icon" />,
+					label: t("checklists"),
+				},
 				{ to: "/cloudflare", icon: <CfIcon name="cloud" size={16} />, label: t("cloudflare") },
 				{ to: "/assistant", icon: <IconRobot size={16} stroke={1.5} className="text-icon" />, label: t("assistant") },
 			],
@@ -410,6 +417,7 @@ export default function App() {
 					<Route path="/cloudflare" element={<CloudflarePage />} />
 					<Route path="/assistant" element={<AssistantPage />} />
 					<Route path="/geodns" element={<GeodnsPage />} />
+					<Route path="/checklists" element={<ChecklistsPage />} />
 					<Route path="/profile" element={<ProfilePage />} />
 					<Route path="*" element={<NotFoundPage />} />
 				</Routes>

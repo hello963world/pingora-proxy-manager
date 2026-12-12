@@ -113,6 +113,8 @@ pub fn is_gated_route(method: &Method, path: &str) -> bool {
         ("PUT", ["api", "settings"]) => true,
         ("PUT" | "DELETE", ["api", "panel-domain"]) => true,
         ("POST", ["api", "cache", "clear"]) => true,
+        // Checklist apply mutates hosts/settings/Cloudflare in bulk.
+        ("POST", ["api", "checklists", _, "apply"]) => true,
         ("POST", ["api", "ddos", "unban"]) => true,
         ("POST", ["api", "geoip", "update"]) => true,
         // Cloudflare credential + destructive cache / Origin CA ops.
@@ -193,6 +195,7 @@ mod tests {
             ("DELETE", "/api/streams/3"),
             ("DELETE", "/api/access-lists/3"),
             ("POST", "/api/cache/clear"),
+            ("POST", "/api/checklists/security/apply"),
             ("POST", "/api/ddos/unban"),
             ("POST", "/api/geoip/update"),
         ];
@@ -216,6 +219,8 @@ mod tests {
             ("POST", "/api/certificates/3/renew"),
             ("POST", "/api/auth/step-up"),
             ("GET", "/api/auth/step-up"),
+            ("GET", "/api/checklists"),
+            ("GET", "/api/checklists/security"),
             ("POST", "/api/ai/chat"),
             ("DELETE", "/api/ai/conversations/3"),
         ];

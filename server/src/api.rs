@@ -4596,6 +4596,9 @@ fn request_timeout(path: &str) -> Duration {
         "/api/perf/test" => Duration::from_secs(45),
         "/api/geoip/update" => Duration::from_secs(120),
         _ if path.starts_with("/api/cloudflare/") => Duration::from_secs(60),
+        // Checklist evaluation carries its own 10s budget; apply may
+        // patch several Cloudflare settings in sequence.
+        _ if path.starts_with("/api/checklists/") => Duration::from_secs(60),
         _ if path.ends_with("/test-http") => Duration::from_secs(60),
         _ => Duration::from_secs(30),
     }
@@ -4827,6 +4830,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/users/{id}/toggle", post(user_toggle_h))
         .route("/api/audit-log", get(audit_h))
         .route("/api/security/checks", get(security_checks_h))
+        .route("/api/checklists", get(crate::checklists::list_h))
+        .route(
+            "/api/checklists/{category}",
+            get(crate::checklists::evaluate_h),
+        )
+        .route(
+            "/api/checklists/{category}/apply",
+            post(crate::checklists::apply_h),
+        )
         .route("/api/perf/test", post(crate::perf::perf_test_h))
         .route("/api/perf/runs", get(crate::perf::perf_runs_h))
         .route("/api/cache/clear", post(crate::perf::cache_clear_h))

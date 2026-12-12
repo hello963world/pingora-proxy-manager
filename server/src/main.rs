@@ -19,6 +19,7 @@ mod api;
 #[cfg(test)]
 mod fixtures;
 mod auth;
+mod checklists;
 mod cloudflare;
 mod crypto;
 mod ddos;

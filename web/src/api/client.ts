@@ -282,6 +282,149 @@ function normalizeSecurityChecks(raw: unknown): SecurityChecks {
 	};
 }
 
+/* ---------- Checklists (Wave K) ---------- */
+
+/** One checklist category. Domain-scoped categories evaluate against a
+    single proxy-host domain; global ones evaluate the panel itself. */
+export interface ChecklistCategory {
+	id: string;
+	domain_scoped: boolean;
+	item_count: number;
+}
+
+export interface ChecklistItem {
+	id: string;
+	status: SecurityCheckStatus;
+	detail?: string;
+	/** True when the panel can apply the fix itself (apply endpoint). */
+	fixable: boolean;
+	title?: string;
+}
+
+export interface ChecklistEvaluation {
+	category: string;
+	domain: string | null;
+	summary: Record<SecurityCheckStatus, number>;
+	items: ChecklistItem[];
+}
+
+export interface ChecklistApplyResult {
+	id: string;
+	ok: boolean;
+	detail?: string;
+}
+
+/** Checklist payloads are normalized at the client boundary with the
+    same tolerance as the security checks: envelope and status aliases
+    are accepted, a missing summary is recomputed from the items, and
+    unknown statuses surface as information instead of passes. */
+function checklistStatus(v: unknown): SecurityCheckStatus {
+	switch (String(v ?? "").toLowerCase()) {
+		case "pass":
+		case "passed":
+		case "ok":
+		case "success":
+			return "pass";
+		case "warn":
+		case "warning":
+			return "warn";
+		case "fail":
+		case "failed":
+		case "error":
+		case "critical":
+			return "fail";
+		default:
+			return "info";
+	}
+}
+
+function checklistText(o: Record<string, unknown>, keys: string[]): string | undefined {
+	for (const k of keys) {
+		const v = o[k];
+		if (typeof v === "string" && v.trim()) return v;
+	}
+	return undefined;
+}
+
+function checklistList(raw: unknown, keys: string[]): unknown[] {
+	if (Array.isArray(raw)) return raw;
+	const root = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	for (const k of keys) {
+		if (Array.isArray(root[k])) return root[k] as unknown[];
+	}
+	return [];
+}
+
+function normalizeChecklistCategories(raw: unknown): ChecklistCategory[] {
+	const out: ChecklistCategory[] = [];
+	for (const item of checklistList(raw, ["categories", "items", "results"])) {
+		if (!item || typeof item !== "object") continue;
+		const o = item as Record<string, unknown>;
+		const id = checklistText(o, ["id", "key", "name"]);
+		if (!id) continue;
+		const count = o.item_count ?? o.count ?? o.items;
+		out.push({
+			id,
+			domain_scoped: o.domain_scoped === true || o.domainScoped === true || o.scoped === "domain",
+			item_count: typeof count === "number" && Number.isFinite(count) ? count : 0,
+		});
+	}
+	return out;
+}
+
+function normalizeChecklistEvaluation(
+	raw: unknown,
+	category: string,
+	domain: string | null,
+): ChecklistEvaluation {
+	const root = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	const items: ChecklistItem[] = [];
+	for (const [index, item] of checklistList(raw, ["items", "checks", "results"]).entries()) {
+		if (!item || typeof item !== "object") continue;
+		const o = item as Record<string, unknown>;
+		items.push({
+			id: checklistText(o, ["id", "key", "name"]) ?? `item-${index + 1}`,
+			status: checklistStatus(o.status ?? o.state ?? o.result),
+			detail: checklistText(o, ["detail", "details", "message", "description"]),
+			fixable: o.fixable === true || o.can_fix === true || o.fix_available === true,
+			title: checklistText(o, ["title", "label", "name"]),
+		});
+	}
+	const summary: Record<SecurityCheckStatus, number> = { pass: 0, warn: 0, fail: 0, info: 0 };
+	const rawSummary =
+		root.summary && typeof root.summary === "object" ? (root.summary as Record<string, unknown>) : null;
+	if (rawSummary) {
+		for (const s of ["pass", "warn", "fail", "info"] as SecurityCheckStatus[]) {
+			const v = rawSummary[s];
+			summary[s] = typeof v === "number" && Number.isFinite(v) ? v : 0;
+		}
+	} else {
+		for (const item of items) summary[item.status]++;
+	}
+	return {
+		category: checklistText(root, ["category", "id"]) ?? category,
+		domain: checklistText(root, ["domain"]) ?? domain,
+		summary,
+		items,
+	};
+}
+
+function normalizeChecklistApplyResults(raw: unknown): ChecklistApplyResult[] {
+	const out: ChecklistApplyResult[] = [];
+	for (const item of checklistList(raw, ["results", "items"])) {
+		if (!item || typeof item !== "object") continue;
+		const o = item as Record<string, unknown>;
+		const id = checklistText(o, ["id", "key", "name"]);
+		if (!id) continue;
+		out.push({
+			id,
+			ok: o.ok === true || o.success === true || checklistStatus(o.status) === "pass",
+			detail: checklistText(o, ["detail", "details", "message", "error"]),
+		});
+	}
+	return out;
+}
+
 export const api = {
 	setupStatus: () => request<{ setup: boolean }>("/setup"),
 	setup: (body: { name: string; email: string; password: string }) =>
@@ -339,6 +482,27 @@ export const api = {
 	},
 	securityChecks: async (): Promise<SecurityChecks> =>
 		normalizeSecurityChecks(await request<unknown>("/security/checks")),
+	checklists: async (): Promise<ChecklistCategory[]> =>
+		normalizeChecklistCategories(await request<unknown>("/checklists")),
+	checklistEvaluate: async (category: string, domain?: string | null): Promise<ChecklistEvaluation> =>
+		normalizeChecklistEvaluation(
+			await request<unknown>(
+				`/checklists/${encodeURIComponent(category)}${domain ? `?domain=${encodeURIComponent(domain)}` : ""}`,
+			),
+			category,
+			domain ?? null,
+		),
+	checklistApply: async (
+		category: string,
+		domain: string | null,
+		items: string[],
+	): Promise<ChecklistApplyResult[]> =>
+		normalizeChecklistApplyResults(
+			await request<unknown>(`/checklists/${encodeURIComponent(category)}/apply`, {
+				method: "POST",
+				body: JSON.stringify(domain ? { domain, items } : { items }),
+			}),
+		),
 	geoipStatus: () => request<GeoIpStatus>("/geoip/status"),
 	geoipUpdate: () => request<GeoIpStatus>("/geoip/update", { method: "POST" }),
 	ddosStatus: () => request<DdosStatus>("/ddos/status"),

@@ -549,6 +549,7 @@ pub const NAVIGATE_ROUTES: &[&str] = &[
     "/performance",
     "/cloudflare",
     "/geodns",
+    "/checklists",
     "/assistant",
     "/profile",
 ];
@@ -962,6 +963,41 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         true,
     );
+    // Checklists (Wave K): evaluate first, propose fixes, apply only
+    // after the user confirms the pending action.
+    let checklist_categories: Vec<&str> = crate::checklists::CATEGORIES
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    push(
+        "checklists_evaluate",
+        "Evaluate a checklist against live state. Categories: security, performance, ssl, dns, availability, cloudflare and onboarding are per-domain (pass domain); panel, backup and incident are global. Always evaluate first and report pass/warn/fail items before proposing fixes.".into(),
+        obj_schema(
+            json!({
+                "category": { "type": "string", "enum": checklist_categories },
+                "domain": { "type": "string", "description": "Domain for domain-scoped categories" },
+            }),
+            &["category"],
+        ),
+        false,
+    );
+    push(
+        "checklists_apply",
+        "Apply the automated fixes for checklist items (only items the evaluation marked fixable). Requires user confirmation; evaluate first, propose the exact items, and apply only after confirmation.".into(),
+        obj_schema(
+            json!({
+                "category": { "type": "string", "enum": checklist_categories },
+                "domain": { "type": "string", "description": "Domain for domain-scoped categories" },
+                "items": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Checklist item ids to fix, from the evaluation",
+                },
+            }),
+            &["category", "items"],
+        ),
+        true,
+    );
     out
 }
 
@@ -1162,6 +1198,23 @@ fn summarize(tool: &str, args: &Value) -> String {
                 )
             }
         }
+        "checklists_apply" => format!(
+            "Apply {} checklist fix(es) ({}{}): {}",
+            args["items"].as_array().map(|a| a.len()).unwrap_or(0),
+            args["category"].as_str().unwrap_or("?"),
+            args["domain"]
+                .as_str()
+                .map(|d| format!(" for {d}"))
+                .unwrap_or_default(),
+            args["items"]
+                .as_array()
+                .map(|a| a
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "))
+                .unwrap_or_default()
+        ),
         other => format!("Run {other}"),
     }
 }
@@ -1734,6 +1787,50 @@ async fn execute_tool(
             )
         }
         "security_checks" => return crate::api::security_checks::collect(st).await,
+        "checklists_evaluate" => {
+            let category = arg_str(args, "category")?;
+            return crate::checklists::evaluate(
+                st,
+                auth_id,
+                category,
+                args["domain"].as_str(),
+            )
+            .await
+            .map_err(|(_, body)| {
+                body["error"]
+                    .as_str()
+                    .unwrap_or("checklist evaluation failed")
+                    .to_string()
+            });
+        }
+        "checklists_apply" => {
+            let category = arg_str(args, "category")?;
+            let items: Vec<String> = args["items"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if items.is_empty() {
+                return Err("items (array of checklist item ids) is required".into());
+            }
+            return crate::checklists::apply(
+                st,
+                auth_id,
+                category,
+                args["domain"].as_str(),
+                &items,
+            )
+            .await
+            .map_err(|(_, body)| {
+                body["error"]
+                    .as_str()
+                    .unwrap_or("checklist apply failed")
+                    .to_string()
+            });
+        }
         "settings_get" => return settings_public(st),
         "settings_set" => return settings_set(st, auth_id, args),
         "panel_domain_get" => return Ok(crate::panel::panel_domain_status(&st.store)),
@@ -2852,6 +2949,7 @@ mod tests {
             "cloudflare_dns_list",
             "cloudflare_settings_get",
             "navigate",
+            "checklists_evaluate",
         ] {
             assert!(!tool_is_write(read), "{read} must be a read tool");
         }
@@ -2881,6 +2979,7 @@ mod tests {
             "cloudflare_dns_delete",
             "cloudflare_settings_set",
             "cloudflare_purge",
+            "checklists_apply",
         ] {
             assert!(tool_is_write(write), "{write} must be a write tool");
         }
@@ -2899,7 +2998,7 @@ mod tests {
 
     #[test]
     fn navigate_whitelist_matches_panel_routes() {
-        assert_eq!(NAVIGATE_ROUTES.len(), 18);
+        assert_eq!(NAVIGATE_ROUTES.len(), 19);
         for route in NAVIGATE_ROUTES {
             assert_eq!(
                 validated_navigate_route(&json!({ "route": route })).unwrap(),

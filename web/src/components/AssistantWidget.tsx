@@ -699,7 +699,9 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	// Archive page "continue" action + provider edits made there.
 	useEffect(() => {
 		const onOpen = (e: Event) => {
-			const id = (e as CustomEvent<{ conversationId?: number }>).detail?.conversationId;
+			const detail = (e as CustomEvent<{ conversationId?: number; prompt?: string }>).detail;
+			const id = detail?.conversationId;
+			if (detail?.prompt) setComposerValue([{ type: "text", text: detail.prompt }]);
 			if (id) {
 				setConversationId(id);
 				localStorage.setItem(CONVERSATION_KEY, String(id));

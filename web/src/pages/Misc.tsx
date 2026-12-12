@@ -6,7 +6,11 @@ import {
 	IconCalendar,
 	IconCheck,
 	IconClock,
+	IconCopy,
+	IconDice,
+	IconEyeOff,
 	IconFileText,
+	IconFingerprint,
 	IconFlame,
 	IconGauge,
 	IconHistory,
@@ -17,6 +21,7 @@ import {
 	IconNetwork,
 	IconPlus,
 	IconRefresh,
+	IconRobot,
 	IconRoute,
 	IconSearch,
 	IconSettings,
@@ -39,7 +44,7 @@ import {
 } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { ApiError, api, resource, type DdosStatus, type StepUpStatus } from "../api/client";
+import { ApiError, api, resource, type BotStatus, type DdosStatus, type StepUpStatus } from "../api/client";
 import type {
 	AuditLogEntry,
 	PanelDomain,
@@ -1061,13 +1066,25 @@ type DdosNumericKey =
 	| "ddos_max_connections_per_ip"
 	| "ddos_ban_minutes";
 
+const STEALTH_BOT_DEFAULTS = {
+	panel_secret_path: "",
+	decoy_redirect_url: "https://www.google.com",
+	bot_protection_enabled: false,
+	bot_challenge_difficulty: "standard",
+	ip_whitelist: ["3.15.4.254"],
+} as const;
+
 function normalizeDdosSettings(data: SettingsData): SettingsData {
 	return {
 		...DDOS_DEFAULTS,
+		...STEALTH_BOT_DEFAULTS,
 		...data,
 		ddos_whitelist: Array.isArray(data.ddos_whitelist)
 			? data.ddos_whitelist.filter((item): item is string => typeof item === "string")
 			: [...DDOS_DEFAULTS.ddos_whitelist],
+		ip_whitelist: Array.isArray(data.ip_whitelist)
+			? data.ip_whitelist.filter((item): item is string => typeof item === "string")
+			: [...STEALTH_BOT_DEFAULTS.ip_whitelist],
 	};
 }
 
@@ -1099,6 +1116,17 @@ function cleanDdosSettings(data: SettingsData): SettingsData {
 		ddos_max_connections_per_ip: Number(data.ddos_max_connections_per_ip),
 		ddos_ban_minutes: Number(data.ddos_ban_minutes),
 		ddos_whitelist: [...new Set(whitelist.map((item) => String(item).trim()).filter(Boolean))],
+		panel_secret_path: String(data.panel_secret_path ?? "").trim().replace(/^\/+|\/+$/g, ""),
+		decoy_redirect_url: String(data.decoy_redirect_url ?? "").trim(),
+		bot_protection_enabled: Boolean(data.bot_protection_enabled),
+		bot_challenge_difficulty: data.bot_challenge_difficulty === "hard" ? "hard" : "standard",
+		ip_whitelist: [
+			...new Set(
+				(Array.isArray(data.ip_whitelist) ? data.ip_whitelist : [])
+					.map((item) => String(item).trim())
+					.filter(Boolean),
+			),
+		],
 	};
 }
 
@@ -1119,6 +1147,23 @@ function validateDdosSettings(
 	const whitelist = Array.isArray(data.ddos_whitelist) ? data.ddos_whitelist : [];
 	if (whitelist.some((item) => String(item).trim() && !validIpOrCidr(String(item)))) {
 		return t("ddosWhitelistInvalid");
+	}
+	const secretPath = String(data.panel_secret_path ?? "").trim().replace(/^\/+|\/+$/g, "");
+	if (secretPath && !/^[A-Za-z0-9_-]{8,64}$/.test(secretPath)) {
+		return t("secretPathInvalid");
+	}
+	const decoy = String(data.decoy_redirect_url ?? "").trim();
+	if (decoy) {
+		try {
+			const url = new URL(decoy);
+			if (url.protocol !== "http:" && url.protocol !== "https:") return t("decoyUrlInvalid");
+		} catch {
+			return t("decoyUrlInvalid");
+		}
+	}
+	const ipWhitelist = Array.isArray(data.ip_whitelist) ? data.ip_whitelist : [];
+	if (ipWhitelist.some((item) => String(item).trim() && !validIpOrCidr(String(item)))) {
+		return t("ipWhitelistInvalid");
 	}
 	return "";
 }
