@@ -1,0 +1,148 @@
+<h1>مرجع REST API</h1>
+<p>پنل روی پورت ۸۱ یک REST API با فرمت JSON عرضه می‌کند که رابط وب، CLI و سرور MCP هر سه روی آن ساخته شده‌اند. این صفحه قرارداد همین API است: احراز هویت، فرمت خطا و فهرست کامل endpointها.</p>
+
+<h2>احراز هویت</h2>
+<ul>
+<li>همهٔ endpointها به‌جز <code>GET /api/health</code>، <code>GET|POST /api/setup</code> و <code>POST /api/auth/login</code> نیازمند توکن هستند.</li>
+<li>توکن یک JWT با الگوریتم HS256 است که در هدر فرستاده می‌شود: <code>Authorization: Bearer &lt;token&gt;</code></li>
+<li>نقش کاربر در هر درخواست از دیتابیس خوانده می‌شود؛ توکن کاربر غیرفعال یا حذف‌شده بلافاصله از کار می‌افتد.</li>
+<li>endpointهای مدیریتی (کاربران، تنظیمات، دانلود گواهی و همهٔ endpointهای کلودفلر) فقط برای نقش <code>admin</code> هستند. نقش‌های معتبر: <code>admin</code>، <code>user</code>، <code>viewer</code>.</li>
+</ul>
+<h3>فلو ورود و دومرحله‌ای</h3>
+<pre><code>POST /api/auth/login
+{"email": "admin@example.com", "password": "..."}
+
+# پاسخ عادی:
+200 {"token": "&lt;jwt&gt;", "user": {...}}
+
+# اگر TOTP روی حساب فعال باشد:
+200 {"requires_2fa": true, "challenge": "&lt;jwt چالش، ۵ دقیقه اعتبار&gt;"}
+
+POST /api/auth/login/2fa
+{"challenge": "...", "code": "123456"}
+# کد می‌تواند کد TOTP شش‌رقمی یا یکی از کدهای بازیابی باشد؛
+# پاسخ موفق: {"token": "...", "user": {...}}</code></pre>
+<p>خطاهای فلو دومرحله‌ای: <code>401 invalid_code</code>، <code>401 challenge_expired</code>، <code>401 invalid_challenge</code> و بعد از ۵ تلاش ناموفق در ۵ دقیقه <code>429</code>. رمز عبور باید دست‌کم ۹ کاراکتر باشد.</p>
+<h3>راه‌اندازی اولیه</h3>
+<pre><code>GET  /api/setup    → {"setup": true|false}   # آیا ادمین اول ساخته شده است؟
+POST /api/setup    → ساخت ادمین اول {name, email, password}
+                     # اگر قبلاً ساخته شده باشد: 409</code></pre>
+
+<h2>فرمت خطا و قراردادهای عمومی</h2>
+<ul>
+<li>همهٔ خطاها یک شکل دارند: <code>{"error": "&lt;پیام&gt;"}</code> — بدون فیلد اضافه.</li>
+<li>خطای اعتبارسنجی ورودی: <code>400</code>؛ احراز هویت نامعتبر یا منقضی: <code>401</code>؛ نقش ناکافی: <code>403</code>؛ یافت‌نشدن: <code>404</code>؛ تعارض (مثل ایمیل تکراری یا حذف گواهیِ در حال استفاده): <code>409</code>.</li>
+<li>خطاهای API کلودفلر (پاسخ ناموفق خود کلودفلر یا نرسیدن به آن) با <code>502</code> و پیام <code>"cloudflare: &lt;پیام کلودفلر&gt;"</code> برمی‌گردند.</li>
+<li>بدنهٔ درخواست و پاسخ JSON است؛ شناسه‌ها عدد صحیح‌اند و زمان‌ها در بیشتر خروجی‌ها Unix timestamp هستند.</li>
+</ul>
+<pre><code>curl -s https://panel.example.com/api/dashboard \
+  -H "Authorization: Bearer $TOKEN"</code></pre>
+
+<h2>سلامت، داشبورد و سیستم</h2>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/health</code></td><td>وضعیت سرویس، نسخه و وضعیت ماژول ACME (بدون احراز هویت)</td></tr>
+<tr><td><code>GET /api/dashboard</code></td><td>شمارش هاست‌ها/استریم‌ها/گواهی‌ها/کاربران، گواهی‌های نزدیک به انقضا و نسخه</td></tr>
+<tr><td><code>GET /api/system</code></td><td>مصرف لحظه‌ای منابع هاست و کانتینر (CPU، حافظه، دیسک، load، uptime)</td></tr>
+<tr><td><code>GET /api/system/history?minutes=N</code></td><td>تاریخچهٔ نمونه‌برداری هر ۱۰ ثانیه؛ <code>minutes</code> پیش‌فرض ۳۰ و محدود به بازهٔ ۵ تا ۱۴۴۰؛ نمونه‌های قدیمی‌تر تجمیع (میانگین ۶۰ یا ۳۰۰ ثانیه‌ای) می‌شوند و داده بیش از ۴۸ ساعت نگه داشته نمی‌شود</td></tr>
+</tbody>
+</table>
+
+<h2>حساب و پروفایل</h2>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>POST /api/auth/login</code></td><td>ورود با <code>{email, password}</code></td></tr>
+<tr><td><code>POST /api/auth/login/2fa</code></td><td>تکمیل ورود با <code>{challenge, code}</code></td></tr>
+<tr><td><code>GET /api/auth/me</code></td><td>کاربر فعلی، شامل <code>totp_enabled</code> و <code>created_at</code>؛ سکرت TOTP و هش کدهای بازیابی هرگز برنمی‌گردند</td></tr>
+<tr><td><code>PUT /api/auth/profile</code></td><td>تغییر <code>{name, email}</code> خود کاربر؛ ایمیل تکراری: <code>409</code></td></tr>
+<tr><td><code>PUT /api/auth/password</code></td><td>تغییر رمز با <code>{current_password, new_password}</code>؛ رمز فعلی اشتباه: <code>400 current_password_incorrect</code></td></tr>
+<tr><td><code>POST /api/auth/2fa/setup</code></td><td>شروع فعال‌سازی TOTP؛ پاسخ: <code>{secret, otpauth_url, qr_svg}</code>؛ سکرت تا فعال‌سازی نهایی در ورود اثری ندارد؛ اگر TOTP فعال باشد: <code>409</code></td></tr>
+<tr><td><code>POST /api/auth/2fa/enable</code></td><td>فعال‌سازی با <code>{code}</code>؛ پاسخ شامل ۸ کد بازیابی به فرم <code>xxxxx-xxxxx</code> است — تنها باری که متن کامل آن‌ها دیده می‌شود</td></tr>
+<tr><td><code>POST /api/auth/2fa/disable</code></td><td>غیرفعال‌سازی با کد TOTP یا کد بازیابی</td></tr>
+<tr><td><code>POST /api/auth/2fa/recovery/regenerate</code></td><td>ساخت مجموعهٔ تازهٔ کدهای بازیابی (فقط با کد TOTP)</td></tr>
+</tbody>
+</table>
+
+<h2>منابع CRUD</h2>
+<p>شش منبع دقیقاً یک الگو دارند. کاربران با endpointهای جدا (بخش بعد) مدیریت می‌شوند؛ پنج منبع دیگر این الگو را دارند:</p>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/proxy-hosts</code> · <code>POST /api/proxy-hosts</code></td><td>فهرست / ساخت هاست پراکسی</td></tr>
+<tr><td><code>GET|PUT|DELETE /api/proxy-hosts/{id}</code></td><td>خواندن / ویرایش / حذف یک هاست پراکسی</td></tr>
+<tr><td><code>POST /api/proxy-hosts/{id}/toggle</code></td><td>فعال/غیرفعال‌کردن هاست پراکسی</td></tr>
+<tr><td><code>GET /api/proxy-hosts/{id}/logs</code></td><td>لاگ متنی همان هاست</td></tr>
+<tr><td colspan="2">همین چهار شکل برای <code>/api/redirection-hosts</code>، <code>/api/dead-hosts</code>، <code>/api/streams</code> و <code>/api/access-lists</code> هم برقرار است (به‌جز logs که فقط برای هاست پراکسی است)</td></tr>
+</tbody>
+</table>
+<div class="callout"><p>گاردهای مهم سمت سرور: حذف گواهی یا لیست دسترسیِ در حال استفاده با <code>409</code> رد می‌شود؛ مقصدهای فوروارد به‌صورت پیش‌فرض از نظر SSRF بررسی می‌شوند (لوپ‌بک، رنج‌های خصوصی، link-local و آدرس متادیتای کلود رد می‌شوند) مگر این‌که تنظیم <code>allow_private_upstreams</code> فعال باشد؛ رمزهای Basic Auth در لیست‌های دسترسی در خروجی GET به‌صورت <code>********</code> ماسک می‌شوند.</p></div>
+
+<h2>کاربران (فقط ادمین)</h2>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/users</code> · <code>POST /api/users</code></td><td>فهرست / ساخت کاربر؛ نقش پیش‌فرض کاربر تازه <code>user</code> است</td></tr>
+<tr><td><code>GET|PUT|DELETE /api/users/{id}</code></td><td>خواندن / ویرایش / حذف کاربر</td></tr>
+<tr><td><code>POST /api/users/{id}/toggle</code></td><td>فعال/غیرفعال‌کردن کاربر</td></tr>
+</tbody>
+</table>
+
+<h2>گواهی‌ها و اکشن‌ها</h2>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/certificates</code> · <code>POST /api/certificates</code></td><td>فهرست / ساخت گواهی (Let's Encrypt یا آپلود custom با PEM)</td></tr>
+<tr><td><code>GET|PUT|DELETE /api/certificates/{id}</code></td><td>خواندن / ویرایش / حذف گواهی</td></tr>
+<tr><td><code>POST /api/certificates/{id}/toggle</code></td><td>فعال/غیرفعال‌کردن رکورد گواهی</td></tr>
+<tr><td><code>POST /api/certificates/{id}/renew</code></td><td>صف‌کردن تمدید ACME</td></tr>
+<tr><td><code>GET /api/certificates/{id}/acme</code></td><td>آخرین درخواست ACME و وضعیت صف این گواهی</td></tr>
+<tr><td><code>POST /api/certificates/{id}/validate</code></td><td>بازرسی فایل ذخیره‌شده: زنجیره، اعتبار زمانی و تطابق گواهی و کلید</td></tr>
+<tr><td><code>POST /api/certificates/{id}/test-http</code></td><td>پروب HTTP همهٔ دامنه‌های گواهی</td></tr>
+<tr><td><code>GET|POST /api/certificates/{id}/download</code></td><td>دانلود گواهی و کلید خصوصی (فقط ادمین؛ در لاگ حسابرسی ثبت می‌شود)</td></tr>
+</tbody>
+</table>
+
+<h2>لاگ‌ها و حسابرسی</h2>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/request-logs</code></td><td>لاگ درخواست‌های دیتا‌پلین، صفحه‌بندی‌شده؛ پارامترها: <code>page</code>، <code>page_size</code>، <code>host</code>، <code>status</code>، <code>method</code>، <code>q</code>؛ سقف نگهداری ۵۰٬۰۰۰ رکورد تازه‌تر است</td></tr>
+<tr><td><code>GET /api/request-logs/stats</code></td><td>جمع کل، امروز، شمارش کلاس‌های 2xx/3xx/4xx/5xx و میانگین تأخیر (ms)</td></tr>
+<tr><td><code>GET /api/logs?source=global|&lt;id&gt;</code></td><td>لاگ متنی دیتا‌پلین؛ سراسری یا برای یک هاست پراکسی</td></tr>
+<tr><td><code>GET /api/audit-log</code></td><td>رکوردهای حسابرسی <code>{id, user_id, action, resource, resource_id, created_at}</code></td></tr>
+</tbody>
+</table>
+
+<h2>تنظیمات و دامنهٔ پنل (فقط ادمین)</h2>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/settings</code></td><td>سند تنظیمات؛ توکن کلودفلر (<code>cf_api_token</code>) در خروجی حضور ندارد</td></tr>
+<tr><td><code>PUT /api/settings</code></td><td>ذخیرهٔ سند تنظیمات؛ توکن ذخیره‌شدهٔ کلودفلر با این مسیر قابل تغییر نیست و سر جای خودش می‌ماند</td></tr>
+<tr><td><code>GET /api/panel-domain</code></td><td>وضعیت دامنهٔ پنل: <code>{domain, status, proxy_host_id, certificate_id, expires_at, error}</code> با status از میان <code>unset|pending|active|failed</code></td></tr>
+<tr><td><code>PUT /api/panel-domain</code></td><td>تنظیم دامنه با <code>{domain}</code>؛ دامنهٔ نامعتبر (از جمله wildcard و IP): <code>400 invalid_domain</code>؛ دامنه‌ای که روی هاست دیگری استفاده شده: <code>409 domain_in_use</code>؛ هاست موجود به پورت ۸۱ به‌صورت خودکار adopt می‌شود و گواهی ACME صف می‌شود</td></tr>
+<tr><td><code>DELETE /api/panel-domain</code></td><td>حذف دامنهٔ پنل، هاست مدیریت‌شده و گواهی آن</td></tr>
+</tbody>
+</table>
+
+<h2>کلودفلر (فقط ادمین)</h2>
+<p>همهٔ این endpointها به توکن متصل‌شدهٔ کلودفلر نیاز دارند و خطاهای خود کلودفلر را با <code>502</code> پاس می‌دهند.</p>
+<table>
+<thead><tr><th>متد و مسیر</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/cloudflare/status</code></td><td><code>{connected, token_masked, account_email}</code>؛ وضعیت با فراخوانی زندهٔ <code>/user/tokens/verify</code> کلودفلر سنجیده می‌شود</td></tr>
+<tr><td><code>PUT /api/cloudflare/token</code></td><td>اتصال توکن با <code>{token}</code>؛ پیش از ذخیره راستی‌آزمایی می‌شود و توکن ردشده <code>400 invalid_token</code> می‌گیرد</td></tr>
+<tr><td><code>DELETE /api/cloudflare/token</code></td><td>قطع اتصال و حذف توکن</td></tr>
+<tr><td><code>GET /api/cloudflare/zones</code></td><td>زون‌های حساب: <code>{id, name, status, plan}</code></td></tr>
+<tr><td><code>GET /api/cloudflare/zones/{zid}/dns</code> · <code>POST</code> همان</td><td>فهرست / ساخت رکورد DNS؛ شکل رکورد: <code>{id, type, name, content, ttl, proxied, priority}</code>؛ تایپ‌های مجاز: A، AAAA، CNAME، MX، TXT، SRV، CAA، NS، PTR</td></tr>
+<tr><td><code>PUT|DELETE /api/cloudflare/zones/{zid}/dns/{rid}</code></td><td>ویرایش / حذف رکورد DNS</td></tr>
+<tr><td><code>GET /api/cloudflare/zones/{zid}/settings</code></td><td>۱۷ تنظیم منتخب زون؛ مقادیر on/off به بولی نرمال می‌شوند و کلیدهایی که پلن زون ندارد در خروجی نیستند</td></tr>
+<tr><td><code>PATCH /api/cloudflare/zones/{zid}/settings/{key}</code></td><td>تغییر یک تنظیم با <code>{value}</code>؛ کلید خارج از فهرست منتخب رد می‌شود</td></tr>
+<tr><td><code>POST /api/cloudflare/zones/{zid}/purge</code></td><td>پاک‌سازی کش با <code>{everything: true}</code> یا <code>{files: [url, ...]}</code></td></tr>
+<tr><td><code>GET|PATCH /api/cloudflare/zones/{zid}/cache-settings</code></td><td>خواندن/تغییر <code>{tiered_cache, cache_reserve}</code>؛ در پلن‌های فاقد قابلیت مقدارها null است</td></tr>
+</tbody>
+</table>
+<p>کلیدهای منتخب تنظیمات زون: <code>ssl</code>، <code>always_use_https</code>، <code>automatic_https_rewrites</code>، <code>min_tls_version</code>، <code>tls_1_3</code>، <code>opportunistic_encryption</code>، <code>security_level</code>، <code>challenge_ttl</code>، <code>browser_check</code>، <code>hotlink_protection</code>، <code>cache_level</code>، <code>browser_cache_ttl</code>، <code>development_mode</code>، <code>always_online</code>، <code>websockets</code>، <code>http3</code>، <code>rocket_loader</code>.</p>
+<div class="callout"><p>همهٔ عملیات تغییر‌دهنده در لاگ حسابرسی ثبت می‌شوند؛ اکشن‌های کلودفلر با resource برابر <code>cloudflare</code> و نام‌هایی مثل <code>cloudflare_dns_create</code> و <code>cloudflare_purge</code> ثبت می‌شوند.</p></div>

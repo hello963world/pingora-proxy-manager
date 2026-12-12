@@ -1,0 +1,203 @@
+<h1>راهنمای کامل CLI — دستور <code>ppm</code></h1>
+<p>کلاینت خط فرمان Pingora Proxy Manager یک باینری واحد Rust به نام <code>ppm</code> است که روی همان REST API پنل کار می‌کند. هر کاری که از رابط وب انجام می‌شود — مدیریت هاست‌ها، گواهی‌ها، کاربران، تنظیمات، لاگ‌ها و کلودفلر — از CLI هم قابل انجام است و خروجی آن برای استفادهٔ تعاملی (جدول خوانا) و اسکریپتی (<code>--json</code>) هر دو طراحی شده است.</p>
+
+<h2>ساخت و نصب</h2>
+<p>سورس CLI در پوشهٔ <code>cli/</code> مخزن است و وابستگی زمان اجرا ندارد؛ خروجی یک باینری مستقل است:</p>
+<pre><code>cd cli
+cargo build --release
+# باینری در مسیر زیر ساخته می‌شود:
+# cli/target/release/ppm
+
+# نصب روی سیستم (اختیاری):
+sudo install -m 0755 target/release/ppm /usr/local/bin/ppm</code></pre>
+<pre><code>$ ppm --version
+ppm 0.1.0</code></pre>
+
+<h2>پیکربندی و اولویت‌ها</h2>
+<p>آدرس پنل و توکن نشست در فایل کانفیگ ذخیره می‌شود:</p>
+<table>
+<thead><tr><th>قلم</th><th>مقدار</th></tr></thead>
+<tbody>
+<tr><td>مسیر فایل کانفیگ</td><td><code>$XDG_CONFIG_HOME/ppm/config.json</code> و در نبود آن <code>~/.config/ppm/config.json</code></td></tr>
+<tr><td>محتوای فایل</td><td>JSON با دو کلید <code>url</code> و <code>token</code></td></tr>
+<tr><td>مجوز دسترسی</td><td>پوشه با مجوز <code>0700</code> و فایل با مجوز <code>0600</code> ساخته می‌شود؛ توکن فقط برای کاربر شما خواناست</td></tr>
+<tr><td>آدرس پیش‌فرض</td><td><code>http://127.0.0.1:81</code></td></tr>
+</tbody>
+</table>
+<p>اولویت مقادیر، از بالا به پایین:</p>
+<table>
+<thead><tr><th>منبع</th><th>آدرس پنل</th><th>توکن</th></tr></thead>
+<tbody>
+<tr><td>۱ — فلگ</td><td><code>--url</code> (فلگ سراسری، در هر سطحی از دستور قابل استفاده است)</td><td>—</td></tr>
+<tr><td>۲ — متغیر محیطی</td><td><code>PPM_URL</code></td><td><code>PPM_TOKEN</code></td></tr>
+<tr><td>۳ — فایل کانفیگ</td><td>کلید <code>url</code></td><td>کلید <code>token</code></td></tr>
+</tbody>
+</table>
+<p>برای دستورات کلودفلر، متغیر محیطی <code>PPM_CF_ZONE</code> شناسهٔ زون پیش‌فرض را می‌دهد و فلگ <code>--zone</code> روی آن اولویت دارد.</p>
+<div class="callout"><p>برای اسکریپت و CI، الگوی پیشنهادی این است: <code>PPM_URL</code> و <code>PPM_TOKEN</code> را در محیط ست کنید و اصلاً فایل کانفیگ نسازید. توکن همان JWT نشست پنل است و با همان سطح دسترسی کاربر صادرکننده کار می‌کند.</p></div>
+
+<h2>ورود، خروج و احراز هویت دومرحله‌ای</h2>
+<pre><code># ورود — رمز عبور اگر با فلگ داده نشود، به‌صورت تعاملی پرسیده می‌شود
+ppm login --url https://panel.example.com --email admin@example.com
+# یا:
+ppm login --email admin@example.com --password '...'
+
+ppm whoami     # نمایش حساب فعلی (GET /api/auth/me)
+ppm logout     # حذف توکن ذخیره‌شده (آدرس پنل در کانفیگ می‌ماند)</code></pre>
+<p>اگر روی حساب، احراز هویت دومرحله‌ای (TOTP) فعال باشد، پاسخ لاگین به‌جای توکن یک چالش برمی‌گرداند؛ CLI به‌صورت خودکار کد را می‌پرسد و فلو را با <code>POST /api/auth/login/2fa</code> کامل می‌کند:</p>
+<pre><code>$ ppm login --email admin@example.com
+Password: ********
+2FA code: 123456
+# توکن نهایی در فایل کانفیگ ذخیره می‌شود</code></pre>
+<p>تغییر رمز عبور هم تعاملی است — رمز فعلی و رمز جدید پرسیده می‌شوند:</p>
+<pre><code>ppm profile password</code></pre>
+
+<h2>خروجی و کدهای خروج</h2>
+<ul>
+<li>حالت پیش‌فرض: خروجی انسانی — جدول با عرض ثابت برای لیست‌ها و نمای کلید/مقدار برای جزئیات.</li>
+<li>فلگ سراسری <code>--json</code>: پاسخ خام API به‌صورت JSON قالب‌بندی‌شده چاپ می‌شود؛ برای اسکریپت و پایپ‌کردن به ابزارهایی مثل <code>jq</code>.</li>
+<li>خطاها روی <code>stderr</code> با قالب <code>error: &lt;پیام سرور&gt; (HTTP &lt;کد&gt;)</code> چاپ می‌شوند؛ متن پیام همان <code>{"error": "..."}</code> سرور است.</li>
+</ul>
+<table>
+<thead><tr><th>کد خروج</th><th>معنا</th></tr></thead>
+<tbody>
+<tr><td><code>0</code></td><td>موفقیت (اجرای بدون دستور، راهنمای اصلی را چاپ می‌کند و همین کد را برمی‌گرداند)</td></tr>
+<tr><td><code>1</code></td><td>خطای اجرا: خطای API، نرسیدن به سرور، ورودی نامعتبر</td></tr>
+<tr><td><code>2</code></td><td>خطای کاربرد: دستور ناشناخته یا آرگومان اشتباه/ناقص</td></tr>
+</tbody>
+</table>
+<pre><code>ppm --json proxy-hosts list | jq '.[].domain_names'</code></pre>
+
+<h2>دستورات هسته</h2>
+<table>
+<thead><tr><th>دستور</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm dashboard</code></td><td>خلاصهٔ داشبورد: شمارش منابع، گواهی‌های نزدیک به انقضا و نسخهٔ سرور</td></tr>
+<tr><td><code>ppm system</code></td><td>مصرف لحظه‌ای منابع هاست و کانتینر</td></tr>
+<tr><td><code>ppm system history [--minutes N]</code></td><td>تاریخچهٔ نمونه‌برداری منابع؛ بازهٔ مجاز ۵ تا ۱۴۴۰ دقیقه، پیش‌فرض ۳۰؛ شامل نرخ ورودی/خروجی شبکه</td></tr>
+<tr><td><code>ppm settings get</code></td><td>چاپ سند کامل تنظیمات پنل</td></tr>
+<tr><td><code>ppm settings set &lt;KEY&gt; &lt;JSON&gt;</code></td><td>تغییر یک کلید و ذخیرهٔ کل سند؛ مقدار به‌صورت JSON خوانده می‌شود و کلمهٔ ساده به‌عنوان رشته ذخیره می‌شود</td></tr>
+<tr><td><code>ppm panel-domain get</code></td><td>وضعیت دامنهٔ خود پنل و پیشرفت صدور گواهی آن</td></tr>
+<tr><td><code>ppm panel-domain set &lt;DOMAIN&gt;</code></td><td>تنظیم یا جایگزینی دامنهٔ پنل</td></tr>
+<tr><td><code>ppm panel-domain remove</code></td><td>حذف دامنهٔ پنل و هاست/گواهی مدیریت‌شدهٔ آن</td></tr>
+<tr><td><code>ppm profile</code></td><td>نمایش پروفایل حساب فعلی</td></tr>
+<tr><td><code>ppm profile password</code></td><td>تغییر رمز عبور (تعاملی)</td></tr>
+<tr><td><code>ppm version</code></td><td>نسخهٔ CLI و نسخه و وضعیت سرور از <code>/api/health</code>؛ اگر سرور در دسترس نباشد کد خروج ۱ برمی‌گردد</td></tr>
+</tbody>
+</table>
+<pre><code>$ ppm version
+ppm 0.1.0
+server 0.1.0 (ok)
+
+$ ppm settings set default_locale '"fa"'
+$ ppm panel-domain set panel.example.com</code></pre>
+
+<h2>منابع — الگوی یکدست CRUD</h2>
+<p>شش منبع پنل دقیقاً با یک الگو کار می‌کنند: <code>proxy-hosts</code>، <code>redirection-hosts</code>، <code>dead-hosts</code>، <code>streams</code>، <code>access-lists</code> و <code>users</code>. هر منبع این زیردستورها را دارد:</p>
+<table>
+<thead><tr><th>زیردستور</th><th>معادل API</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>list</code></td><td><code>GET /api/&lt;resource&gt;</code></td><td>جدول همهٔ رکوردها</td></tr>
+<tr><td><code>get &lt;ID&gt;</code></td><td><code>GET /api/&lt;resource&gt;/&lt;id&gt;</code></td><td>نمای جزئیات یک رکورد</td></tr>
+<tr><td><code>create</code></td><td><code>POST /api/&lt;resource&gt;</code></td><td>ساخت رکورد تازه</td></tr>
+<tr><td><code>update &lt;ID&gt;</code></td><td><code>PUT /api/&lt;resource&gt;/&lt;id&gt;</code></td><td>ویرایش؛ سند کامل ذخیره می‌شود</td></tr>
+<tr><td><code>delete &lt;ID&gt;</code></td><td><code>DELETE /api/&lt;resource&gt;/&lt;id&gt;</code></td><td>حذف رکورد</td></tr>
+<tr><td><code>toggle &lt;ID&gt;</code></td><td><code>POST /api/&lt;resource&gt;/&lt;id&gt;/toggle</code></td><td>فعال/غیرفعال‌کردن — برای همهٔ منابع جز <code>access-lists</code> در CLI عرضه شده است</td></tr>
+</tbody>
+</table>
+<p>در <code>create</code> و <code>update</code> دو راه برای دادن فیلدها هست که با هم ترکیب می‌شوند:</p>
+<ul>
+<li><strong>فلگ‌های فیلدی</strong> — برای فیلدهای رایج هر منبع (جدول‌های زیر).</li>
+<li><strong><code>--data '&lt;JSON&gt;'</code></strong> — یک آبجکت JSON که روی مقادیر فلگ‌ها ادغام می‌شود و در تعارض، مقدار <code>--data</code> برنده است. فیلدهای بدون فلگ (مثل <code>locations</code> در هاست پراکسی یا آیتم‌های احراز هویت در لیست دسترسی) فقط از این راه قابل تنظیم‌اند.</li>
+</ul>
+<p>فیلدهای بولی هر کدام دو فلگ دارند: <code>--ssl-forced</code> برای ست‌کردن و <code>--no-ssl-forced</code> برای حذف‌کردن؛ در <code>update</code> اگر هیچ‌کدام داده نشود، مقدار ذخیره‌شده دست نمی‌خورد.</p>
+
+<h3>فلگ‌های فیلدی هر منبع</h3>
+<table>
+<thead><tr><th>منبع</th><th>فلگ‌ها</th></tr></thead>
+<tbody>
+<tr><td><code>proxy-hosts</code></td><td><code>--domain</code> (تکرارپذیر)، <code>--scheme http|https</code>، <code>--host</code>، <code>--port</code>، <code>--certificate-id</code>، <code>--access-list-id</code>، <code>--ssl-forced</code>، <code>--http2</code>، <code>--hsts</code>، <code>--block-exploits</code>، <code>--websocket</code> (+ جفت <code>--no-*</code> برای هر بولی)</td></tr>
+<tr><td><code>redirection-hosts</code></td><td><code>--domain</code> (تکرارپذیر)، <code>--scheme</code>، <code>--target</code> (دامنهٔ مقصد)، <code>--http-code 301|302|307|308</code>، <code>--certificate-id</code>، <code>--preserve-path</code>، <code>--ssl-forced</code></td></tr>
+<tr><td><code>dead-hosts</code></td><td><code>--domain</code> (تکرارپذیر)، <code>--certificate-id</code>، <code>--ssl-forced</code></td></tr>
+<tr><td><code>streams</code></td><td><code>--listen-port</code>، <code>--protocol tcp</code>، <code>--host</code>، <code>--port</code>، <code>--certificate-id</code>، <code>--ssl</code> (ختم TLS روی پورت ورودی)</td></tr>
+<tr><td><code>access-lists</code></td><td><code>--name</code>، <code>--satisfy-any</code>، <code>--pass-auth</code>؛ قانون‌های کلاینت و آیتم‌های Basic Auth با <code>--data</code></td></tr>
+<tr><td><code>users</code></td><td><code>--name</code>، <code>--email</code>، <code>--password</code> (در ساخت اجباری، در ویرایش یعنی رمز تازه)، <code>--roles</code> — نقش‌های <code>admin</code>، <code>user</code>، <code>viewer</code>؛ تکرارپذیر یا جداشده با ویرگول</td></tr>
+</tbody>
+</table>
+<pre><code># ساخت هاست پراکسی
+ppm proxy-hosts create --domain shop.example.com --scheme http \
+  --host 127.0.0.1 --port 8080 --ssl-forced --websocket
+
+# فیلد پیشرفته با --data (مسیرهای مجزا / locations)
+ppm proxy-hosts create --domain app.example.com --host 127.0.0.1 --port 9000 \
+  --data '{"locations":[{"path":"/api","forward_scheme":"http","forward_host":"127.0.0.1","forward_port":9001}]}'
+
+# ویرایش جزئی و فعال/غیرفعال
+ppm proxy-hosts update 4 --port 8081
+ppm proxy-hosts toggle 4
+ppm streams create --listen-port 3306 --protocol tcp --host 10.0.0.5 --port 3306
+ppm users create --name "Ops" --email ops@example.com --password '...' --roles user,viewer</code></pre>
+<div class="callout"><p>در <code>streams</code> فقط پروتکل <code>tcp</code> پشتیبانی می‌شود؛ دیتا‌پلین برای UDP و ختم TLS روی استریم‌ها خطای صریح برمی‌گرداند و این محدودیت در خود فلگ <code>--protocol</code> هم مستند شده است.</p></div>
+
+<h2>گواهی‌ها</h2>
+<p>گواهی‌ها علاوه بر الگوی CRUD، اکشن‌های اختصاصی دارند:</p>
+<table>
+<thead><tr><th>دستور</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm certificates list / get &lt;ID&gt;</code></td><td>فهرست و جزئیات گواهی‌ها</td></tr>
+<tr><td><code>ppm certificates create</code></td><td>ساخت گواهی؛ <code>--provider letsencrypt|custom</code>، <code>--domain</code> تکرارپذیر، برای custom: <code>--cert-file</code> و <code>--key-file</code> (فایل PEM)؛ اگر <code>--cert-file</code> داده شود provider پیش‌فرض custom و در غیر این صورت letsencrypt است؛ <code>--auto-renew</code> برای تمدید خودکار ACME</td></tr>
+<tr><td><code>ppm certificates update &lt;ID&gt;</code></td><td>ویرایش؛ فایل‌های PEM داده‌نشده، مقادیر ذخیره‌شده را نگه می‌دارند</td></tr>
+<tr><td><code>ppm certificates renew &lt;ID&gt;</code></td><td>صف‌کردن تمدید ACME (فقط letsencrypt)</td></tr>
+<tr><td><code>ppm certificates validate &lt;ID&gt;</code></td><td>بازرسی فایل گواهی ذخیره‌شده: زنجیره، بازهٔ اعتبار و تطابق کلید</td></tr>
+<tr><td><code>ppm certificates test-http &lt;ID&gt;</code></td><td>پروب HTTP سادهٔ همهٔ دامنه‌های گواهی و گزارش دسترس‌پذیری</td></tr>
+<tr><td><code>ppm certificates acme &lt;ID&gt;</code></td><td>آخرین درخواست ACME و وضعیت صف آن گواهی</td></tr>
+<tr><td><code>ppm certificates download &lt;ID&gt; [--out FILE]</code></td><td>دانلود گواهی و کلید خصوصی (فقط ادمین، در لاگ حسابرسی ثبت می‌شود)؛ بدون <code>--out</code> روی خروجی استاندارد چاپ می‌شود و با <code>--out</code> گواهی در FILE و کلید در <code>FILE.key</code> نوشته می‌شود</td></tr>
+<tr><td><code>ppm certificates delete &lt;ID&gt;</code></td><td>حذف گواهی؛ اگر گواهی در هاستی استفاده شده باشد سرور خطای 409 برمی‌گرداند</td></tr>
+</tbody>
+</table>
+<pre><code>ppm certificates create --domain example.com --domain www.example.com --auto-renew
+ppm certificates create --provider custom --domain internal.example.com \
+  --cert-file ./fullchain.pem --key-file ./privkey.pem
+ppm certificates renew 3
+ppm certificates download 3 --out ./example.pem</code></pre>
+
+<h2>لاگ‌ها و حسابرسی</h2>
+<table>
+<thead><tr><th>دستور</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm logs requests</code></td><td>جستجو در لاگ درخواست‌ها؛ فلگ‌ها: <code>--page</code> (پیش‌فرض ۱)، <code>--page-size</code> (پیش‌فرض ۲۰، حداکثر ۲۰۰)، <code>--host</code> (تطابق دقیق)، <code>--status</code> (کد دقیق مثل 200 یا کلاس مثل 4xx)، <code>--method</code>، <code>--q</code> (متن آزاد روی مسیر و هاست)</td></tr>
+<tr><td><code>ppm logs stats</code></td><td>جمع‌بندی لاگ درخواست‌ها: کل، امروز، شمارش به تفکیک کلاس وضعیت و میانگین تأخیر</td></tr>
+<tr><td><code>ppm logs text</code></td><td>لاگ متنی دیتا‌پلین؛ <code>--source global</code> (پیش‌فرض) یا شناسهٔ یک هاست پراکسی، <code>--limit</code> (پیش‌فرض ۳۰۰، حداکثر ۱۰۰۰ خط)</td></tr>
+<tr><td><code>ppm audit-log list</code></td><td>لاگ حسابرسی، تازه‌ترین اول؛ <code>--page</code> (۲۵ رکورد در صفحه) یا <code>--limit</code> برای گرفتن حداکثر N رکورد در یک خروجی</td></tr>
+</tbody>
+</table>
+<pre><code>ppm logs requests --status 5xx --page-size 50
+ppm logs text --source 4 --limit 100
+ppm audit-log list --limit 10</code></pre>
+
+<h2>کلودفلر</h2>
+<p>گروه <code>ppm cloudflare</code> روی API کلودفلرِ متصل به پنل کار می‌کند (فقط ادمین). فلگ <code>--zone</code> در همهٔ دستورات زون‌دار هست و از <code>PPM_CF_ZONE</code> هم خوانده می‌شود.</p>
+<table>
+<thead><tr><th>دستور</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm cloudflare status</code></td><td>وضعیت اتصال: متصل هست یا نه، توکن ماسک‌شده (فقط ۴ کاراکتر آخر) و ایمیل حساب</td></tr>
+<tr><td><code>ppm cloudflare connect [--token T]</code></td><td>اتصال توکن API؛ توکن پیش از ذخیره به‌صورت زنده نزد کلودفلر راستی‌آزمایی می‌شود و توکن نامعتبر با خطای <code>invalid_token</code> رد می‌شود؛ بدون فلگ، توکن پرسیده می‌شود</td></tr>
+<tr><td><code>ppm cloudflare disconnect</code></td><td>حذف توکن ذخیره‌شده و قطع اتصال</td></tr>
+<tr><td><code>ppm cloudflare zones</code></td><td>فهرست زون‌های حساب با وضعیت و پلن</td></tr>
+<tr><td><code>ppm cloudflare dns list --zone Z</code></td><td>فهرست رکوردهای DNS زون</td></tr>
+<tr><td><code>ppm cloudflare dns create --zone Z --type T --name N --content C [--ttl S] [--proxied] [--priority N]</code></td><td>ساخت رکورد؛ تایپ‌های مجاز: A، AAAA، CNAME، MX، TXT، SRV، CAA، NS، PTR؛ مقدار TTL برابر ۱ یعنی خودکار</td></tr>
+<tr><td><code>ppm cloudflare dns update --zone Z &lt;RECORD_ID&gt; [همان فلگ‌ها]</code></td><td>ویرایش رکورد؛ فقط فیلدهای داده‌شده عوض می‌شوند؛ <code>--no-proxied</code> برای خاموش‌کردن پراکسی کلودفلر</td></tr>
+<tr><td><code>ppm cloudflare dns delete --zone Z &lt;RECORD_ID&gt;</code></td><td>حذف رکورد</td></tr>
+<tr><td><code>ppm cloudflare settings get --zone Z</code></td><td>نمایش تنظیمات منتخب زون (SSL/TLS، امنیت، سرعت و کش)</td></tr>
+<tr><td><code>ppm cloudflare settings set --zone Z &lt;KEY&gt; &lt;VALUE&gt;</code></td><td>تغییر یک تنظیم؛ مقدار <code>true/false</code> به بولی، عدد صحیح به عدد و بقیه به رشته تبدیل می‌شود</td></tr>
+<tr><td><code>ppm cloudflare purge --zone Z (--all | --url U [--url U...])</code></td><td>پاک‌سازی کش زون: همه‌چیز یا فهرستی از URLها</td></tr>
+<tr><td><code>ppm cloudflare cache get --zone Z</code></td><td>نمایش Tiered Cache و Cache Reserve (مقدار خالی یعنی پلن زون آن قابلیت را ندارد)</td></tr>
+<tr><td><code>ppm cloudflare cache set --zone Z [--tiered on|off] [--reserve on|off]</code></td><td>تغییر تنظیمات کش پیشرفته</td></tr>
+</tbody>
+</table>
+<pre><code>export PPM_CF_ZONE=&lt;zone-id&gt;
+ppm cloudflare zones
+ppm cloudflare dns create --type A --name www.example.com --content 203.0.113.10 --proxied
+ppm cloudflare settings set always_use_https true
+ppm cloudflare purge --all</code></pre>
+<div class="callout"><p>توکن کلودفلر هرگز در هیچ خروجی CLI یا API به‌صورت کامل برنمی‌گردد؛ فقط فرم ماسک‌شده در <code>status</code> دیده می‌شود و در پاسخ <code>GET /api/settings</code> هم اصلاً حضور ندارد.</p></div>

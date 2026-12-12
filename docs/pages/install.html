@@ -1,0 +1,87 @@
+<h1>نصب و اجرا</h1>
+<p class="lede">سرویس به‌صورت یک ایمیج داکر منتشر می‌شود: یک باینری Rust که هم دیتا‌پلین Pingora ‏(پورت‌های ۸۰ و ۴۴۳) و هم API و پنل مدیریت ‏(پورت ۸۱) را در خود دارد. در ایمیج هیچ مرحلهٔ Node.js وجود ندارد — فرانت‌اند از قبل بیلد شده و داخل ایمیج قرار می‌گیرد.</p>
+
+<h2>پیش‌نیازها</h2>
+<ul>
+  <li>Docker و Docker Compose روی میزبان</li>
+  <li>برای بیلد از سورس: Node.js ‏(فقط برای بیلد فرانت‌اند) و تول‌چین Rust — خود ایمیج بیلد را انجام می‌دهد</li>
+  <li>پورت‌های ۸۰ و ۴۴۳ آزاد روی میزبان؛ پورت ۸۰ برای چالش HTTP-01 صدور گواهی هم لازم است</li>
+</ul>
+
+<h2>بیلد ایمیج</h2>
+<pre><code># 1. Build the frontend locally (produces web/dist)
+cd web
+npm ci
+npm run build
+cd ..
+
+# 2. Build the image (Rust stage + runtime stage with the prebuilt dist)
+docker build -t pingora-proxy-manager:0.1.0 .</code></pre>
+
+<h2>آماده‌سازی پوشه‌های وضعیت</h2>
+<p>کانتینر با uid ‏۱۰۰۰۱ اجرا می‌شود؛ پوشه‌های bind-mount باید برای همین uid قابل نوشتن باشند (یک بار):</p>
+<pre><code>mkdir -p data letsencrypt
+sudo chown 10001:10001 data letsencrypt</code></pre>
+<div class="callout callout-warn">
+  <p class="callout-title">اگر chown ممکن نیست</p>
+  <p>در فایل Compose خط <code>user: "0:0"</code> را از کامنت درآورید تا کانتینر با root اجرا شود. این فقط یک fallback است؛ حالت پیش‌فرض (uid ‏۱۰۰۰۱) امن‌تر است.</p>
+</div>
+
+<h2>اجرا با Docker Compose</h2>
+<pre><code>services:
+  app:
+    image: 'pingora-proxy-manager:0.1.0'
+    restart: unless-stopped
+    ports:
+      - '80:80'            # Public HTTP
+      - '443:443'          # Public HTTPS
+      - '127.0.0.1:81:81'  # Admin panel (local only by default)
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt
+    logging:
+      options:
+        max-size: '10m'
+        max-file: '3'</code></pre>
+<pre><code>docker compose up -d</code></pre>
+
+<h2>پورت‌ها</h2>
+<table>
+  <thead><tr><th>پورت</th><th>نقش</th><th>دسترسی پیش‌فرض</th></tr></thead>
+  <tbody>
+    <tr><td>80</td><td>HTTP عمومی — چالش ACME ‏(HTTP-01) و ریدایرکت به HTTPS</td><td>عمومی</td></tr>
+    <tr><td>443</td><td>HTTPS عمومی — دیتا‌پلین Pingora با انتخاب گواهی per-SNI</td><td>عمومی</td></tr>
+    <tr><td>81</td><td>پنل مدیریت و API کنترل‌پلین</td><td>فقط <code>127.0.0.1</code></td></tr>
+  </tbody>
+</table>
+<div class="callout callout-danger">
+  <p class="callout-title">پورت ۸۱ را عمومی نکنید</p>
+  <p>پنل مدیریت به‌صورت پیش‌فرض فقط روی لوکال‌هاست bind می‌شود. برای دسترسی از راه دور از تونل SSH یا VPN استفاده کنید، یا برای پنل یک دامنهٔ عمومی با گواهی معتبر از قابلیت <a href="#/panel-domain">دامنهٔ پنل</a> بسازید — هرگز پورت ۸۱ را مستقیم روی اینترنت باز نکنید.</p>
+</div>
+<pre><code># SSH tunnel to the panel
+ssh -L 81:127.0.0.1:81 &lt;server&gt;
+# then open http://127.0.0.1:81</code></pre>
+
+<h2>متغیرهای محیطی</h2>
+<table>
+  <thead><tr><th>متغیر</th><th>پیش‌فرض</th><th>توضیح</th></tr></thead>
+  <tbody>
+    <tr><td><code>PPM_DATA_DIR</code></td><td><code>/data</code></td><td>پوشهٔ وضعیت: دیتابیس SQLite، گواهی‌ها، اسنپ‌شات مسیرها و اکانت ACME</td></tr>
+    <tr><td><code>PPM_ADMIN_ADDR</code></td><td><code>0.0.0.0:81</code></td><td>آدرس گوش‌دادن API و پنل داخل کانتینر</td></tr>
+    <tr><td><code>PPM_HTTP_ADDR</code></td><td><code>0.0.0.0:80</code></td><td>آدرس گوش‌دادن HTTP دیتا‌پلین</td></tr>
+    <tr><td><code>PPM_HTTPS_ADDR</code></td><td><code>0.0.0.0:443</code></td><td>آدرس گوش‌دادن HTTPS دیتا‌پلین</td></tr>
+    <tr><td><code>PPM_WEB_DIR</code></td><td><code>/app/frontend</code></td><td>مسیر فایل‌های بیلدشدهٔ پنل داخل ایمیج</td></tr>
+    <tr><td><code>PPM_ACME_EMAIL</code></td><td>—</td><td>ایمیل تماس اکانت ACME؛ بدون آن ماژول ACME غیرفعال می‌ماند و وضعیت «پیکربندی‌نشده» گزارش می‌شود</td></tr>
+    <tr><td><code>PPM_ACME_STAGING</code></td><td>—</td><td>با مقدار <code>1</code> دایرکتوری Staging ‏Let's Encrypt استفاده می‌شود (برای تست)</td></tr>
+    <tr><td><code>PPM_ACME_DIRECTORY</code></td><td>—</td><td>نشانی دایرکتوری ACME سفارشی؛ بر Staging اولویت دارد</td></tr>
+    <tr><td><code>PPM_ACME_ROOT_CA</code></td><td>—</td><td>CA ریشهٔ سفارشی برای محیط‌های تست ACME مثل Pebble</td></tr>
+    <tr><td><code>PPM_DISABLE_IPV6</code></td><td>—</td><td>روی میزبان‌های بدون IPv6 رفتار listen دیتا‌پلین را محدود می‌کند</td></tr>
+  </tbody>
+</table>
+
+<h2>بررسی سلامت</h2>
+<pre><code>curl -fsS http://127.0.0.1:81/api/health</code></pre>
+<p>پاسخ سالم یعنی باینری بالا آمده و API پاسخ می‌دهد. قدم بعدی <a href="#/first-setup">راه‌اندازی اولیه</a> و ساخت اولین مدیر است.</p>
+
+<h2>وضعیت روی دیسک</h2>
+<p>همهٔ وضعیت در یک والیوم <code>/data</code> زندگی می‌کند: <code>database.sqlite</code> ‏(همهٔ موجودیت‌های پنل)، پوشهٔ <code>certs/</code> ‏(گواهی‌ها و کلیدها)، اسنپ‌شات مسیرها و پوشهٔ <code>acme/</code> ‏(اعتبار اکانت ACME با دسترسی فایل ۰۶۰۰). برای بکاپ و جابه‌جایی همین یک پوشه کافی است؛ جزئیات در <a href="#/deploy-ops">استقرار و بکاپ</a>.</p>

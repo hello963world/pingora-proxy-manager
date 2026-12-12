@@ -1,0 +1,101 @@
+<h1>نمای کلی</h1>
+<p class="lede">Pingora Proxy Manager یک پلتفرم مدیریت ریورس‌پروکسی است که روی <a href="https://github.com/cloudflare/pingora">Pingora</a>، فریم‌ورک Rust کلودفلر برای سرویس‌های شبکهٔ برنامه‌پذیر، ساخته شده است. از یک پنل مدیریت واحد، دامنه‌ها را به سرویس‌هایتان مسیریابی می‌کنید، TLS را خاتمه می‌دهید و گواهی‌ها را مدیریت می‌کنید — بدون نوشتن حتی یک فایل کانفیگ با دست.</p>
+
+<p>دیتا‌پلین کاملاً Pingora است: مسیرها و گواهی‌ها در حافظه نگه داشته می‌شوند و به‌صورت اتمیک تعویض می‌شوند؛ بنابراین هر تغییری در پنل بلافاصله اعمال می‌شود، بدون ری‌استارت و بدون قطع‌شدن حتی یک اتصال باز.</p>
+
+<h2>قابلیت‌ها</h2>
+<div class="cards">
+  <div class="feature-card">
+    <h3>مسیریابی پویا</h3>
+    <p>هاست‌های پروکسی، ریدایرکت، ۴۰۴ و استریم از پنل مدیریت می‌شوند و به‌صورت اتمیک روی دیتا‌پلین Pingora اعمال می‌شوند.</p>
+  </div>
+  <div class="feature-card">
+    <h3>ACME داخلی</h3>
+    <p>گواهی رایگان Let's Encrypt با تمدید خودکار، انتخاب per-SNI و امکان آپلود گواهی سفارشی.</p>
+  </div>
+  <div class="feature-card">
+    <h3>کنترل دسترسی</h3>
+    <p>لیست دسترسی per-host با قانون‌های allow/deny آی‌پی و احراز هویت Basic، نقش‌های کاربری و لاگ حسابرسی.</p>
+  </div>
+  <div class="feature-card">
+    <h3>پنل مدیریت کامل</h3>
+    <p>داشبورد، هاست‌ها، گواهی‌ها، لیست‌های دسترسی، کاربران، مانیتورینگ، لاگ‌ها و تنظیمات — به فارسی (کاملاً RTL) و انگلیسی.</p>
+  </div>
+  <div class="feature-card">
+    <h3>امنیت per-host</h3>
+    <p>اجبار SSL، ‏HSTS، پشتیبانی WebSocket و مسدودسازی اکسپلویت‌های رایج؛ برای هر هاست جداگانه و اعمال‌شده در دیتا‌پلین.</p>
+  </div>
+  <div class="feature-card">
+    <h3>یک باینری، یک ایمیج</h3>
+    <p>یک باینری Rust — دیتا‌پلین Pingora روی پورت‌های ۸۰/۴۴۳ به‌همراه API کنترل‌پلین روی پورت ۸۱ — در قالب یک ایمیج داکر با همهٔ وضعیت در یک والیوم <code>/data</code>.</p>
+  </div>
+</div>
+
+<h2>از کجا شروع کنم؟</h2>
+<div class="cards">
+  <a class="card-link" href="#/install">
+    <h3>نصب و اجرا</h3>
+    <p>بیلد ایمیج و اجرای سرویس با Docker Compose، متغیرهای محیطی و پورت‌ها.</p>
+  </a>
+  <a class="card-link" href="#/first-setup">
+    <h3>راه‌اندازی اولیه</h3>
+    <p>ساخت اولین حساب مدیر از ویزارد setup و ورود به پنل.</p>
+  </a>
+  <a class="card-link" href="#/proxy-hosts">
+    <h3>هاست‌های پروکسی</h3>
+    <p>اولین دامنه را به سرویس خودتان وصل کنید و برایش گواهی بگیرید.</p>
+  </a>
+  <a class="card-link" href="#/cli">
+    <h3>رابط خط فرمان</h3>
+    <p>همهٔ کارهای پنل از ترمینال با دستور <code>ppm</code>؛ مناسب اسکریپت و اتوماسیون.</p>
+  </a>
+</div>
+
+<h2>شروع سریع</h2>
+<p>یک فایل Compose کافی است. پنل مدیریت به‌صورت پیش‌فرض فقط روی لوکال‌هاست bind می‌شود:</p>
+<pre><code>services:
+  app:
+    image: 'pingora-proxy-manager:0.1.0'
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+      - '127.0.0.1:81:81'
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt</code></pre>
+<pre><code>docker compose up -d</code></pre>
+<p>بعد پنل را در <code>http://127.0.0.1:81</code> باز کنید و ویزارد setup را کامل کنید تا اولین حساب مدیر ساخته شود. جزئیات کامل در صفحهٔ <a href="#/install">نصب و اجرا</a> است.</p>
+
+<h2>معماری</h2>
+<table>
+  <thead><tr><th>لایه</th><th>فناوری</th></tr></thead>
+  <tbody>
+    <tr><td>دیتا‌پلین</td><td>Pingora 0.9.1 ‏(Rust، ‏BoringSSL)، اسنپ‌شات مسیر و گواهی در حافظه</td></tr>
+    <tr><td>کنترل‌پلین</td><td>Rust، ‏axum 0.8.9، ‏SQLite در <code>/data/database.sqlite</code></td></tr>
+    <tr><td>رابط کاربری</td><td>React 19، ‏TypeScript، ‏Vite، کامپوننت‌های coss روی Base UI — داخل همان ایمیج</td></tr>
+    <tr><td>گواهی‌ها</td><td>آپلود سفارشی و کلاینت ACME داخلی (HTTP-01) با زمان‌بند تمدید خودکار</td></tr>
+    <tr><td>ابزارها</td><td>CLI با دستور <code>ppm</code> و سرور MCP برای ایجنت‌ها — هر دو روی همان API</td></tr>
+  </tbody>
+</table>
+
+<h2>پشتهٔ فنی</h2>
+<p>پروژه همیشه آخرین نسخه‌های پایدار را دنبال می‌کند. پین‌های فعلی:</p>
+<table>
+  <thead><tr><th>کامپوننت</th><th>نسخه</th></tr></thead>
+  <tbody>
+    <tr><td>Rust (تول‌چین)</td><td>1.100.1</td></tr>
+    <tr><td>Pingora</td><td>0.9.1</td></tr>
+    <tr><td>axum</td><td>0.8.9</td></tr>
+    <tr><td>tokio</td><td>1.54.1</td></tr>
+    <tr><td>rusqlite ‏(SQLite باندل‌شده)</td><td>0.44.0</td></tr>
+    <tr><td>jsonwebtoken</td><td>12.0.0</td></tr>
+    <tr><td>bcrypt</td><td>0.19.3</td></tr>
+    <tr><td>React / React DOM</td><td>19.3.1</td></tr>
+    <tr><td>Vite</td><td>8.4.2</td></tr>
+    <tr><td>TypeScript</td><td>7.0.2</td></tr>
+  </tbody>
+</table>
+
+<h2>پروژه‌های مشابه</h2>
+<p><a href="https://github.com/NginxProxyManager/nginx-proxy-manager">Nginx Proxy Manager</a> — یک پنل مدیریت پروکسی مشابه که به‌جای Pingora روی Nginx ساخته شده است.</p>

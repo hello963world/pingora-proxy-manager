@@ -1,0 +1,197 @@
+<h1>سرور MCP — اتصال مدل‌ها به پنل</h1>
+<p>باینری <code>ppm</code> یک سرور <a href="https://modelcontextprotocol.io">Model Context Protocol</a> داخلی دارد که همهٔ امکانات پنل را به‌صورت «تول» در اختیار کلاینت‌های MCP (مدل‌های زبانی و ابزارهای سازگار) می‌گذارد. سرور روی <code>stdio</code> کار می‌کند، به همان API پنل وصل می‌شود و از همان کانفیگ CLI استفاده می‌کند — بدون پورت شبکهٔ اضافه و بدون سرویس جدا.</p>
+
+<h2>اجرا</h2>
+<pre><code>ppm mcp</code></pre>
+<ul>
+<li>ورودی/خروجی استاندارد، حامل پیام‌هاست؛ پیام‌ها JSON-RPC با قالب یک پیام در هر خط (newline-delimited) هستند.</li>
+<li>خط شروع (<code>ppm MCP server listening on stdio</code>) روی <code>stderr</code> چاپ می‌شود تا جریان <code>stdout</code> خالص بماند.</li>
+<li>آدرس پنل و توکن دقیقاً مثل CLI حل می‌شوند: <code>PPM_URL</code>/<code>PPM_TOKEN</code>، فایل کانفیگ <code>~/.config/ppm/config.json</code> و مقدار پیش‌فرض <code>http://127.0.0.1:81</code>.</li>
+</ul>
+<div class="callout"><p>سرور MCP خودش لاگین نمی‌کند؛ پیش از اجرا یا با <code>ppm login</code> توکن را در کانفیگ ذخیره کنید یا <code>PPM_TOKEN</code> را در محیط کلاینت ست کنید. تول‌ها با سطح دسترسی همان توکن اجرا می‌شوند — برای اتصال مدل‌ها یک کاربر جدا بسازید و از توکن آن استفاده کنید، نه از توکن ادمین اصلی.</p></div>
+
+<h2>اتصال به کلاینت‌های MCP</h2>
+<p>کانفیگ عمومی کلاینت‌های سازگار با MCP (فایل کانفیگ کلاینت، بخش سرورها):</p>
+<pre><code>{
+  "mcpServers": {
+    "ppm": {
+      "command": "ppm",
+      "args": ["mcp"],
+      "env": {
+        "PPM_URL": "http://127.0.0.1:81",
+        "PPM_TOKEN": "&lt;توکن نشست پنل&gt;"
+      }
+    }
+  }
+}</code></pre>
+<p>اگر باینری در PATH نیست، در <code>command</code> مسیر کامل آن را بدهید (مثلاً <code>/usr/local/bin/ppm</code>). بعد از اتصال، کلاینت در شروع نشست <code>initialize</code> و سپس <code>tools/list</code> را صدا می‌زند و تول‌ها آمادهٔ فراخوانی‌اند.</p>
+
+<h2>پروتکل</h2>
+<table>
+<thead><tr><th>قلم</th><th>رفتار سرور</th></tr></thead>
+<tbody>
+<tr><td>نسخهٔ پروتکل</td><td>در پاسخ <code>initialize</code> مقدار <code>2024-11-05</code> گزارش می‌شود؛ مشخصات سرور: <code>{"name": "ppm", "version": "0.1.0"}</code> و قابلیت <code>tools</code></td></tr>
+<tr><td><code>initialize</code></td><td>پاسخ شامل <code>protocolVersion</code>، <code>capabilities</code> و <code>serverInfo</code> است</td></tr>
+<tr><td><code>notifications/*</code></td><td>نوتیفیکیشن‌ها (از جمله <code>notifications/initialized</code>) بدون پاسخ پردازش می‌شوند</td></tr>
+<tr><td><code>ping</code></td><td>پاسخ خالی <code>{}</code></td></tr>
+<tr><td><code>tools/list</code></td><td>فهرست کامل تول‌ها با <code>inputSchema</code> هر کدام؛ برای گرفتن این فهرست توکن لازم نیست</td></tr>
+<tr><td><code>tools/call</code></td><td>نتیجه در <code>result.content</code> به‌صورت یک آیتم متنی (<code>type: "text"</code>) برمی‌گردد؛ پاسخ موفق API به‌صورت JSON در همان متن است</td></tr>
+<tr><td>خطای تول</td><td>خطای اجرا (از جمله خطای API، نرسیدن به سرور و نام تول ناشناخته) به‌صورت <code>result</code> با <code>isError: true</code> و متن خطا برمی‌گردد، نه خطای ترابرد JSON-RPC</td></tr>
+<tr><td>متد ناشناخته</td><td>خطای JSON-RPC با کد <code>-32601</code> (method not found)</td></tr>
+</tbody>
+</table>
+<p>قرارداد آرگومان‌ها در تول‌ها یکدست است:</p>
+<ul>
+<li>تول‌های تک‌رکوردی: آرگومان <code>id</code> (عدد صحیح، اجباری).</li>
+<li>تول‌های ساخت/ویرایش منابع: آرگومان <code>data</code> (آبجکت فیلدهای منبع). در <code>update</code> فیلدهای <code>data</code> روی سند ذخیره‌شده ادغام و سند کامل ذخیره می‌شود؛ استثنا <code>ppm_users_update</code> است که فقط فیلدهای داده‌شده را می‌فرستد و ادغام سمت سرور انجام می‌شود.</li>
+<li>اسکیماها <code>additionalProperties: false</code> دارند؛ آرگومان اضافه رد می‌شود.</li>
+</ul>
+<pre><code>{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"example","version":"1.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ppm_proxy_hosts_create","arguments":{"data":{"domain_names":["shop.example.com"],"forward_scheme":"http","forward_host":"127.0.0.1","forward_port":8080}}}}</code></pre>
+
+<h2>فهرست کامل تول‌ها — ۷۲ تول</h2>
+<p>این فهرست از خروجی زندهٔ <code>tools/list</code> همین نسخه گرفته شده است.</p>
+
+<h3>هسته، سیستم و حساب</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_health</code></td><td>وضعیت سلامت پنل، شامل نسخه و وضعیت ACME</td></tr>
+<tr><td><code>ppm_dashboard</code></td><td>خلاصهٔ داشبورد پنل، شامل شمارش منابع و نسخهٔ سرور</td></tr>
+<tr><td><code>ppm_system</code></td><td>مصرف لحظه‌ای منابع هاست و کانتینر</td></tr>
+<tr><td><code>ppm_system_history</code></td><td>تاریخچهٔ نمونه‌برداری منابع هاست و کانتینر، شامل توان عبوری شبکه</td></tr>
+<tr><td><code>ppm_settings_get</code></td><td>سند تنظیمات پنل؛ مقادیر حساسی که API برنمی‌گرداند در خروجی نیستند</td></tr>
+<tr><td><code>ppm_settings_set</code></td><td>تغییر یک کلید از سند تنظیمات و ذخیرهٔ سند کامل به‌روزشده</td></tr>
+<tr><td><code>ppm_panel_domain_get</code></td><td>پیکربندی دامنهٔ پنل و وضعیت آماده‌سازی آن</td></tr>
+<tr><td><code>ppm_panel_domain_set</code></td><td>تنظیم یا جایگزینی دامنهٔ خود پنل</td></tr>
+<tr><td><code>ppm_panel_domain_remove</code></td><td>حذف دامنهٔ پنل و هاست و گواهی مدیریت‌شدهٔ آن</td></tr>
+<tr><td><code>ppm_whoami</code></td><td>حساب مرتبط با توکن نشست پیکربندی‌شده</td></tr>
+</tbody>
+</table>
+
+<h3>هاست‌های پراکسی</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_proxy_hosts_list</code></td><td>فهرست همهٔ هاست‌های پراکسی</td></tr>
+<tr><td><code>ppm_proxy_hosts_get</code></td><td>یک هاست پراکسی با شناسه</td></tr>
+<tr><td><code>ppm_proxy_hosts_create</code></td><td>ساخت هاست پراکسی از فیلدهای <code>data</code></td></tr>
+<tr><td><code>ppm_proxy_hosts_update</code></td><td>ویرایش هاست پراکسی؛ ادغام <code>data</code> روی سند ذخیره‌شده و ذخیرهٔ کامل</td></tr>
+<tr><td><code>ppm_proxy_hosts_delete</code></td><td>حذف یک هاست پراکسی</td></tr>
+<tr><td><code>ppm_proxy_hosts_toggle</code></td><td>جابه‌جایی هاست پراکسی بین فعال و غیرفعال</td></tr>
+</tbody>
+</table>
+
+<h3>هاست‌های ریدایرکت</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_redirection_hosts_list</code></td><td>فهرست همهٔ هاست‌های ریدایرکت</td></tr>
+<tr><td><code>ppm_redirection_hosts_get</code></td><td>یک هاست ریدایرکت با شناسه</td></tr>
+<tr><td><code>ppm_redirection_hosts_create</code></td><td>ساخت هاست ریدایرکت از فیلدهای <code>data</code></td></tr>
+<tr><td><code>ppm_redirection_hosts_update</code></td><td>ویرایش هاست ریدایرکت؛ ادغام <code>data</code> روی سند ذخیره‌شده و ذخیرهٔ کامل</td></tr>
+<tr><td><code>ppm_redirection_hosts_delete</code></td><td>حذف یک هاست ریدایرکت</td></tr>
+<tr><td><code>ppm_redirection_hosts_toggle</code></td><td>جابه‌جایی هاست ریدایرکت بین فعال و غیرفعال</td></tr>
+</tbody>
+</table>
+
+<h3>هاست‌های مرده (404)</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_dead_hosts_list</code></td><td>فهرست همهٔ هاست‌های مرده</td></tr>
+<tr><td><code>ppm_dead_hosts_get</code></td><td>یک هاست مرده با شناسه</td></tr>
+<tr><td><code>ppm_dead_hosts_create</code></td><td>ساخت هاست مرده از فیلدهای <code>data</code></td></tr>
+<tr><td><code>ppm_dead_hosts_update</code></td><td>ویرایش هاست مرده؛ ادغام <code>data</code> روی سند ذخیره‌شده و ذخیرهٔ کامل</td></tr>
+<tr><td><code>ppm_dead_hosts_delete</code></td><td>حذف یک هاست مرده</td></tr>
+<tr><td><code>ppm_dead_hosts_toggle</code></td><td>جابه‌جایی هاست مرده بین فعال و غیرفعال</td></tr>
+</tbody>
+</table>
+
+<h3>استریم‌ها</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_streams_list</code></td><td>فهرست همهٔ استریم‌ها</td></tr>
+<tr><td><code>ppm_streams_get</code></td><td>یک استریم با شناسه</td></tr>
+<tr><td><code>ppm_streams_create</code></td><td>ساخت استریم از فیلدهای <code>data</code></td></tr>
+<tr><td><code>ppm_streams_update</code></td><td>ویرایش استریم؛ ادغام <code>data</code> روی سند ذخیره‌شده و ذخیرهٔ کامل</td></tr>
+<tr><td><code>ppm_streams_delete</code></td><td>حذف یک استریم</td></tr>
+<tr><td><code>ppm_streams_toggle</code></td><td>جابه‌جایی استریم بین فعال و غیرفعال</td></tr>
+</tbody>
+</table>
+
+<h3>لیست‌های دسترسی</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_access_lists_list</code></td><td>فهرست همهٔ لیست‌های دسترسی</td></tr>
+<tr><td><code>ppm_access_lists_get</code></td><td>یک لیست دسترسی با شناسه</td></tr>
+<tr><td><code>ppm_access_lists_create</code></td><td>ساخت لیست دسترسی از فیلدهای <code>data</code></td></tr>
+<tr><td><code>ppm_access_lists_update</code></td><td>ویرایش لیست دسترسی؛ ادغام <code>data</code> روی سند ذخیره‌شده و ذخیرهٔ کامل</td></tr>
+<tr><td><code>ppm_access_lists_delete</code></td><td>حذف یک لیست دسترسی</td></tr>
+</tbody>
+</table>
+
+<h3>کاربران</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_users_list</code></td><td>فهرست همهٔ کاربران</td></tr>
+<tr><td><code>ppm_users_get</code></td><td>یک کاربر با شناسه</td></tr>
+<tr><td><code>ppm_users_create</code></td><td>ساخت کاربر از فیلدهای <code>data</code></td></tr>
+<tr><td><code>ppm_users_update</code></td><td>ویرایش کاربر؛ فقط فیلدهای داده‌شده فرستاده می‌شوند و سرور ادغام می‌کند</td></tr>
+<tr><td><code>ppm_users_delete</code></td><td>حذف یک کاربر</td></tr>
+<tr><td><code>ppm_users_toggle</code></td><td>جابه‌جایی کاربر بین فعال و غیرفعال</td></tr>
+</tbody>
+</table>
+
+<h3>گواهی‌ها</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_certificates_list</code></td><td>فهرست همهٔ گواهی‌ها</td></tr>
+<tr><td><code>ppm_certificates_get</code></td><td>یک گواهی با شناسه</td></tr>
+<tr><td><code>ppm_certificates_create</code></td><td>ساخت گواهی از فیلدهای <code>data</code></td></tr>
+<tr><td><code>ppm_certificates_update</code></td><td>ویرایش گواهی؛ ادغام <code>data</code> روی سند ذخیره‌شده؛ فیلدهای PEM داده‌نشده فایل‌های ذخیره‌شده را نگه می‌دارند</td></tr>
+<tr><td><code>ppm_certificates_delete</code></td><td>حذف یک گواهی</td></tr>
+<tr><td><code>ppm_certificates_renew</code></td><td>صف‌کردن تمدید ACME برای یک گواهی Let's Encrypt</td></tr>
+<tr><td><code>ppm_certificates_validate</code></td><td>بازرسی فایل گواهی ذخیره‌شده و گزارش جزئیات خوانده‌شده از آن</td></tr>
+<tr><td><code>ppm_certificates_test_http</code></td><td>پروب همهٔ دامنه‌های گواهی روی HTTP ساده و گزارش دسترس‌پذیری</td></tr>
+<tr><td><code>ppm_certificates_download</code></td><td>دانلود گواهی (فقط ادمین)؛ خروجی JSON با فیلدهای PEM گواهی و کلید خصوصی</td></tr>
+<tr><td><code>ppm_certificates_acme_status</code></td><td>آخرین درخواست ACME و وضعیت صف یک گواهی</td></tr>
+</tbody>
+</table>
+
+<h3>لاگ‌ها و حسابرسی</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_audit_log</code></td><td>رکوردهای لاگ حسابرسی (چه کسی چه چیزی را عوض کرد)، تازه‌ترین اول؛ <code>limit</code> سقف خروجی است (پیش‌فرض سرور ۹۶، حداکثر ۹۰۰)</td></tr>
+<tr><td><code>ppm_request_logs</code></td><td>جستجوی لاگ درخواست‌ها با فیلترهای اختیاری هاست، وضعیت، متد و متن آزاد، صفحه‌بندی‌شده</td></tr>
+<tr><td><code>ppm_request_log_stats</code></td><td>جمع‌بندی لاگ درخواست‌ها: کل، امروز، شمارش به تفکیک کلاس وضعیت و میانگین تأخیر</td></tr>
+<tr><td><code>ppm_text_logs</code></td><td>خطوط لاگ متنی دیتا‌پلین؛ <code>source</code> برابر <code>global</code> (پیش‌فرض) یا شناسهٔ یک هاست پراکسی</td></tr>
+</tbody>
+</table>
+
+<h3>کلودفلر</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_cloudflare_status</code></td><td>وضعیت اتصال حساب کلودفلر به پنل، با توکن ماسک‌شده و ایمیل حساب</td></tr>
+<tr><td><code>ppm_cloudflare_connect</code></td><td>اتصال توکن API کلودفلر (پیش از ذخیره زنده راستی‌آزمایی می‌شود) و برگرداندن وضعیت اتصال</td></tr>
+<tr><td><code>ppm_cloudflare_disconnect</code></td><td>حذف توکن ذخیره‌شده و قطع اتصال حساب از پنل</td></tr>
+<tr><td><code>ppm_cloudflare_zones</code></td><td>فهرست زون‌های حساب متصل، با وضعیت و پلن</td></tr>
+<tr><td><code>ppm_cloudflare_dns_list</code></td><td>فهرست همهٔ رکوردهای DNS یک زون</td></tr>
+<tr><td><code>ppm_cloudflare_dns_create</code></td><td>ساخت رکورد DNS در یک زون و برگرداندن رکورد ساخته‌شده</td></tr>
+<tr><td><code>ppm_cloudflare_dns_update</code></td><td>ویرایش رکورد DNS؛ فقط فیلدهای داده‌شده عوض می‌شوند و رکورد به‌روز برگردانده می‌شود</td></tr>
+<tr><td><code>ppm_cloudflare_dns_delete</code></td><td>حذف یک رکورد DNS از زون</td></tr>
+<tr><td><code>ppm_cloudflare_settings_get</code></td><td>تنظیمات منتخب زون (SSL/TLS، امنیت، سرعت و کش)</td></tr>
+<tr><td><code>ppm_cloudflare_settings_set</code></td><td>تغییر یک تنظیم منتخب زون و برگرداندن کلید و مقدار اعمال‌شده</td></tr>
+<tr><td><code>ppm_cloudflare_purge</code></td><td>پاک‌سازی کش زون: همه‌چیز یا فهرست مشخصی از URLها</td></tr>
+<tr><td><code>ppm_cloudflare_cache_get</code></td><td>تنظیمات Tiered Cache و Cache Reserve زون (وقتی پلن قابلیت را نداشته باشد مقدارها null است)</td></tr>
+<tr><td><code>ppm_cloudflare_cache_set</code></td><td>تغییر Tiered Cache و/یا Cache Reserve زون و برگرداندن تنظیمات نهایی کش</td></tr>
+</tbody>
+</table>
+<div class="callout"><p>تول‌های حذف و تغییر، بدون تأیید تعاملی اجرا می‌شوند و همهٔ ۷۲ تول با هر توکن معتبری در دسترس‌اند. اگر سرور MCP را به یک مدل وصل می‌کنید، برای آن یک کاربر جدا با توکن جدا بسازید و توکن ادمین اصلی را در کانفیگ کلاینت نگذارید.</p></div>
