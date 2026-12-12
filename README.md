@@ -1,210 +1,229 @@
+<div align="center">
+
+<img src="web/public/logo.svg" width="72" alt="Pingora Proxy Manager logo">
+
 # Pingora Proxy Manager
 
+**A reverse proxy you manage from a panel, a CLI, an MCP server, or an AI assistant — one Rust binary, one container, one data volume.**
 
-Pingora Proxy Manager is a reverse proxy management platform built on
-[Pingora](https://github.com/cloudflare/pingora), Cloudflare's Rust framework
-for programmable network services. It gives you a complete admin panel to
-route domains to your services, terminate TLS, and manage certificates —
-with no config files to write by hand.
+[![License: MIT](https://img.shields.io/badge/license-MIT-orange.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-1.100-orange.svg)](https://www.rust-lang.org)
+[![Pingora](https://img.shields.io/badge/Pingora-0.9-orange.svg)](https://github.com/cloudflare/pingora)
+[![Docker](https://img.shields.io/badge/Docker-single%20image-orange.svg)](Dockerfile)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-orange.svg)](https://hello963world.github.io/pingora-proxy-manager/)
 
-The data plane is pure Pingora: routes and certificates live in memory and
-are swapped atomically, so changes apply instantly with no restart and no
-dropped connections.
+[Documentation](https://hello963world.github.io/pingora-proxy-manager/) ·
+[Quick start](#quick-start) ·
+[Features](#features) ·
+[CLI and MCP](#cli-and-mcp) ·
+[Configuration](#configuration)
 
-## Status — Phase 1
+<img src="docs/assets/screenshots/dashboard.png" alt="Pingora Proxy Manager dashboard" width="920">
 
-Implemented and working today:
+</div>
 
-- Full control-plane API: setup, login/JWT auth, dashboard, users, audit log,
-  settings, and CRUD + enable/disable toggle for proxy hosts, redirection
-  hosts, 404 (dead) hosts, streams, certificates and access lists
-- Pingora data plane driven by a live in-memory snapshot: host routing,
-  per-SNI TLS termination from a dynamic certificate store, Force SSL
-  redirects, HSTS, WebSocket proxying, common-exploit blocking, custom
-  locations (longest-prefix match), and access lists (IP allow/deny +
-  HTTP Basic Auth)
-- Admin panel with all pages wired to the API (see Architecture)
-- Custom certificate upload: PEM is validated, stored under `/data/certs`,
-  and private keys are never returned by the API
+Pingora Proxy Manager routes domains to your services and terminates TLS,
+managed entirely from a web panel — no config files to write or reload.
+The data plane is [Pingora](https://github.com/cloudflare/pingora),
+Cloudflare's Rust proxy framework: routes and certificates live in an
+in-memory snapshot that is swapped atomically, so changes apply instantly
+with no restart and no dropped connections.
 
-Also implemented and verified live on a test server (2026-12-11):
-
-- **ACME / Let's Encrypt issuance** — real issuance over HTTP-01 with a
-  background queue, automatic renewal scheduling (30-day window), and
-  publish-to-data-plane without a restart. Design contract in `ACME.md`.
-  Set `PPM_ACME_EMAIL` to enable; `PPM_ACME_STAGING=1` selects the
-  staging directory.
-- **Streams (TCP)** — Layer-4 listeners are reconciled from the panel
-  state every 5 seconds: creating a stream opens its listener without a
-  restart, disabling it drains and closes it. UDP and TLS-terminated
-  streams are explicitly not supported yet.
-
-Verification: 55 Rust unit tests and a 31-check integration suite pass
-against the deployed container.
+Everything ships as a single binary in a single container: Pingora data
+plane (80/443), axum admin API and React panel (81), SQLite state in one
+`/data` volume.
 
 ## Features
 
-- Admin panel (port 81) for managing proxy hosts, redirections, 404 hosts and streams
-- Dynamic host routing with per-SNI TLS termination (BoringSSL, HTTP/2)
-- Custom uploaded TLS certificates, published to the data plane without a restart
-- Access lists: IP allow/deny rules and HTTP Basic Authentication per host
-- Force SSL, HSTS, WebSocket support and common-exploit blocking per host
-- User management with roles, JWT authentication and an audit log
-- Single Rust binary: Pingora data plane (80/443) + axum control-plane API (81)
-- React 19 admin interface with full RTL (Persian) and English locales
-- Ships as one Docker image; all state in a single `/data` volume
-
-## Versions
-
-The project always tracks the latest stable releases. Current pins
-(resolved versions from `server/Cargo.lock` and `web/package.json`):
-
-| Component | Version |
+| Area | What you get |
 |---|---|
-| Rust (toolchain, pinned in the `Dockerfile`) | 1.100.1 |
-| Pingora | 0.9.1 |
-| axum | 0.8.9 |
-| tokio | 1.54.1 |
-| rusqlite (bundled SQLite) | 0.44.0 |
-| jsonwebtoken | 12.0.0 |
-| bcrypt | 0.19.3 |
-| React / React DOM | 19.3.1 |
-| Vite | 8.4.2 |
-| TypeScript | 7.0.2 |
-| react-router-dom | 7.18.7 |
-| Tabler (`@tabler/core`) | 1.8.2 |
+| **Proxy** | Proxy, redirection and 404 hosts; TCP streams; per-path locations; WebSocket; Force SSL and HSTS per host; common-exploit blocking; branded error pages for 19 status codes (English/Persian, suppressed behind the Cloudflare CDN where Cloudflare serves its own) |
+| **Load balancing** | Multiple weighted upstreams per host — round-robin, weighted, least-connections, IP-hash — with passive failure marking, active health probes and failover |
+| **Geo routing** | Country → upstream rules per host, backed by a GeoIP database that downloads and refreshes itself |
+| **TLS** | Let's Encrypt via built-in ACME (HTTP-01, queued issuance, automatic renewal); custom certificate upload; Cloudflare Origin CA certificates issued and installed from the panel; per-SNI certificate store |
+| **Panel domain** | Give the panel its own domain and it provisions the proxy host, certificate and HTTPS redirect itself |
+| **Cloudflare** | DNS record management, zone settings (SSL mode, TLS, cache, speed), cache purge and cache settings, Origin CA — without opening the Cloudflare dashboard |
+| **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; reads live panel state, proposes changes that apply only after you confirm in chat, navigates the panel on request, archives every conversation |
+| **Operations** | Monitoring (host/container CPU, memory, disk, network, live charts), request-log monitor with filters and retention, performance test page (latency percentiles, TTFB, history), audit log, notifications with sound |
+| **Security** | 30 live security checks with remediation; access lists (IP allow/deny + Basic Auth); TOTP two-factor authentication with recovery codes; SSRF guard on upstreams; role-based users |
+| **Interfaces** | Web panel (English/Persian, light/dark), `ppm` CLI, MCP server with 72 tools, REST API |
 
-## Frontend
-
-The admin panel has a single frontend, in `web/`: React 19, TypeScript
-and Vite, built from the real coss components on Base UI + Tailwind, with
-Cloudflare's extracted design-system palette (light + dark) on the coss
-tokens. It talks to the same `/api` control plane and ships in the Docker
-image — the binary serves it via `PPM_WEB_DIR=/app/frontend`. Locales:
-Persian (fa) and English (en).
-
-Build the frontend locally:
-
-```bash
-cd web  && npm ci && npm run build       # -> web/dist
-```
-
-## Build
-
-There is **no Node.js stage in the Docker image**. The frontend is built
-locally into `web/dist`, and the image contains only the Rust binary plus
-that prebuilt `dist`:
-
-```bash
-# 1. Build the frontend locally (produces web/dist)
-cd web
-npm ci
-npm run build
-cd ..
-
-# 2. Build the image (Rust stage + runtime stage with the prebuilt dist)
-docker build -t pingora-proxy-manager:0.1.0 .
-
-# 3. Run it
-docker compose up -d
-```
-
-Host prerequisite for the compose setup: the runtime container runs as
-uid 10001, so the bind-mounted directories must be writable by that uid
-(one-time step), or use the `user: "0:0"` fallback noted in
-`docker-compose.yml`:
-
-```bash
-mkdir -p data letsencrypt
-sudo chown 10001:10001 data letsencrypt
-```
-
-Then open the admin panel at `http://127.0.0.1:81` and complete the setup
-wizard to create the first administrator account. Port 81 is bound to
-localhost only by default — reach it from elsewhere through an SSH tunnel
-or a VPN, never publicly.
-
-### Integration tests
-
-With a test instance running on the test ports (18080/18443/18081, see
-`DEPLOY.md` and `tests/README.md`):
-
-```bash
-./tests/integration.sh                 # against 127.0.0.1
-BASE=13.62.45.102 ./tests/integration.sh  # against the AWS test server
-```
-
-The script runs 10 end-to-end HTTP scenarios (health, setup, login, proxy
-host lifecycle, unknown-host 404, HTTPS redirect, access-list deny,
-disable behaviour, cleanup) and exits non-zero on any failure.
-
-### Deployment
-
-Production-style deployment on the dedicated AWS test server — local image
-build, tarball transfer, `docker load`, resource-capped run, update and
-rollback — is documented step by step in [DEPLOY.md](DEPLOY.md).
-
-## Quick Setup
-
-```yml
-services:
-  app:
-    image: 'pingora-proxy-manager:0.1.0'
-    restart: unless-stopped
-    ports:
-      - '80:80'   # Public HTTP
-      - '443:443' # Public HTTPS
-      - '127.0.0.1:81:81' # Admin panel (local only by default)
-    volumes:
-      - ./data:/data
-      - ./letsencrypt:/etc/letsencrypt
-    logging:
-      options:
-        max-size: '10m'
-        max-file: '3'
-```
-
-```bash
-docker compose up -d
-```
+<table>
+  <tr>
+    <td><img src="docs/assets/screenshots/monitoring.png" alt="Monitoring page"></td>
+    <td><img src="docs/assets/screenshots/security-checks.png" alt="Security checks page"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Monitoring — host and container resources, live</sub></td>
+    <td align="center"><sub>Security checks — 30 checks, evaluated live</sub></td>
+  </tr>
+</table>
 
 ## Architecture
 
-| Layer | Technology |
-|---|---|
-| Data plane | Pingora 0.9.1 (Rust, BoringSSL), in-memory route/cert snapshots |
-| Control plane | Rust, axum 0.8.9, SQLite (`/data/database.sqlite`) |
-| Frontend (in the image) | React 19, TypeScript, Vite, coss/Base UI (`web/`) |
-| Certificates | Custom upload today; built-in ACME client (HTTP-01 first, DNS-01 later) and auto-renewal scheduler are designed in `ACME.md` and land with the ACME wave |
+```mermaid
+flowchart LR
+    client["Clients"] -->|"HTTP / HTTPS"| dp["Pingora data plane<br/>routes · TLS · load balancing<br/>geo routing · error pages"]
+    dp --> up["Your services"]
+    dp -.->|"panel domain"| api
+    subgraph bin["Single binary / container"]
+        dp
+        api["axum admin API + React panel<br/>port 81"]
+        db[("SQLite<br/>/data")]
+        api --- db
+        api -->|"atomic snapshot swap"| dp
+    end
+    panel["Web panel"] --> api
+    cli["ppm CLI"] --> api
+    mcp["MCP clients"] --> api
+    ai["AI assistant"] --> api
+    api -->|"DNS · settings · cache · Origin CA"| cf["Cloudflare API"]
+    api -->|"HTTP-01"| le["Let's Encrypt"]
+```
 
-## Roadmap — planned, not yet implemented
+The control plane writes state to SQLite and publishes a new snapshot;
+the data plane picks it up within seconds. Certificate files, the ACME
+account and the GeoIP database also live under `/data` — back up that one
+volume and you have backed up the whole installation.
 
-Pingora's programmability makes the following possible. None of these are
-in the current build; they are scheduled for Phase 2 and Phase 3.
+## Quick start
 
-| # | Planned capability | Basis in Pingora | Phase |
-|---|---|---|---|
-| A1 | Per-host multi-upstream load balancing (round-robin / least-connections / consistent hashing) with active health checks and automatic failover/retry | `pingora-load-balancing` + retry hooks in `ProxyHttp` | 2 |
-| A2 | Per-host edge HTTP caching with TTL and panel-driven purge | `pingora-cache` | 2 |
-| A3 | Per-host and per-IP rate limiting in the data plane | `pingora-limits` | 3 |
-| A4 | Live metrics: Prometheus / OpenTelemetry export plus per-host dashboard stats (RPS, latency, errors) | Native Pingora instrumentation | 2 |
-| A5 | Weighted routing and canary releases (percentage traffic split between two destinations) | Programmable `upstream_peer` selection | 3 |
-| A6 | Programmable Rust request/response filters instead of free-text config: header/path rules, GeoIP, lightweight WAF rules | Pingora request lifecycle filters | 2–3 |
-| A7 | TLS upstreams with mTLS and destination SNI control | BoringSSL TLS client in Pingora | 3 |
-| A8 | Native gRPC proxying | Built-in Pingora gRPC support | 3 |
-| A9 | Zero-downtime graceful upgrade (binary swap without closing open connections) | Pingora graceful restart | 2 |
-| A10 | HTTP/3 | Pingora upstream roadmap | Depends on upstream |
+The image is built from this repository (there is no registry image yet).
+The frontend is built first; the Docker image contains only the Rust
+binary and the prebuilt panel.
 
-Also scheduled from the phase plan: ACME issuance (HTTP-01, then DNS-01)
-with automatic renewal, stream (Layer-4) listeners, two-factor
-authentication and fine-grained user permissions (Phase 2); PostgreSQL
-support and backup/restore (Phase 3).
+```bash
+git clone https://github.com/hello963world/pingora-proxy-manager.git
+cd pingora-proxy-manager
 
-## Similar Projects
+# 1. Build the panel frontend
+cd web && npm ci && npm run build && cd ..
 
-- [Nginx Proxy Manager](https://github.com/NginxProxyManager/nginx-proxy-manager) —
-  a similar proxy management panel, built on Nginx instead of Pingora.
+# 2. Build and start the container
+docker compose up -d --build
+```
+
+The compose file binds the admin panel to localhost only. Open
+`http://127.0.0.1:81`, create the first administrator account, then:
+
+1. Point a domain's DNS at the server.
+2. Add a proxy host for it in the panel.
+3. Attach a Let's Encrypt certificate — issuance and renewal are automatic
+   once `PPM_ACME_EMAIL` is set (see [Configuration](#configuration)).
+4. Optionally set a **panel domain** in Settings so the panel itself is
+   served over HTTPS.
+
+Plain `docker run` works too:
+
+```bash
+docker build -t pingora-proxy-manager:0.1.0 .
+docker run -d --name pingora-proxy-manager --restart unless-stopped \
+  -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
+  -v ppm-data:/data \
+  -e PPM_ACME_EMAIL=you@example.com \
+  pingora-proxy-manager:0.1.0
+```
+
+## CLI and MCP
+
+The `ppm` CLI covers the same API as the panel:
+
+```bash
+cd cli && cargo build --release        # binary: target/release/ppm
+
+ppm login --email you@example.com      # full 2FA flow supported
+ppm dashboard
+ppm proxy-hosts create --domain app.example.com \
+  --scheme http --host 127.0.0.1 --port 3000 --ssl-forced --websocket
+ppm proxy-hosts list
+ppm cloudflare dns list --zone example.com
+ppm logs requests --status 5xx
+ppm --json system                      # machine-readable output everywhere
+```
+
+`ppm mcp` starts an MCP server over stdio with 72 tools — hosts,
+certificates, Cloudflare, logs, settings — so an MCP client can operate
+the panel directly:
+
+```json
+{
+  "mcpServers": {
+    "pingora-proxy-manager": {
+      "command": "ppm",
+      "args": ["mcp"],
+      "env": { "PPM_URL": "http://127.0.0.1:81", "PPM_TOKEN": "<token>" }
+    }
+  }
+}
+```
+
+## Configuration
+
+All configuration is environment variables; everything else is managed in
+the panel and stored in `/data`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PPM_DATA_DIR` | `/data` | Database, certificates, ACME account, GeoIP database |
+| `PPM_ADMIN_ADDR` | `0.0.0.0:81` | Admin API and panel listen address |
+| `PPM_HTTP_ADDR` | `0.0.0.0:80` | Plain-HTTP data plane (ACME challenge + redirects) |
+| `PPM_HTTPS_ADDR` | `0.0.0.0:443` | HTTPS data plane |
+| `PPM_WEB_DIR` | `/app/frontend` | Built panel frontend directory |
+| `PPM_ACME_EMAIL` | — | Let's Encrypt account email; without it, ACME issuance is disabled |
+| `PPM_ACME_STAGING` | — | `1` uses the Let's Encrypt staging directory |
+| `PPM_ACME_DIRECTORY` | — | Explicit ACME directory URL (overrides staging) |
+| `PPM_ACME_ROOT_CA` | — | PEM root CA to trust, for private ACME servers |
+
+## Security notes
+
+- Keep port 81 off the public internet: bind it to localhost (the compose
+  default) or put the panel behind its own HTTPS panel domain.
+- Upstreams are SSRF-guarded: loopback, private and link-local targets
+  are rejected unless you explicitly allow private upstreams in Settings.
+- Secrets never leave the server: Cloudflare tokens and AI provider keys
+  are stored server-side and only ever shown masked.
+- The AI assistant cannot change anything on its own — every write is a
+  proposal you approve or reject in the chat, and every applied change
+  lands in the audit log.
+- Enable TOTP two-factor authentication for administrator accounts; the
+  security checks page will keep reminding you until you do.
+
+## Backup and upgrades
+
+All state — database, certificates, ACME account, GeoIP database — lives
+in the `/data` volume. Back it up as-is:
+
+```bash
+docker run --rm -v ppm-data:/data -v "$PWD":/backup alpine \
+  tar czf /backup/ppm-data.tgz -C /data .
+```
+
+Upgrading is rebuilding the image and recreating the container with the
+same volume; the database migrates itself on boot.
+
+## Documentation
+
+Full documentation — installation, every panel page, Cloudflare, CLI, MCP
+and the REST API, in English and Persian:
+
+**https://hello963world.github.io/pingora-proxy-manager/**
+
+Design contracts that live in this repository: [ACME.md](ACME.md) (issuance
+and renewal), [DEPLOY.md](DEPLOY.md) (deployment runbook).
+
+## Development
+
+```bash
+cd server && source build-env.sh && cargo test   # 146 tests
+cd web && npm ci && npm run build                # panel frontend
+cd cli && cargo build --release                  # ppm CLI + MCP server
+./tests/integration.sh                           # end-to-end HTTP scenarios
+```
+
+## Similar projects
+
+- [Nginx Proxy Manager](https://github.com/NginxProxyManager/nginx-proxy-manager) — a similar proxy management panel, built on Nginx instead of Pingora.
 
 ## License
 
-MIT — see `LICENSE`.
+[MIT](LICENSE)
