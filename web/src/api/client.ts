@@ -257,6 +257,8 @@ export const api = {
 	},
 	securityChecks: async (): Promise<SecurityChecks> =>
 		normalizeSecurityChecks(await request<unknown>("/security/checks")),
+	geoipStatus: () => request<GeoIpStatus>("/geoip/status"),
+	geoipUpdate: () => request<GeoIpStatus>("/geoip/update", { method: "POST" }),
 	perfTest: (body: PerfTestInput) =>
 		request<PerfTestResult>("/perf/test", { method: "POST", body: JSON.stringify(body) }),
 	perfRuns: (limit = 20) => request<PerfRun[]>(`/perf/runs?limit=${limit}`),
@@ -505,6 +507,19 @@ export interface AiChatReply {
 	title: string;
 	reply: string;
 	pending_actions: AiPendingAction[];
+}
+
+/* ---------- GeoIP database ---------- */
+
+/** State of the server-side GeoIP country database used by geo
+    routing rules. `updated_at` is unix seconds (null until the first
+    successful download); `attribution` carries the data source credit
+    the panel must display. */
+export interface GeoIpStatus {
+	loaded: boolean;
+	source: string | null;
+	updated_at: number | null;
+	attribution: string | null;
 }
 
 /* ---------- Performance tests ---------- */

@@ -1,12 +1,47 @@
-import { IconArrowsExchange, IconExternalLink, IconFileText, IconRoute } from "@tabler/icons-react";
-import { useEffect, useMemo, useState } from "react";
-import { resource, type Resource } from "../api/client";
-import type { AccessList, Certificate, DeadHost, ProxyHost, RedirectionHost, Stream } from "../api/types";
+import {
+	IconActivity,
+	IconAlertTriangle,
+	IconArrowsExchange,
+	IconArrowsShuffle,
+	IconCheck,
+	IconClock,
+	IconDatabase,
+	IconExternalLink,
+	IconFileText,
+	IconHeartbeat,
+	IconPlus,
+	IconRefresh,
+	IconRoute,
+	IconScale,
+	IconSearch,
+	IconServer,
+	IconTrash,
+	IconWeight,
+	IconWorld,
+	IconX,
+} from "@tabler/icons-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Frame, FrameDescription, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
+import { api, resource, type GeoIpStatus, type Resource } from "../api/client";
+import type {
+	AccessList,
+	Certificate,
+	DeadHost,
+	GeoRule,
+	HealthCheck,
+	LbAlgorithm,
+	ProxyHost,
+	ProxyUpstream,
+	RedirectionHost,
+	Stream,
+} from "../api/types";
 import { CfIcon } from "../components/CfIcon";
 import { CrudPage, type Column } from "../components/CrudPage";
 import type { FieldDef } from "../components/Form";
+import { Button, Input, SelectField, Switch } from "../components/primitives";
 import { Badge } from "../components/ui";
 import { useLocale } from "../context/LocaleContext";
+import { useToast } from "../context/ToastContext";
 
 const proxyRes = resource<ProxyHost>("proxy-hosts");
 const redirectRes = resource<RedirectionHost>("redirection-hosts");
@@ -28,7 +63,7 @@ function useSelectOptions() {
 function coerce<T>(res: Resource<T>, keys: string[]): Resource<T> {
 	const fix = (b: Partial<T>) => {
 		const out = { ...(b as Record<string, unknown>) };
-		for (const k of keys) out[k] = out[k] === "" || out[k] === undefined ? null : Number(out[k]);
+		for (const k of keys) out[k] = out[k] === "" || out[k] === undefined || out[k] === null ? null : Number(out[k]);
 		return out as Partial<T>;
 	};
 	return { ...res, create: (b) => res.create(fix(b)), update: (id, b) => res.update(id, fix(b)) };
@@ -74,10 +109,502 @@ const schemeOptions = [
 	{ value: "https", label: "https" },
 ];
 
+/* ================= Load balancing + geo routing editors ================= */
+
+const DEFAULT_HEALTH: HealthCheck = { enabled: false, path: "/health", interval_seconds: 30, expected_status: 200 };
+
+const asUpstreams = (v: unknown): ProxyUpstream[] => (Array.isArray(v) ? (v as ProxyUpstream[]) : []);
+const asGeoRules = (v: unknown): GeoRule[] => (Array.isArray(v) ? (v as GeoRule[]) : []);
+const asHealth = (v: unknown): HealthCheck => ({ ...DEFAULT_HEALTH, ...((v as Partial<HealthCheck>) ?? {}) });
+
+/** ISO 3166-1 alpha-2 country codes (249), names localized at runtime
+    via Intl.DisplayNames. */
+const COUNTRY_CODES =
+	"AW AF AO AI AX AL AD AE AR AM AS AQ TF AG AU AT AZ BI BE BJ BQ BF BD BG BH BS BA BL BY BZ BM BO BR BB BN BT BV BW CF CA CC CH CL CN CI CM CD CG CK CO KM CV CR CU CW CX KY CY CZ DE DJ DM DK DO DZ EC EG ER EH ES EE ET FI FJ FK FR FO FM GA GB GE GG GH GI GN GP GM GW GQ GR GD GL GT GF GU GY HK HM HN HR HT HU ID IM IN IO IE IR IQ IS IL IT JM JE JO JP KZ KE KG KH KI KN KR KW LA LB LR LY LC LI LK LS LT LU LV MO MF MA MC MD MG MV MX MH MK ML MT MM ME MN MP MZ MR MS MQ MU MW MY YT NA NC NE NF NG NI NU NL NO NP NR NZ OM PK PA PN PE PH PW PG PL PR KP PT PY PS PF QA RE RO RU RW SA SD SN SG GS SH SJ SB SL SV SM SO PM RS SS ST SR SK SI SE SZ SX SC SY TC TD TG TH TJ TK TM TL TO TT TN TR TV TW TZ UG UA UM UY US UZ VA VC VE VG VI VN VU WF WS YE ZA ZM ZW".split(
+		" ",
+	);
+
+function RowLabel({ icon, children }: { icon: ReactNode; children: ReactNode }) {
+	return (
+		<span className="mb-1.5 flex items-center gap-1.5 whitespace-nowrap text-[12.5px] font-medium">
+			<span className="shrink-0 text-icon">{icon}</span>
+			{children}
+		</span>
+	);
+}
+
+function CountryPicker({
+	selected,
+	onChange,
+}: {
+	selected: string[];
+	onChange: (countries: string[]) => void;
+}) {
+	const { t, lang } = useLocale();
+	const [open, setOpen] = useState(false);
+	const [query, setQuery] = useState("");
+	const names = useMemo(() => {
+		const dn = new Intl.DisplayNames([lang === "fa" ? "fa" : "en"], { type: "region" });
+		return COUNTRY_CODES.map((code) => {
+			let name = code;
+			try {
+				name = dn.of(code) ?? code;
+			} catch {
+				/* keep the code */
+			}
+			return { code, name };
+		}).sort((a, b) => a.name.localeCompare(b.name, lang === "fa" ? "fa" : "en"));
+	}, [lang]);
+	const nameOf = (code: string) => names.find((n) => n.code === code)?.name ?? code;
+	const q = query.trim().toLowerCase();
+	const filtered = q
+		? names.filter((n) => n.code.toLowerCase().includes(q) || n.name.toLowerCase().includes(q))
+		: names;
+	const toggle = (code: string) =>
+		onChange(selected.includes(code) ? selected.filter((c) => c !== code) : [...selected, code]);
+
+	return (
+		<div
+			className="relative"
+			onBlur={(e) => {
+				if (!e.currentTarget.contains(e.relatedTarget as Node)) setOpen(false);
+			}}
+		>
+			<RowLabel icon={<IconWorld size={16} stroke={1.5} />}>{t("geoCountries")}</RowLabel>
+			{selected.length > 0 && (
+				<div className="mb-2 flex flex-wrap gap-1.5">
+					{selected.map((code) => (
+						<span
+							key={code}
+							className="inline-flex items-center gap-1 rounded-full bg-icon-tile px-2 py-0.5 text-[12px] font-medium"
+						>
+							<span dir="ltr" className="font-mono text-[11px]">
+								{code}
+							</span>
+							{nameOf(code)}
+							<button
+								type="button"
+								aria-label={`${t("delete")} ${code}`}
+								className="shrink-0 text-icon hover:opacity-70"
+								onClick={() => toggle(code)}
+							>
+								<IconX size={13} stroke={2} />
+							</button>
+						</span>
+					))}
+				</div>
+			)}
+			<div className="relative">
+				<IconSearch
+					size={16}
+					className="pointer-events-none absolute start-3 top-1/2 z-10 -translate-y-1/2 text-icon"
+				/>
+				<Input
+					className="ps-9"
+					type="search"
+					placeholder={t("geoSearchCountries")}
+					aria-label={t("geoSearchCountries")}
+					value={query}
+					onFocus={() => setOpen(true)}
+					onChange={(e) => {
+						setQuery(e.target.value);
+						setOpen(true);
+					}}
+				/>
+			</div>
+			{open && (
+				<div className="absolute inset-x-0 top-full z-30 mt-1.5 max-h-56 overflow-y-auto rounded-[9px] border bg-popover p-1 shadow-lg">
+					{filtered.length === 0 ? (
+						<div className="px-2.5 py-2 text-[13px] text-muted-foreground">{t("empty")}</div>
+					) : (
+						filtered.map(({ code, name }) => {
+							const active = selected.includes(code);
+							return (
+								<button
+									key={code}
+									type="button"
+									aria-pressed={active}
+									className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-start text-[13px] hover:bg-muted ${active ? "bg-icon-tile/60 font-medium" : ""}`}
+									onMouseDown={(e) => e.preventDefault()}
+									onClick={() => toggle(code)}
+								>
+									<span className="flex size-4 shrink-0 items-center justify-center text-icon">
+										{active && <IconCheck size={14} stroke={2} />}
+									</span>
+									<span dir="ltr" className="w-7 shrink-0 font-mono text-[11.5px] text-muted-foreground">
+										{code}
+									</span>
+									<span className="min-w-0 truncate">{name}</span>
+								</button>
+							);
+						})
+					)}
+				</div>
+			)}
+		</div>
+	);
+}
+
+/**
+ * Load-balancing + geo-routing section of the proxy host form. Writes
+ * only the keys the user actually touches: a legacy host opened and
+ * saved untouched sends no upstreams/lb/health/geo keys at all, while
+ * opting into load balancing (>= 2 upstreams) materializes the
+ * algorithm and health-check defaults so the payload is complete.
+ */
+function LbGeoSection({
+	values,
+	set,
+}: {
+	values: Record<string, unknown>;
+	set: (key: string, value: unknown) => void;
+}) {
+	const { t, lang } = useLocale();
+	const toast = useToast();
+	const upstreams = asUpstreams(values.upstreams);
+	const geoRules = asGeoRules(values.geo_rules);
+	const health = asHealth(values.health_check);
+	const algorithm = (values.lb_algorithm as LbAlgorithm) ?? "round_robin";
+
+	const [geoStatus, setGeoStatus] = useState<GeoIpStatus | null | undefined>(undefined);
+	const [geoBusy, setGeoBusy] = useState(false);
+	useEffect(() => {
+		let cancelled = false;
+		api
+			.geoipStatus()
+			.then((s) => {
+				if (!cancelled) setGeoStatus(s);
+			})
+			.catch(() => {
+				if (!cancelled) setGeoStatus(null);
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, []);
+	const updateGeoDb = async () => {
+		if (geoBusy) return;
+		setGeoBusy(true);
+		try {
+			setGeoStatus(await api.geoipUpdate());
+			toast.push("success", t("geoDbUpdateOk"));
+		} catch {
+			toast.push("error", t("geoDbUpdateFailed"));
+		} finally {
+			setGeoBusy(false);
+		}
+	};
+
+	const setUpstreams = (next: ProxyUpstream[]) => {
+		set("upstreams", next);
+		if (next.length >= 2) {
+			if (values.lb_algorithm === undefined) set("lb_algorithm", "round_robin");
+			if (values.health_check === undefined) set("health_check", { ...DEFAULT_HEALTH });
+		}
+	};
+	const patchUpstream = (i: number, patch: Partial<ProxyUpstream>) =>
+		setUpstreams(upstreams.map((u, j) => (j === i ? { ...u, ...patch } : u)));
+	const patchRule = (i: number, patch: Partial<GeoRule>) =>
+		set(
+			"geo_rules",
+			geoRules.map((r, j) => (j === i ? { ...r, ...patch } : r)),
+		);
+	const patchHealth = (patch: Partial<HealthCheck>) => set("health_check", { ...health, ...patch });
+
+	const num = (v: string) => (v === "" ? 0 : Number(v));
+
+	return (
+		<div className="grid items-start gap-[18px] lg:grid-cols-2">
+			{/* ---------- Load balancing ---------- */}
+			<Frame className="w-full">
+				<FrameHeader>
+					<FrameTitle className="flex items-center gap-2">
+						<IconScale size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("loadBalancing")}
+					</FrameTitle>
+					<FrameDescription className="lg:min-h-[60px]">{t("loadBalancingDesc")}</FrameDescription>
+				</FrameHeader>
+				<FramePanel>
+					<div className="flex flex-col gap-3">
+						{upstreams.length === 0 && (
+							<p className="text-[13px] leading-relaxed text-muted-foreground">{t("lbEmpty")}</p>
+						)}
+						{upstreams.length > 0 && (
+							<div className="flex items-end gap-1.5" aria-hidden="true">
+								<span className="min-w-0 flex-1">
+									<RowLabel icon={<IconServer size={16} stroke={1.5} />}>{t("hostShort")}</RowLabel>
+								</span>
+								<span className="w-[72px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none">
+									<RowLabel icon={<IconRoute size={16} stroke={1.5} />}>{t("portShort")}</RowLabel>
+								</span>
+								<span className="w-[60px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none">
+									<RowLabel icon={<IconWeight size={16} stroke={1.5} />}>{t("upstreamWeight")}</RowLabel>
+								</span>
+								<span className="w-9 shrink-0" />
+							</div>
+						)}
+						{upstreams.map((u, i) => (
+							<div key={i} className="flex items-center gap-1.5">
+								<Input
+									className="min-w-0 flex-1"
+									dir="ltr"
+									placeholder={t("forwardHost")}
+									aria-label={`${t("forwardHost")} ${i + 1}`}
+									value={u.host}
+									onChange={(e) => patchUpstream(i, { host: e.target.value })}
+								/>
+								<Input
+									className="w-[72px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+									dir="ltr"
+									type="number"
+									min={1}
+									max={65535}
+									placeholder={t("forwardPort")}
+									aria-label={`${t("forwardPort")} ${i + 1}`}
+									value={u.port || ""}
+									onChange={(e) => patchUpstream(i, { port: num(e.target.value) })}
+								/>
+								<Input
+									className="w-[60px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+									dir="ltr"
+									type="number"
+									min={1}
+									placeholder={t("upstreamWeight")}
+									aria-label={`${t("upstreamWeight")} ${i + 1}`}
+									value={u.weight || ""}
+									onChange={(e) => patchUpstream(i, { weight: num(e.target.value) })}
+								/>
+								<Button
+									variant="ghost-danger"
+									iconOnly
+									className="shrink-0"
+									aria-label={t("delete")}
+									onClick={() => setUpstreams(upstreams.filter((_, j) => j !== i))}
+								>
+									<IconTrash size={18} />
+								</Button>
+							</div>
+						))}
+						<Button
+							className="w-full border-dashed"
+							onClick={() => setUpstreams([...upstreams, { host: "", port: 80, weight: 1 }])}
+						>
+							<IconPlus size={15} /> {t("addUpstream")}
+						</Button>
+						{upstreams.length === 1 && (
+							<p className="flex items-center gap-1.5 text-[12.5px] text-muted-foreground">
+								<IconAlertTriangle size={15} stroke={1.5} className="shrink-0 text-icon" />
+								{t("lbSingleHint")}
+							</p>
+						)}
+						{upstreams.length >= 2 && (
+							<>
+								<div>
+									<RowLabel icon={<IconArrowsShuffle size={16} stroke={1.5} />}>{t("lbAlgorithm")}</RowLabel>
+									<SelectField
+										value={algorithm}
+										ariaLabel={t("lbAlgorithm")}
+										onChange={(v) => set("lb_algorithm", v)}
+										options={[
+											{ value: "round_robin", label: t("lbRoundRobin") },
+											{ value: "least_connections", label: t("lbLeastConnections") },
+											{ value: "weighted", label: t("lbWeighted") },
+											{ value: "ip_hash", label: t("lbIpHash") },
+										]}
+									/>
+								</div>
+								<div className="rounded-xl border bg-muted p-3">
+									<div className="flex items-center justify-between gap-3">
+										<div className="min-w-0">
+											<span className="flex items-center gap-1.5 text-[13.5px] font-medium">
+												<IconHeartbeat size={16} stroke={1.5} className="shrink-0 text-icon" />
+												{t("healthCheck")}
+											</span>
+											<span className="mt-0.5 block text-[12px] leading-normal text-muted-foreground">
+												{t("healthCheckDesc")}
+											</span>
+										</div>
+										<Switch checked={health.enabled} onChange={(c) => patchHealth({ enabled: c })} />
+									</div>
+									{health.enabled && (
+										<div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1.6fr)_76px_64px]">
+											<div className="min-w-0">
+												<RowLabel icon={<IconRoute size={16} stroke={1.5} />}>{t("path")}</RowLabel>
+												<Input
+													dir="ltr"
+													aria-label={t("healthPath")}
+													value={health.path}
+													onChange={(e) => patchHealth({ path: e.target.value })}
+												/>
+											</div>
+											<div className="min-w-0">
+												<RowLabel icon={<IconClock size={16} stroke={1.5} />}>{t("healthIntervalShort")}</RowLabel>
+												<Input
+													className="[&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+													dir="ltr"
+													type="number"
+													min={1}
+													aria-label={t("healthInterval")}
+													value={health.interval_seconds || ""}
+													onChange={(e) => patchHealth({ interval_seconds: num(e.target.value) })}
+												/>
+											</div>
+											<div className="min-w-0">
+												<RowLabel icon={<IconActivity size={16} stroke={1.5} />}>
+													{t("status")}
+												</RowLabel>
+												<Input
+													className="[&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+													dir="ltr"
+													type="number"
+													min={100}
+													max={599}
+													aria-label={t("healthExpectedStatus")}
+													value={health.expected_status || ""}
+													onChange={(e) => patchHealth({ expected_status: num(e.target.value) })}
+												/>
+											</div>
+										</div>
+									)}
+								</div>
+							</>
+						)}
+					</div>
+				</FramePanel>
+			</Frame>
+
+			{/* ---------- Geo routing ---------- */}
+			<Frame className="w-full">
+				<FrameHeader>
+					<FrameTitle className="flex items-center gap-2">
+						<IconWorld size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("geoRouting")}
+					</FrameTitle>
+					<FrameDescription className="lg:min-h-[60px]">{t("geoRoutingDesc")}</FrameDescription>
+				</FrameHeader>
+				<FramePanel>
+					<div className="flex flex-col gap-3">
+						<div className="flex flex-col items-stretch gap-2 rounded-xl border bg-muted p-3">
+							<span className="flex items-start gap-2 text-[12.5px] leading-relaxed">
+								<IconDatabase size={16} stroke={1.5} className="mt-0.5 shrink-0 text-icon" />
+								<span className="min-w-0">
+								{geoStatus?.loaded ? (
+									<>
+										{t("geoDbLoaded")}
+										{geoStatus.updated_at != null && (
+											<span className="text-muted-foreground">
+												{" · "}
+												{t("geoDbUpdated")}:{" "}
+												{new Intl.DateTimeFormat(lang === "fa" ? "fa-IR" : "en-US", {
+													dateStyle: "medium",
+												}).format(new Date(geoStatus.updated_at * 1000))}
+											</span>
+										)}
+										{geoStatus.attribution && (
+											<span className="block text-[11.5px] text-muted-foreground">{geoStatus.attribution}</span>
+										)}
+									</>
+								) : (
+									t("geoDbNotLoaded")
+								)}
+								</span>
+							</span>
+							<Button size="sm" disabled={geoBusy} onClick={() => void updateGeoDb()}>
+								<IconRefresh size={15} className={geoBusy ? "animate-spin" : undefined} />
+								{t("geoDbUpdate")}
+							</Button>
+						</div>
+						{geoRules.length === 0 && (
+							<p className="text-[13px] leading-relaxed text-muted-foreground">{t("geoEmpty")}</p>
+						)}
+						{geoRules.map((rule, i) => (
+							<div key={i} className="flex flex-col gap-3 rounded-xl border bg-muted p-3">
+								<CountryPicker
+									selected={rule.countries}
+									onChange={(countries) => patchRule(i, { countries })}
+								/>
+								<div className="flex items-center gap-1.5">
+									<Input
+										className="min-w-0 flex-1"
+										dir="ltr"
+										placeholder={t("forwardHost")}
+										aria-label={`${t("geoRouting")} ${t("forwardHost")} ${i + 1}`}
+										value={rule.host}
+										onChange={(e) => patchRule(i, { host: e.target.value })}
+									/>
+									<Input
+										className="w-[72px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+										dir="ltr"
+										type="number"
+										min={1}
+										max={65535}
+										placeholder={t("forwardPort")}
+										aria-label={`${t("geoRouting")} ${t("forwardPort")} ${i + 1}`}
+										value={rule.port || ""}
+										onChange={(e) => patchRule(i, { port: num(e.target.value) })}
+									/>
+									<Button
+										variant="ghost-danger"
+										iconOnly
+										className="shrink-0"
+										aria-label={t("delete")}
+										onClick={() => set("geo_rules", geoRules.filter((_, j) => j !== i))}
+									>
+										<IconTrash size={18} />
+									</Button>
+								</div>
+							</div>
+						))}
+						<Button
+							className="w-full border-dashed"
+							onClick={() => set("geo_rules", [...geoRules, { countries: [], host: "", port: 80 }])}
+						>
+							<IconPlus size={15} /> {t("geoAddRule")}
+						</Button>
+					</div>
+				</FramePanel>
+			</Frame>
+		</div>
+	);
+}
+
 export function ProxyHostsPage() {
 	const { t } = useLocale();
 	const { certs, lists } = useSelectOptions();
-	const res = useMemo(() => coerce(proxyRes, ["certificate_id", "access_list_id", "forward_port"]), [certs, lists]);
+	const res = useMemo(() => {
+		const base = coerce(proxyRes, ["certificate_id", "access_list_id", "forward_port"]);
+		const strip = (b: Partial<ProxyHost>) => {
+			const out = { ...(b as Record<string, unknown>) };
+			delete out.__lb_geo;
+			if (Array.isArray(out.upstreams))
+				out.upstreams = (out.upstreams as ProxyUpstream[]).map((u) => ({
+					host: u.host.trim(),
+					port: Number(u.port),
+					weight: Number(u.weight),
+				}));
+			if (Array.isArray(out.geo_rules))
+				out.geo_rules = (out.geo_rules as GeoRule[]).map((r) => ({
+					countries: [...r.countries],
+					host: r.host.trim(),
+					port: Number(r.port),
+				}));
+			if (out.health_check && typeof out.health_check === "object") {
+				const h = out.health_check as HealthCheck;
+				out.health_check = {
+					enabled: Boolean(h.enabled),
+					path: h.path,
+					interval_seconds: Number(h.interval_seconds),
+					expected_status: Number(h.expected_status),
+				};
+			}
+			return out as Partial<ProxyHost>;
+		};
+		return {
+			...base,
+			create: (b: Partial<ProxyHost>) => base.create(strip(b)),
+			update: (id: number, b: Partial<ProxyHost>) => base.update(id, strip(b)),
+		};
+	}, [certs, lists]);
 	const fields: FieldDef[] = [
 		{ key: "domain_names", label: "domains", type: "domains", required: true },
 		{ key: "forward_scheme", label: "scheme", type: "select", options: schemeOptions, row: "forward", width: 144 },
@@ -103,12 +630,57 @@ export function ProxyHostsPage() {
 			type: "select",
 			options: [{ value: "", label: t("none") }, ...lists.map((l) => ({ value: String(l.id), label: l.name }))],
 		},
+		{
+			key: "__lb_geo",
+			label: "loadBalancing",
+			type: "custom",
+			render: ({ values, set }) => <LbGeoSection values={values} set={set} />,
+			validateValues: (values) => {
+				const validPort = (p: unknown) => Number.isInteger(Number(p)) && Number(p) >= 1 && Number(p) <= 65535;
+				for (const u of asUpstreams(values.upstreams))
+					if (!u.host?.trim() || !validPort(u.port) || !(Number(u.weight) >= 1)) return t("lbValidation");
+				const health = values.health_check as HealthCheck | undefined;
+				if (
+					health?.enabled &&
+					(!health.path?.startsWith("/") ||
+						!(Number(health.interval_seconds) >= 1) ||
+						Number(health.expected_status) < 100 ||
+						Number(health.expected_status) > 599)
+				)
+					return t("healthValidation");
+				for (const r of asGeoRules(values.geo_rules))
+					if (!r.countries?.length || !r.host?.trim() || !validPort(r.port)) return t("geoValidation");
+				return undefined;
+			},
+		},
 		{ key: "locations", label: "locations", type: "locations" },
 		{ key: "advanced_config", label: "advancedConfig", type: "textarea" },
 	];
 	const columns: Column<ProxyHost>[] = [
 		{ label: "domains", render: (r) => <DomainLinks domains={r.domain_names} /> },
-		{ label: "destination", render: (r) => <span dir="ltr">{`${r.forward_scheme}://${r.forward_host}:${r.forward_port}`}</span> },
+		{
+			label: "destination",
+			render: (r) => (
+				<span className="inline-flex flex-wrap items-center gap-2">
+					<span dir="ltr">{`${r.forward_scheme}://${r.forward_host}:${r.forward_port}`}</span>
+					{(r.upstreams?.length ?? 0) > 1 && (
+						<span
+							dir="ltr"
+							className="inline-flex items-center gap-1 rounded-full bg-icon-tile px-2 py-0.5 text-[11px] font-semibold text-icon-active"
+						>
+							<IconScale size={12} stroke={1.5} />
+							LB ×{r.upstreams!.length}
+						</span>
+					)}
+					{(r.geo_rules?.length ?? 0) > 0 && (
+						<span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-muted-foreground">
+							<IconWorld size={14} stroke={1.5} className="text-icon" />
+							{r.geo_rules!.length}
+						</span>
+					)}
+				</span>
+			),
+		},
 		{
 			label: "ssl",
 			render: (r) =>
@@ -137,7 +709,9 @@ export function ProxyHostsPage() {
 			resource={res}
 			columns={columns}
 			fields={fields}
-			searchText={(r) => `${r.domain_names.join(" ")} ${r.forward_host}`}
+			searchText={(r) =>
+				`${r.domain_names.join(" ")} ${r.forward_host} ${(r.upstreams ?? []).map((u) => u.host).join(" ")} ${(r.geo_rules ?? []).flatMap((g) => g.countries).join(" ")}`
+			}
 			defaults={{
 				domain_names: [],
 				forward_scheme: "http",

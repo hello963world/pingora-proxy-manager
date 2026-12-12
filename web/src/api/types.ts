@@ -5,6 +5,31 @@ export interface HostLocation {
 	forward_port: number;
 }
 
+/** One load-balancer upstream of a proxy host. */
+export interface ProxyUpstream {
+	host: string;
+	port: number;
+	weight: number;
+}
+
+export type LbAlgorithm = "round_robin" | "least_connections" | "weighted" | "ip_hash";
+
+/** Active health-check settings for a load-balanced proxy host. */
+export interface HealthCheck {
+	enabled: boolean;
+	path: string;
+	interval_seconds: number;
+	expected_status: number;
+}
+
+/** Country-based routing rule: clients from `countries` (ISO 3166
+    alpha-2) go to this upstream instead of the normal/LB path. */
+export interface GeoRule {
+	countries: string[];
+	host: string;
+	port: number;
+}
+
 export interface ProxyHost {
 	id: number;
 	domain_names: string[];
@@ -22,6 +47,12 @@ export interface ProxyHost {
 	    before the field existed, where it defaults to on. */
 	error_pages?: boolean;
 	access_list_id: number | null;
+	/** Load-balancer upstreams; empty/absent = legacy single
+	    forward_host/forward_port destination. */
+	upstreams?: ProxyUpstream[];
+	lb_algorithm?: LbAlgorithm;
+	health_check?: HealthCheck;
+	geo_rules?: GeoRule[];
 	locations: HostLocation[];
 	advanced_config: string;
 	enabled: boolean;

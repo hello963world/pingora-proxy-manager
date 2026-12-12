@@ -18,7 +18,8 @@ export type FieldType =
 	| "domains"
 	| "locations"
 	| "authItems"
-	| "clients";
+	| "clients"
+	| "custom";
 
 export interface FieldDef {
 	key: string;
@@ -35,6 +36,15 @@ export interface FieldDef {
 	width?: number;
 	/** Pair consecutive `half` fields in a 2-column grid instead of full width. */
 	half?: boolean;
+	/** Custom section renderer (type "custom"): receives the whole form
+	    values plus a key setter, for editors spanning several model keys
+	    (e.g. load balancing + geo routing on proxy hosts). The field's
+	    own `key` is a sentinel and must be stripped by the caller before
+	    the payload is sent. */
+	render?: (ctx: { values: Values; set: (key: string, value: unknown) => void }) => ReactNode;
+	/** Whole-form validation for custom sections; return an error string
+	    to block submit (shown under the section). */
+	validateValues?: (values: Values) => string | undefined;
 }
 
 type Values = Record<string, unknown>;
@@ -76,13 +86,25 @@ function FieldInput({
 	value,
 	onChange,
 	invalid,
+	values,
+	setValue,
 }: {
 	field: FieldDef;
 	value: unknown;
 	onChange: (v: unknown) => void;
 	invalid?: string;
+	values?: Values;
+	setValue?: (key: string, v: unknown) => void;
 }) {
 	const { t } = useLocale();
+	if (field.type === "custom") {
+		return (
+			<Field invalid={Boolean(invalid)}>
+				{field.render?.({ values: values ?? {}, set: setValue ?? (() => {}) })}
+				{invalid && <FormError>{invalid}</FormError>}
+			</Field>
+		);
+	}
 	if (field.type === "checkbox") {
 		// coss settings-row inside a Field: label + description at the
 		// start, switch at the end. FieldLabel is a real <label> bound to
@@ -353,6 +375,10 @@ export function EntityForm({
 			else if (f.validate === "port" && v !== "" && v != null && (Number(v) < 1 || Number(v) > 65535))
 				errs[f.key] = t("validationPort");
 			else if (f.validate === "password" && v && String(v).length < 9) errs[f.key] = t("validationPassword");
+			if (!errs[f.key] && f.validateValues) {
+				const msg = f.validateValues(values);
+				if (msg) errs[f.key] = msg;
+			}
 		}
 		setErrors(errs);
 		if (Object.keys(errs).length) return;
@@ -371,7 +397,7 @@ export function EntityForm({
 		}
 	};
 
-	const wide = fields.some((f) => SUBTABLE_TYPES.includes(f.type));
+	const wide = fields.some((f) => SUBTABLE_TYPES.includes(f.type) || f.type === "custom");
 	const blocks = layoutBlocks(fields);
 
 	const renderField = (f: FieldDef) => (
@@ -380,6 +406,16 @@ export function EntityForm({
 			field={f}
 			value={values[f.key]}
 			invalid={errors[f.key]}
+			values={values}
+			setValue={(key, v) => {
+				setValues((p) => ({ ...p, [key]: v }));
+				setErrors((p) => {
+					if (!(f.key in p)) return p;
+					const next = { ...p };
+					delete next[f.key];
+					return next;
+				});
+			}}
 			onChange={(v) => {
 				setValues((p) => ({ ...p, [f.key]: v }));
 				setErrors((p) => {

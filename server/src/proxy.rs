@@ -16,11 +16,13 @@ use pingora::tls::x509::X509;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::access;
 use crate::errpage;
-use crate::model::{ProxyHost, Snapshot};
+use crate::model::{GeoRule, ProxyHost, Snapshot, Upstream};
 
 pub type SharedSnapshot = Arc<RwLock<Snapshot>>;
 
@@ -212,6 +214,14 @@ async fn redirect_to_https(session: &mut Session, host: &str) -> Result<bool> {
 
 pub struct Ctx {
     upstream: Option<(String, String, u16)>, // (scheme, host, port)
+    /// Ordered upstream candidates (Wave G): LB pick first, then
+    /// fallbacks. upstream_peer walks this list applying the SSRF
+    /// guard and DNS resolution per candidate.
+    candidates: Vec<Candidate>,
+    /// Pool member currently charged with this request's in-flight
+    /// count (incremented at selection, decremented in logging).
+    /// Also the passive-health target on connect failure.
+    lb_member: Option<Arc<MemberState>>,
     hsts: bool,
     strip_auth: bool,
     /// Request start, for the request log's latency measurement. Set
@@ -359,8 +369,481 @@ async fn resolve_upstream_ip(host: &str, port: u16) -> Option<IpAddr> {
     resolved
 }
 
+// ---------- load balancing + geo routing (Wave G) ----------
+//
+// Per-host runtime state lives in a process-wide registry keyed by
+// proxy-host id, NOT in the snapshot: the snapshot is swapped whole
+// every 5s and must not reset round-robin counters, in-flight counts
+// or health marks. Member state is keyed by (host, port) inside the
+// host entry, so editing weights/algorithms keeps health history,
+// while a removed member's state is simply never looked up again.
+
+struct MemberHealth {
+    /// Passive-health down mark: skip until this instant.
+    down_until: Option<Instant>,
+    /// Next passive backoff, seconds: starts 30, doubles per
+    /// consecutive connect failure, capped at 300 (5min).
+    backoff_secs: u64,
+    /// Consecutive active-probe failures.
+    probe_fails: u32,
+    /// Active-health down mark (2 consecutive probe failures; one
+    /// probe success clears it).
+    active_down: bool,
+}
+
+pub(crate) struct MemberState {
+    inflight: AtomicI64,
+    /// Smooth-weighted-round-robin current weight.
+    swrr_current: Mutex<i64>,
+    health: Mutex<MemberHealth>,
+}
+
+impl MemberState {
+    fn new() -> Self {
+        MemberState {
+            inflight: AtomicI64::new(0),
+            swrr_current: Mutex::new(0),
+            health: Mutex::new(MemberHealth {
+                down_until: None,
+                backoff_secs: 30,
+                probe_fails: 0,
+                active_down: false,
+            }),
+        }
+    }
+
+    fn is_healthy(&self, now: Instant) -> bool {
+        let h = self.health.lock().unwrap();
+        !h.active_down && h.down_until.map(|t| t <= now).unwrap_or(true)
+    }
+
+    /// Passive health: a connect (or DNS) failure marks the member
+    /// down for the current backoff, then doubles it (30s → 5min).
+    fn mark_connect_failure(&self, now: Instant) {
+        let mut h = self.health.lock().unwrap();
+        h.down_until = Some(now + Duration::from_secs(h.backoff_secs));
+        h.backoff_secs = (h.backoff_secs * 2).min(300);
+    }
+
+    /// A real upstream response proves the member is up: clear both
+    /// passive and active down marks and reset the backoff ladder.
+    fn mark_success(&self) {
+        let mut h = self.health.lock().unwrap();
+        h.down_until = None;
+        h.backoff_secs = 30;
+        h.probe_fails = 0;
+        h.active_down = false;
+    }
+
+    /// Active health: 2 consecutive probe failures mark down, one
+    /// success marks up.
+    fn probe_result(&self, ok: bool) {
+        let mut h = self.health.lock().unwrap();
+        if ok {
+            h.probe_fails = 0;
+            h.active_down = false;
+        } else {
+            h.probe_fails += 1;
+            if h.probe_fails >= 2 {
+                h.active_down = true;
+            }
+        }
+    }
+}
+
+struct HostLb {
+    rr: AtomicU64,
+    members: Mutex<HashMap<(String, u16), Arc<MemberState>>>,
+    /// Serializes smooth-WRR current-weight updates per host.
+    swrr_lock: Mutex<()>,
+}
+
+fn lb_registry() -> &'static Mutex<HashMap<i64, Arc<HostLb>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<i64, Arc<HostLb>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn host_lb(host_id: i64) -> Arc<HostLb> {
+    lb_registry()
+        .lock()
+        .unwrap()
+        .entry(host_id)
+        .or_insert_with(|| {
+            Arc::new(HostLb {
+                rr: AtomicU64::new(0),
+                members: Mutex::new(HashMap::new()),
+                swrr_lock: Mutex::new(()),
+            })
+        })
+        .clone()
+}
+
+fn member_state(host_id: i64, host: &str, port: u16) -> Arc<MemberState> {
+    host_lb(host_id)
+        .members
+        .lock()
+        .unwrap()
+        .entry((host.to_string(), port))
+        .or_insert_with(|| Arc::new(MemberState::new()))
+        .clone()
+}
+
+/// Pick one pool member index by the host's algorithm, among healthy
+/// members. When every member is down the pick fails open over the
+/// whole pool — trying a possibly-recovered member beats a hard 503.
+fn pick_index(
+    algorithm: &str,
+    members: &[Upstream],
+    states: &[Arc<MemberState>],
+    lb: &HostLb,
+    client_ip: Option<IpAddr>,
+    now: Instant,
+) -> usize {
+    debug_assert_eq!(members.len(), states.len());
+    let healthy: Vec<usize> = (0..members.len())
+        .filter(|&i| states[i].is_healthy(now))
+        .collect();
+    // Fail open over the whole pool when every member is down.
+    let all: Vec<usize> = (0..members.len()).collect();
+    let candidates: &[usize] = if healthy.is_empty() { &all } else { &healthy };
+    match algorithm {
+        "weighted" => {
+            // Smooth weighted round robin (nginx): each candidate's
+            // current weight grows by its weight, the max wins and
+            // pays back the candidate total.
+            let _guard = lb.swrr_lock.lock().unwrap();
+            let total: i64 = candidates.iter().map(|&i| members[i].weight.max(1) as i64).sum();
+            let mut best = candidates[0];
+            let mut best_current = i64::MIN;
+            for &i in candidates {
+                let mut current = lb_member_current(&states[i]);
+                *current += members[i].weight.max(1) as i64;
+                if *current > best_current {
+                    best_current = *current;
+                    best = i;
+                }
+            }
+            *lb_member_current(&states[best]) -= total;
+            best
+        }
+        "least_connections" => {
+            let min = candidates
+                .iter()
+                .map(|&i| states[i].inflight.load(Ordering::Relaxed))
+                .min()
+                .unwrap_or(0);
+            let ties: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&i| states[i].inflight.load(Ordering::Relaxed) == min)
+                .collect();
+            ties[(lb.rr.fetch_add(1, Ordering::Relaxed) as usize) % ties.len()]
+        }
+        "ip_hash" => {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            client_ip.hash(&mut hasher);
+            candidates[(hasher.finish() as usize) % candidates.len()]
+        }
+        // "round_robin" and anything unknown (validation whitelists
+        // the stored value; this is the safe fallback).
+        _ => candidates[(lb.rr.fetch_add(1, Ordering::Relaxed) as usize) % candidates.len()],
+    }
+}
+
+fn lb_member_current(state: &MemberState) -> std::sync::MutexGuard<'_, i64> {
+    state.swrr_current.lock().unwrap()
+}
+
+/// First geo rule whose country list contains `country`.
+fn geo_rule_for<'a>(rules: &'a [GeoRule], country: Option<&str>) -> Option<&'a GeoRule> {
+    let country = country?;
+    rules
+        .iter()
+        .find(|r| r.countries.iter().any(|c| c.eq_ignore_ascii_case(country)))
+}
+
+/// One upstream candidate for a request, in preference order. The
+/// data plane tries them in order at connect time (SSRF guard + DNS
+/// per candidate), so an unresolvable selected member falls through
+/// to the next healthy alternative instead of a branded 523.
+#[derive(Clone)]
+struct Candidate {
+    scheme: String,
+    host: String,
+    port: u16,
+    /// Pool member state for in-flight counting and passive health;
+    /// None for location/geo/legacy single targets.
+    member: Option<Arc<MemberState>>,
+}
+
+/// Ordered upstream candidates for one request. Precedence:
+/// matching location (path-specific, pre-Wave-G behavior) → geo rule
+/// for the client's country → load-balancer pool pick (+ remaining
+/// members as connect-time fallbacks, healthy first) → legacy
+/// single forward target.
+fn build_candidates(
+    entry: &ProxyHost,
+    path: &str,
+    client_ip: Option<IpAddr>,
+    country: Option<&str>,
+) -> Vec<Candidate> {
+    if let Some((scheme, host, port)) = ManagerProxy::location_upstream(entry, path) {
+        return vec![Candidate { scheme, host, port, member: None }];
+    }
+    if let Some(rule) = geo_rule_for(&entry.geo_rules, country) {
+        return vec![Candidate {
+            scheme: entry.forward_scheme.clone(),
+            host: rule.host.clone(),
+            port: rule.port,
+            member: None,
+        }];
+    }
+    if !entry.upstreams.is_empty() {
+        let lb = host_lb(entry.id);
+        let states: Vec<Arc<MemberState>> = entry
+            .upstreams
+            .iter()
+            .map(|u| member_state(entry.id, &u.host, u.port))
+            .collect();
+        let now = Instant::now();
+        let pick = pick_index(
+            &entry.lb_algorithm,
+            &entry.upstreams,
+            &states,
+            &lb,
+            client_ip,
+            now,
+        );
+        if states.iter().all(|s| !s.is_healthy(now)) {
+            log::warn!(
+                "proxy host {}: all {} upstream members marked down; failing open",
+                entry.id,
+                entry.upstreams.len()
+            );
+        }
+        let mut order = vec![pick];
+        // Fallbacks: remaining healthy members first (configured
+        // order), then down members.
+        for want_healthy in [true, false] {
+            for i in 0..entry.upstreams.len() {
+                if i != pick && states[i].is_healthy(now) == want_healthy {
+                    order.push(i);
+                }
+            }
+        }
+        return order
+            .into_iter()
+            .map(|i| Candidate {
+                scheme: entry.forward_scheme.clone(),
+                host: entry.upstreams[i].host.clone(),
+                port: entry.upstreams[i].port,
+                member: Some(states[i].clone()),
+            })
+            .collect();
+    }
+    vec![Candidate {
+        scheme: entry.forward_scheme.clone(),
+        host: entry.forward_host.clone(),
+        port: entry.forward_port,
+        member: None,
+    }]
+}
+
+// ---------- active health probes ----------
+//
+// One probe thread per host that has >1 upstreams AND health checks
+// enabled; none otherwise (resource discipline). The supervisor tick
+// piggybacks on the snapshot poller's 5s loop in main.rs and
+// reconciles the running set against the live snapshot, so config
+// edits start/stop/replace probes without a restart.
+
+struct ProbeTask {
+    stop: Arc<AtomicBool>,
+    fingerprint: String,
+}
+
+fn probe_tasks() -> &'static Mutex<HashMap<i64, ProbeTask>> {
+    static TASKS: OnceLock<Mutex<HashMap<i64, ProbeTask>>> = OnceLock::new();
+    TASKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone)]
+struct ProbeConfig {
+    host_id: i64,
+    scheme: String,
+    members: Vec<Upstream>,
+    path: String,
+    interval: Duration,
+    expected_status: u16,
+    allow_private: bool,
+    panel_managed: bool,
+}
+
+pub fn health_supervisor_tick(snapshot: &SharedSnapshot) {
+    let snap = snapshot.read().unwrap().clone();
+    let mut desired: HashMap<i64, (String, ProbeConfig)> = HashMap::new();
+    for host in &snap.proxy_hosts {
+        if !host.enabled || host.upstreams.len() <= 1 || !host.health_check.enabled {
+            continue;
+        }
+        let cfg = ProbeConfig {
+            host_id: host.id,
+            scheme: host.forward_scheme.clone(),
+            members: host.upstreams.clone(),
+            path: if host.health_check.path.is_empty() {
+                "/".to_string()
+            } else {
+                host.health_check.path.clone()
+            },
+            interval: Duration::from_secs(
+                host.health_check.interval_seconds.clamp(5, 600) as u64,
+            ),
+            expected_status: host.health_check.expected_status,
+            allow_private: snap.allow_private_upstreams,
+            panel_managed: snap.panel_proxy_host_id == Some(host.id),
+        };
+        let fingerprint = format!(
+            "{}|{:?}|{}|{:?}|{}|{}|{}",
+            cfg.scheme,
+            cfg.members
+                .iter()
+                .map(|u| format!("{}:{}:{}", u.host, u.port, u.weight))
+                .collect::<Vec<_>>(),
+            cfg.path,
+            cfg.interval,
+            cfg.expected_status,
+            cfg.allow_private,
+            cfg.panel_managed
+        );
+        desired.insert(host.id, (fingerprint, cfg));
+    }
+
+    let mut tasks = probe_tasks().lock().unwrap();
+    // Stop tasks whose host no longer qualifies or whose config changed.
+    let stale: Vec<i64> = tasks
+        .iter()
+        .filter(|(id, task)| {
+            desired
+                .get(id)
+                .map(|(fp, _)| fp != &task.fingerprint)
+                .unwrap_or(true)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for id in stale {
+        if let Some(task) = tasks.remove(&id) {
+            task.stop.store(true, Ordering::SeqCst);
+        }
+    }
+    // Start tasks for newly qualifying hosts.
+    for (id, (fingerprint, cfg)) in desired {
+        if tasks.contains_key(&id) {
+            continue;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        std::thread::spawn(move || probe_loop(cfg, thread_stop));
+        tasks.insert(id, ProbeTask { stop, fingerprint });
+    }
+}
+
+fn probe_loop(cfg: ProbeConfig, stop: Arc<AtomicBool>) {
+    loop {
+        for member in &cfg.members {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let ok = probe_one(&cfg, member);
+            member_state(cfg.host_id, &member.host, member.port).probe_result(ok);
+        }
+        // Sleep the interval in 1s slices so config changes stop
+        // the task promptly.
+        let mut waited = Duration::ZERO;
+        while waited < cfg.interval {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let slice = Duration::from_secs(1).min(cfg.interval - waited);
+            std::thread::sleep(slice);
+            waited += slice;
+        }
+    }
+}
+
+/// One active probe: resolve, TCP connect (3s), and for plain-HTTP
+/// upstreams a real `GET <path>` whose status must match
+/// `expected_status` (0 = any status < 500). HTTPS upstreams are
+/// probed at TCP level only — terminating TLS in the probe would
+/// need a second TLS stack; connect success still catches dead
+/// members, and passive health covers the rest. The SSRF guard
+/// applies exactly as at connect time: a blocked target is reported
+/// down without connecting.
+fn probe_one(cfg: &ProbeConfig, member: &Upstream) -> bool {
+    use std::io::{Read, Write};
+    if !cfg.allow_private {
+        let panel_loopback = cfg.panel_managed
+            && member
+                .host
+                .parse::<IpAddr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false);
+        if !panel_loopback
+            && crate::validate::forward_target_error(&member.host, false).is_some()
+        {
+            return false;
+        }
+    }
+    use std::net::ToSocketAddrs;
+    let Some(addr) = (member.host.as_str(), member.port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+    else {
+        return false;
+    };
+    let timeout = Duration::from_secs(3);
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    if cfg.scheme == "https" {
+        return true;
+    }
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: PingoraProxyManager-HealthCheck\r\nConnection: close\r\n\r\n",
+        cfg.path, member.host
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 1024];
+    let n = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return false,
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let status: Option<u16> = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok());
+    match status {
+        Some(code) if cfg.expected_status == 0 => code < 500,
+        Some(code) => code == cfg.expected_status,
+        None => false,
+    }
+}
+
 impl ManagerProxy {
-    fn resolve_upstream(host_entry: &ProxyHost, path: &str) -> (String, String, u16) {
+    /// Longest-prefix location match for `path`, if any. A matching
+    /// location is the most specific routing rule and wins over geo
+    /// rules and the load-balancer pool (see build_candidates).
+    fn location_upstream(
+        host_entry: &ProxyHost,
+        path: &str,
+    ) -> Option<(String, String, u16)> {
         let mut best: Option<&crate::model::Location> = None;
         for loc in &host_entry.locations {
             if path.starts_with(&loc.path)
@@ -369,18 +852,13 @@ impl ManagerProxy {
                 best = Some(loc);
             }
         }
-        match best {
-            Some(loc) => (
+        best.map(|loc| {
+            (
                 loc.forward_scheme.clone(),
                 loc.forward_host.clone(),
                 loc.forward_port,
-            ),
-            None => (
-                host_entry.forward_scheme.clone(),
-                host_entry.forward_host.clone(),
-                host_entry.forward_port,
-            ),
-        }
+            )
+        })
     }
 }
 
@@ -391,6 +869,8 @@ impl ProxyHttp for ManagerProxy {
     fn new_ctx(&self) -> Self::CTX {
         Ctx {
             upstream: None,
+            candidates: Vec::new(),
+            lb_member: None,
             hsts: false,
             strip_auth: false,
             panel_managed: false,
@@ -527,7 +1007,22 @@ impl ProxyHttp for ManagerProxy {
         // settings at build time) so upstream_peer can exempt exactly
         // this host's loopback upstream from the SSRF guard.
         ctx.panel_managed = snap.panel_proxy_host_id == Some(entry.id);
-        ctx.upstream = Some(Self::resolve_upstream(&entry, &path));
+        // Wave G routing: location → geo rule → LB pool → legacy.
+        // The GeoIP lookup runs only for hosts with geo rules.
+        let ip = client_ip(session);
+        let country = if entry.geo_rules.is_empty() {
+            None
+        } else {
+            ip.and_then(crate::geoip::country)
+        };
+        ctx.candidates = build_candidates(&entry, &path, ip, country.as_deref());
+        if let Some(first) = ctx.candidates.first() {
+            ctx.upstream = Some((first.scheme.clone(), first.host.clone(), first.port));
+            if let Some(member) = &first.member {
+                member.inflight.fetch_add(1, Ordering::Relaxed);
+                ctx.lb_member = Some(member.clone());
+            }
+        }
         Ok(false)
     }
 
@@ -536,55 +1031,95 @@ impl ProxyHttp for ManagerProxy {
         _session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
-        let (scheme, host, port) = ctx
-            .upstream
-            .clone()
-            .ok_or_else(|| Error::new_str("no route resolved"))?;
-        // SSRF guard at connect time (SECURITY-REVIEW #6): re-check the
-        // target against the live snapshot's opt-in on every new
-        // connection, so a DNS name that has started resolving to a
-        // loopback/private/link-local address since validation is still
-        // refused (the API validates at write time as well).
+        if ctx.candidates.is_empty() {
+            return Err(Error::new_str("no route resolved"));
+        }
+        // SSRF guard at connect time (SECURITY-REVIEW #6): re-check
+        // every candidate against the live snapshot's opt-in on every
+        // new connection, so a DNS name that has started resolving to
+        // a loopback/private/link-local address since validation is
+        // still refused (the API validates at write time as well).
+        // Candidates are tried in preference order (Wave G): a
+        // guard-blocked or unresolvable selected member falls through
+        // to the next alternative; the branded 503/523 is answered
+        // only when no candidate can be used.
         let allow_private = self.snapshot.read().unwrap().allow_private_upstreams;
-        if !allow_private {
-            // Single narrow exemption: the panel-managed host forwards
-            // to the admin API on loopback by design (panel domain
-            // feature). Only a loopback literal, only for that host —
-            // every other blocked target (private, link-local,
-            // metadata, and any non-loopback target even on the panel
-            // host) is still refused here.
-            let panel_loopback = ctx.panel_managed
-                && host
-                    .parse::<IpAddr>()
-                    .map(|ip| ip.is_loopback())
-                    .unwrap_or(false);
-            if !panel_loopback {
-                if let Some(msg) = crate::validate::forward_target_error(&host, false) {
-                    log::warn!("refusing upstream connection: {msg}");
-                    // No permitted upstream: branded 503, not a 500.
-                    ctx.error_override = Some(503);
-                    return Err(Error::new_str("upstream target blocked by SSRF guard"));
+        let mut saw_dns_failure = false;
+        for cand in ctx.candidates.clone() {
+            if !allow_private {
+                // Single narrow exemption: the panel-managed host
+                // forwards to the admin API on loopback by design
+                // (panel domain feature). Only a loopback literal,
+                // only for that host — every other blocked target
+                // (private, link-local, metadata, and any
+                // non-loopback target even on the panel host) is
+                // still refused here.
+                let panel_loopback = ctx.panel_managed
+                    && cand
+                        .host
+                        .parse::<IpAddr>()
+                        .map(|ip| ip.is_loopback())
+                        .unwrap_or(false);
+                if !panel_loopback {
+                    if let Some(msg) =
+                        crate::validate::forward_target_error(&cand.host, false)
+                    {
+                        log::warn!("refusing upstream connection: {msg}");
+                        continue;
+                    }
                 }
             }
+            // Resolve first (see resolve_upstream_ip): the peer is
+            // built from the address so Pingora never resolves — and
+            // never panics — on its own. A DNS failure marks a pool
+            // member down (passive health) and moves to the next
+            // candidate; 523 only when nothing resolves.
+            let Some(ip) = resolve_upstream_ip(&cand.host, cand.port).await else {
+                log::warn!("upstream DNS resolution failed for {}", cand.host);
+                saw_dns_failure = true;
+                if let Some(member) = &cand.member {
+                    member.mark_connect_failure(Instant::now());
+                }
+                continue;
+            };
+            // Charge the in-flight count to the member actually used.
+            let same_member = match (&ctx.lb_member, &cand.member) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_member {
+                if let Some(old) = ctx.lb_member.take() {
+                    old.inflight.fetch_sub(1, Ordering::Relaxed);
+                }
+                if let Some(member) = &cand.member {
+                    member.inflight.fetch_add(1, Ordering::Relaxed);
+                    ctx.lb_member = Some(member.clone());
+                }
+            }
+            ctx.upstream = Some((cand.scheme.clone(), cand.host.clone(), cand.port));
+            let use_tls = cand.scheme == "https";
+            let sni = if use_tls { cand.host.clone() } else { String::new() };
+            let mut peer =
+                Box::new(HttpPeer::new(SocketAddr::new(ip, cand.port), use_tls, sni));
+            // 3-6-9 timeout ladder (seconds), as proven in production use.
+            peer.options.connection_timeout = Some(std::time::Duration::from_secs(6));
+            peer.options.total_connection_timeout =
+                Some(std::time::Duration::from_secs(12));
+            peer.options.read_timeout = Some(std::time::Duration::from_secs(96));
+            peer.options.write_timeout = Some(std::time::Duration::from_secs(96));
+            peer.options.idle_timeout = Some(std::time::Duration::from_secs(126));
+            return Ok(peer);
         }
-        let use_tls = scheme == "https";
-        let sni = if use_tls { host.clone() } else { String::new() };
-        // Resolve first (see resolve_upstream_ip): a DNS failure is
-        // the branded 523, and the peer is built from the address so
-        // Pingora never resolves — and never panics — on its own.
-        let Some(ip) = resolve_upstream_ip(&host, port).await else {
-            log::warn!("upstream DNS resolution failed for {host}");
+        if saw_dns_failure {
             ctx.error_override = Some(523);
-            return Err(Error::new_str("upstream DNS resolution failed"));
-        };
-        let mut peer = Box::new(HttpPeer::new(SocketAddr::new(ip, port), use_tls, sni));
-        // 3-6-9 timeout ladder (seconds), as proven in production use.
-        peer.options.connection_timeout = Some(std::time::Duration::from_secs(6));
-        peer.options.total_connection_timeout = Some(std::time::Duration::from_secs(12));
-        peer.options.read_timeout = Some(std::time::Duration::from_secs(96));
-        peer.options.write_timeout = Some(std::time::Duration::from_secs(96));
-        peer.options.idle_timeout = Some(std::time::Duration::from_secs(126));
-        Ok(peer)
+            Err(Error::new_str("upstream DNS resolution failed"))
+        } else {
+            // Every candidate refused by the SSRF guard: branded
+            // 503, not a 500.
+            ctx.error_override = Some(503);
+            Err(Error::new_str("upstream target blocked by SSRF guard"))
+        }
     }
 
     async fn upstream_request_filter(
@@ -608,6 +1143,10 @@ impl ProxyHttp for ManagerProxy {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        // The upstream answered (any status): the pool member is up.
+        if let Some(member) = &ctx.lb_member {
+            member.mark_success();
+        }
         if self.tls && ctx.hsts {
             upstream_response.insert_header(
                 "Strict-Transport-Security",
@@ -628,6 +1167,24 @@ impl ProxyHttp for ManagerProxy {
         e: &Error,
         ctx: &mut Self::CTX,
     ) -> FailToProxy {
+        // Passive health (Wave G): an upstream connect failure marks
+        // the pool member down with backoff, so subsequent requests
+        // shift to surviving members.
+        if let Some(member) = &ctx.lb_member {
+            use pingora::ErrorType::*;
+            if matches!(e.esource(), pingora::ErrorSource::Upstream)
+                && matches!(
+                    e.etype(),
+                    ConnectRefused
+                        | ConnectTimedout
+                        | ConnectNoRoute
+                        | ConnectError
+                        | SocketError
+                )
+            {
+                member.mark_connect_failure(Instant::now());
+            }
+        }
         if let Some(written) = session.response_written() {
             let code = written.status.as_u16();
             ctx.final_status = Some(code);
@@ -664,6 +1221,11 @@ impl ProxyHttp for ManagerProxy {
         e: Option<&Error>,
         ctx: &mut Self::CTX,
     ) {
+        // Session end: release the pool member's in-flight count
+        // (least_connections). take() makes this exactly-once.
+        if let Some(member) = ctx.lb_member.take() {
+            member.inflight.fetch_sub(1, Ordering::Relaxed);
+        }
         let host = request_host(session);
         let method = session.req_header().method.to_string();
         let uri = session.req_header().uri.to_string();
@@ -883,6 +1445,10 @@ mod tests {
             access_list_id: None,
             locations,
             error_pages: true,
+            upstreams: Vec::new(),
+            lb_algorithm: "round_robin".into(),
+            health_check: Default::default(),
+            geo_rules: Vec::new(),
             enabled: true,
             created_at: 0,
             updated_at: 0,
@@ -905,18 +1471,186 @@ mod tests {
                 forward_port: 9443,
             },
         ]);
+        let first = |path: &str| {
+            let c = build_candidates(&h, path, None, None);
+            (c[0].scheme.clone(), c[0].host.clone(), c[0].port)
+        };
+        assert_eq!(first("/api/v2/users"), ("https".to_string(), "10.0.0.6".to_string(), 9443));
+        assert_eq!(first("/api/v1"), ("http".to_string(), "10.0.0.3".to_string(), 9000));
+        // No location match: legacy single forward target.
+        assert_eq!(first("/other"), ("http".to_string(), "127.0.0.1".to_string(), 3000));
+    }
+
+    fn pool(weights: &[u32]) -> (Vec<Upstream>, Vec<Arc<MemberState>>, Arc<HostLb>) {
+        let members: Vec<Upstream> = weights
+            .iter()
+            .enumerate()
+            .map(|(i, w)| Upstream {
+                host: format!("10.0.0.{}", i + 1),
+                port: 8080,
+                weight: *w,
+            })
+            .collect();
+        let states = members.iter().map(|_| Arc::new(MemberState::new())).collect();
+        let lb = Arc::new(HostLb {
+            rr: AtomicU64::new(0),
+            members: Mutex::new(HashMap::new()),
+            swrr_lock: Mutex::new(()),
+        });
+        (members, states, lb)
+    }
+
+    #[test]
+    fn round_robin_alternates_and_skips_down_members() {
+        let (members, states, lb) = pool(&[1, 1]);
+        let now = Instant::now();
+        let picks: Vec<usize> = (0..6)
+            .map(|_| pick_index("round_robin", &members, &states, &lb, None, now))
+            .collect();
+        assert_eq!(picks, vec![0, 1, 0, 1, 0, 1]);
+        // Member 0 down (passive): every pick lands on member 1.
+        states[0].mark_connect_failure(now);
+        for _ in 0..4 {
+            assert_eq!(pick_index("round_robin", &members, &states, &lb, None, now), 1);
+        }
+        // All down: fail open — still returns a member.
+        states[1].mark_connect_failure(now);
+        let p = pick_index("round_robin", &members, &states, &lb, None, now);
+        assert!(p < 2);
+    }
+
+    #[test]
+    fn weighted_smooth_distribution_is_exact() {
+        let (members, states, lb) = pool(&[3, 1]);
+        let now = Instant::now();
+        let mut counts = [0usize; 2];
+        for _ in 0..400 {
+            counts[pick_index("weighted", &members, &states, &lb, None, now)] += 1;
+        }
+        assert_eq!(counts, [300, 100]);
+        // Smoothness: no run of the heavy member longer than its
+        // weight in the first cycle.
+        let (members, states, lb) = pool(&[3, 1]);
+        let seq: Vec<usize> = (0..8)
+            .map(|_| pick_index("weighted", &members, &states, &lb, None, now))
+            .collect();
+        assert_eq!(seq.iter().filter(|&&i| i == 0).count(), 6);
+        assert!(seq.windows(4).all(|w| w.iter().any(|&i| i == 1)));
+    }
+
+    #[test]
+    fn least_connections_picks_the_idlest() {
+        let (members, states, lb) = pool(&[1, 1, 1]);
+        let now = Instant::now();
+        states[0].inflight.store(5, Ordering::Relaxed);
+        states[1].inflight.store(1, Ordering::Relaxed);
+        states[2].inflight.store(3, Ordering::Relaxed);
         assert_eq!(
-            ManagerProxy::resolve_upstream(&h, "/api/v2/users"),
-            ("https".to_string(), "10.0.0.6".to_string(), 9443)
+            pick_index("least_connections", &members, &states, &lb, None, now),
+            1
         );
+        // The idlest is down: next idlest healthy member wins.
+        states[1].mark_connect_failure(now);
         assert_eq!(
-            ManagerProxy::resolve_upstream(&h, "/api/v1"),
-            ("http".to_string(), "10.0.0.3".to_string(), 9000)
+            pick_index("least_connections", &members, &states, &lb, None, now),
+            2
         );
-        assert_eq!(
-            ManagerProxy::resolve_upstream(&h, "/other"),
-            ("http".to_string(), "127.0.0.1".to_string(), 3000)
-        );
+    }
+
+    #[test]
+    fn ip_hash_is_stable_per_client() {
+        let (members, states, lb) = pool(&[1, 1, 1, 1]);
+        let now = Instant::now();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let first = pick_index("ip_hash", &members, &states, &lb, Some(ip), now);
+        for _ in 0..50 {
+            assert_eq!(pick_index("ip_hash", &members, &states, &lb, Some(ip), now), first);
+        }
+        // Different clients spread across the pool.
+        let mut seen = std::collections::HashSet::new();
+        for n in 0..64u8 {
+            let ip = IpAddr::from([198, 51, 100, n]);
+            seen.insert(pick_index("ip_hash", &members, &states, &lb, Some(ip), now));
+        }
+        assert!(seen.len() > 1, "ip_hash must spread clients: {seen:?}");
+    }
+
+    #[test]
+    fn passive_backoff_doubles_to_five_minutes_and_success_resets() {
+        let m = MemberState::new();
+        let t0 = Instant::now();
+        assert!(m.is_healthy(t0));
+        m.mark_connect_failure(t0);
+        assert!(!m.is_healthy(t0 + Duration::from_secs(29)));
+        assert!(m.is_healthy(t0 + Duration::from_secs(31)));
+        // Second consecutive failure: 60s.
+        m.mark_connect_failure(t0);
+        assert!(!m.is_healthy(t0 + Duration::from_secs(59)));
+        assert!(m.is_healthy(t0 + Duration::from_secs(61)));
+        // Ladder caps at 300s.
+        for _ in 0..6 {
+            m.mark_connect_failure(t0);
+        }
+        assert!(!m.is_healthy(t0 + Duration::from_secs(299)));
+        assert!(m.is_healthy(t0 + Duration::from_secs(301)));
+        // Success clears the mark and resets the ladder to 30s.
+        m.mark_success();
+        assert!(m.is_healthy(t0));
+        m.mark_connect_failure(t0);
+        assert!(m.is_healthy(t0 + Duration::from_secs(31)));
+    }
+
+    #[test]
+    fn active_probe_needs_two_failures_and_one_success() {
+        let m = MemberState::new();
+        let now = Instant::now();
+        m.probe_result(false);
+        assert!(m.is_healthy(now), "one probe failure must not mark down");
+        m.probe_result(false);
+        assert!(!m.is_healthy(now), "two consecutive failures mark down");
+        m.probe_result(true);
+        assert!(m.is_healthy(now), "one success marks up");
+        // A success between failures resets the consecutive count.
+        m.probe_result(false);
+        m.probe_result(true);
+        m.probe_result(false);
+        assert!(m.is_healthy(now));
+    }
+
+    #[test]
+    fn geo_rule_beats_pool_and_location_beats_geo() {
+        let mut h = host(vec![]);
+        h.id = 4242; // registry key unique to this test
+        h.upstreams = vec![
+            Upstream { host: "10.0.0.1".into(), port: 8080, weight: 1 },
+            Upstream { host: "10.0.0.2".into(), port: 8080, weight: 1 },
+        ];
+        h.geo_rules = vec![GeoRule {
+            countries: vec!["IR".into(), "DE".into()],
+            host: "10.0.0.9".into(),
+            port: 9000,
+        }];
+        // Matching country: single geo candidate, no pool member.
+        let c = build_candidates(&h, "/", None, Some("IR"));
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].host.as_str(), c[0].port), ("10.0.0.9", 9000));
+        assert!(c[0].member.is_none());
+        // Non-matching country: pool candidates with fallbacks.
+        let c = build_candidates(&h, "/", None, Some("FR"));
+        assert_eq!(c.len(), 2);
+        assert!(c[0].member.is_some());
+        // Unknown country (no DB / private client): pool.
+        let c = build_candidates(&h, "/", None, None);
+        assert_eq!(c.len(), 2);
+        // Location match wins over the geo rule.
+        h.locations = vec![crate::model::Location {
+            path: "/api".into(),
+            forward_scheme: "http".into(),
+            forward_host: "10.0.0.3".into(),
+            forward_port: 9001,
+        }];
+        let c = build_candidates(&h, "/api/x", None, Some("IR"));
+        assert_eq!((c[0].host.as_str(), c[0].port), ("10.0.0.3", 9001));
     }
 
     #[test]

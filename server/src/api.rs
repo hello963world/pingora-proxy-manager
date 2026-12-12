@@ -295,7 +295,7 @@ pub(crate) fn prepare(
     }
     match kind {
         Kind::ProxyHosts => {
-            let h: ProxyHost = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            let mut h: ProxyHost = serde_json::from_value(doc).map_err(|e| e.to_string())?;
             validate::domain_names(&h.domain_names)?;
             validate::scheme(&h.forward_scheme)?;
             validate::forward_host(&h.forward_host)?;
@@ -315,6 +315,64 @@ pub(crate) fn prepare(
                 validate::port(loc.forward_port as u32)?;
                 if let Some(e) = validate::forward_target_error(&loc.forward_host, allow_private)
                 {
+                    return Err(e);
+                }
+            }
+            // Load-balancer pool + geo rules (Wave G): every member
+            // and rule target gets exactly the forward-target
+            // validation and SSRF guard the legacy target gets.
+            if h.upstreams.len() > 32 {
+                return Err("upstreams: at most 32 members".into());
+            }
+            for u in &h.upstreams {
+                validate::forward_host(&u.host)?;
+                validate::port(u.port as u32)?;
+                if !(1..=1000).contains(&u.weight) {
+                    return Err("upstreams: weight must be 1-1000".into());
+                }
+                if let Some(e) = validate::forward_target_error(&u.host, allow_private) {
+                    return Err(e);
+                }
+            }
+            if !["round_robin", "least_connections", "weighted", "ip_hash"]
+                .contains(&h.lb_algorithm.as_str())
+            {
+                return Err(
+                    "lb_algorithm: must be round_robin/least_connections/weighted/ip_hash"
+                        .into(),
+                );
+            }
+            h.health_check.interval_seconds =
+                h.health_check.interval_seconds.clamp(5, 600);
+            if h.health_check.path.is_empty() {
+                h.health_check.path = "/".to_string();
+            }
+            if !h.health_check.path.starts_with('/') {
+                return Err("health_check.path: must start with /".into());
+            }
+            if h.health_check.expected_status != 0
+                && !(100..=599).contains(&h.health_check.expected_status)
+            {
+                return Err("health_check.expected_status: must be 0 or 100-599".into());
+            }
+            if h.geo_rules.len() > 32 {
+                return Err("geo_rules: at most 32 rules".into());
+            }
+            for rule in h.geo_rules.iter_mut() {
+                if rule.countries.is_empty() {
+                    return Err("geo_rules: countries must not be empty".into());
+                }
+                for c in rule.countries.iter_mut() {
+                    *c = c.trim().to_uppercase();
+                    if c.len() != 2 || !c.chars().all(|ch| ch.is_ascii_alphabetic()) {
+                        return Err(
+                            "geo_rules: countries must be ISO alpha-2 codes".into()
+                        );
+                    }
+                }
+                validate::forward_host(&rule.host)?;
+                validate::port(rule.port as u32)?;
+                if let Some(e) = validate::forward_target_error(&rule.host, allow_private) {
                     return Err(e);
                 }
             }
@@ -3868,6 +3926,10 @@ pub(crate) mod security_checks {
                 access_list_id: None,
                 locations: Vec::new(),
                 error_pages: true,
+                upstreams: Vec::new(),
+                lb_algorithm: "round_robin".into(),
+                health_check: Default::default(),
+                geo_rules: Vec::new(),
                 enabled: true,
                 created_at: 0,
                 updated_at: 0,
@@ -4252,6 +4314,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/perf/test", post(crate::perf::perf_test_h))
         .route("/api/perf/runs", get(crate::perf::perf_runs_h))
         .route("/api/cache/clear", post(crate::perf::cache_clear_h))
+        .route("/api/geoip/status", get(crate::geoip::status_h))
+        .route("/api/geoip/update", post(crate::geoip::update_h))
         .route(
             "/api/ai/providers",
             get(crate::ai::providers_list_h).post(crate::ai::providers_create_h),
@@ -5453,5 +5517,73 @@ mod tests {
             vec!["viewer".to_string()]
         );
         assert!(parse_roles(&json!({"roles": ["root"]})).is_err());
+    }
+
+    #[test]
+    fn prepare_validates_lb_and_geo_fields() {
+        let base = json!({
+            "domain_names": ["lb.example.com"],
+            "forward_scheme": "http",
+            "forward_host": "8.8.8.8",
+            "forward_port": 8080,
+            "certificate_id": null,
+            "access_list_id": null,
+            "enabled": true
+        });
+        // Valid pool + geo rule; interval clamps, country uppercases.
+        let mut doc = base.clone();
+        doc["upstreams"] = json!([
+            {"host": "8.8.4.4", "port": 8080, "weight": 3},
+            {"host": "1.1.1.1", "port": 8080}
+        ]);
+        doc["lb_algorithm"] = json!("weighted");
+        doc["health_check"] = json!({"enabled": true, "path": "/healthz", "interval_seconds": 9999, "expected_status": 0});
+        doc["geo_rules"] = json!([{"countries": ["ir"], "host": "9.9.9.9", "port": 9000}]);
+        let out = prepare(Kind::ProxyHosts, doc, None, false).expect("valid LB host");
+        assert_eq!(out["upstreams"][1]["weight"], 1);
+        assert_eq!(out["health_check"]["interval_seconds"], 600);
+        assert_eq!(out["geo_rules"][0]["countries"][0], "IR");
+
+        // Each invalid shape is rejected.
+        let mut bad_doc = base.clone();
+        bad_doc["lb_algorithm"] = json!("random");
+        assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
+
+        let mut bad_doc = base.clone();
+        bad_doc["upstreams"] = json!([{"host": "8.8.4.4", "port": 8080, "weight": 0}]);
+        assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
+
+        let mut bad_doc = base.clone();
+        bad_doc["upstreams"] = json!([{"host": "8.8.4.4", "port": 0}]);
+        assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
+
+        // SSRF guard applies to pool members and geo targets alike.
+        let mut bad_doc = base.clone();
+        bad_doc["upstreams"] = json!([{"host": "169.254.169.254", "port": 80}]);
+        assert!(prepare(Kind::ProxyHosts, bad_doc.clone(), None, false).is_err());
+        assert!(prepare(Kind::ProxyHosts, bad_doc, None, true).is_ok());
+
+        let mut bad_doc = base.clone();
+        bad_doc["geo_rules"] = json!([{"countries": ["IRN"], "host": "9.9.9.9", "port": 9000}]);
+        assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
+
+        let mut bad_doc = base.clone();
+        bad_doc["geo_rules"] = json!([{"countries": [], "host": "9.9.9.9", "port": 9000}]);
+        assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
+
+        let mut bad_doc = base.clone();
+        bad_doc["geo_rules"] = json!([{"countries": ["IR"], "host": "127.0.0.1", "port": 9000}]);
+        assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
+
+        let mut bad_doc = base.clone();
+        bad_doc["health_check"] = json!({"enabled": true, "path": "healthz"});
+        assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
+
+        // Pool size cap.
+        let mut bad_doc = base;
+        bad_doc["upstreams"] = json!((0..33)
+            .map(|i| json!({"host": format!("8.8.4.{i}"), "port": 8080}))
+            .collect::<Vec<_>>());
+        assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
     }
 }

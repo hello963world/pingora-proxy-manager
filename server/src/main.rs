@@ -21,6 +21,7 @@ mod fixtures;
 mod auth;
 mod cloudflare;
 mod errpage;
+mod geoip;
 mod model;
 mod panel;
 mod perf;
@@ -62,15 +63,27 @@ fn main() {
     let initial = proxy::load_snapshot(&snapshot_path).unwrap_or_default();
     let snapshot: SharedSnapshot = Arc::new(RwLock::new(initial));
 
+    // GeoIP country database (Wave G geo routing): load the DB-IP
+    // file from the data dir if present, background-download it if
+    // missing/stale. Never blocks boot; geo rules stay inert until
+    // a database is loaded.
+    geoip::init(&data_dir);
+
     // Snapshot poller: the API rewrites snapshot.json after every mutation;
     // swap it in when its content changes (poll interval: 5 seconds).
+    // The same cadence drives the load-balancer health-probe
+    // supervisor reconcile and the daily GeoIP staleness check, so
+    // neither needs its own always-on task.
     {
         let snapshot = snapshot.clone();
         let path = snapshot_path.clone();
+        let data_dir = data_dir.clone();
         std::thread::spawn(move || {
             let mut last = String::new();
             loop {
                 std::thread::sleep(Duration::from_secs(5));
+                proxy::health_supervisor_tick(&snapshot);
+                geoip::maybe_maintain(&data_dir, false);
                 if let Ok(body) = std::fs::read_to_string(&path) {
                     if body != last {
                         if let Ok(parsed) = serde_json::from_str(&body) {

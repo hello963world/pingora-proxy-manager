@@ -45,6 +45,12 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 # which is also what makes RSA key generation available); declared
 # directly so cloudflare.rs can use it. No new crates enter the lock.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# GeoIP country lookup for per-host geo routing (see geoip.rs): reads
+# the DB-IP free country-lite MMDB downloaded into the data dir.
+maxminddb = { version = "0.24", features = ["mmap"] }
+# Gunzip for the DB-IP .mmdb.gz download; already in the tree
+# transitively, declared directly for geoip.rs.
+flate2 = "1"
 
 [profile.release]
 opt-level = 2

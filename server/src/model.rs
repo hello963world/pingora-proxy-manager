@@ -11,6 +11,78 @@ pub struct Location {
     pub forward_port: u16,
 }
 
+/// One load-balancer pool member (Wave G). When `ProxyHost.upstreams`
+/// is non-empty the data plane balances across these instead of the
+/// legacy single `forward_host`/`forward_port`; the scheme stays the
+/// host's `forward_scheme` for every member.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Upstream {
+    pub host: String,
+    pub port: u16,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+}
+
+fn default_weight() -> u32 {
+    1
+}
+
+/// Active health-check settings for a load-balancer pool (Wave G).
+/// Probes run only when `enabled` and the host has more than one
+/// upstream member — see proxy.rs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthCheck {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_health_path")]
+    pub path: String,
+    #[serde(default = "default_health_interval")]
+    pub interval_seconds: u32,
+    /// HTTP status a probe must see to count as healthy; 0 = any
+    /// status below 500.
+    #[serde(default = "default_expected_status")]
+    pub expected_status: u16,
+}
+
+fn default_health_path() -> String {
+    "/".to_string()
+}
+
+fn default_health_interval() -> u32 {
+    30
+}
+
+fn default_expected_status() -> u16 {
+    200
+}
+
+impl Default for HealthCheck {
+    fn default() -> Self {
+        HealthCheck {
+            enabled: false,
+            path: default_health_path(),
+            interval_seconds: default_health_interval(),
+            expected_status: default_expected_status(),
+        }
+    }
+}
+
+/// GeoIP routing rule (Wave G): clients whose country (ISO 3166-1
+/// alpha-2, uppercase) is listed go to this host:port instead of the
+/// load-balancer pool / legacy forward target. Scheme stays the
+/// host's `forward_scheme`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeoRule {
+    #[serde(default)]
+    pub countries: Vec<String>,
+    pub host: String,
+    pub port: u16,
+}
+
+fn default_lb_algorithm() -> String {
+    "round_robin".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyHost {
     pub id: i64,
@@ -38,6 +110,19 @@ pub struct ProxyHost {
     /// the struct so the value persists once written.
     #[serde(default = "default_true")]
     pub error_pages: bool,
+    /// Load-balancer pool (Wave G); empty = legacy single
+    /// forward_host/forward_port. Serde-default so hosts stored
+    /// before Wave G load unchanged.
+    #[serde(default)]
+    pub upstreams: Vec<Upstream>,
+    /// "round_robin" | "least_connections" | "weighted" | "ip_hash".
+    #[serde(default = "default_lb_algorithm")]
+    pub lb_algorithm: String,
+    #[serde(default)]
+    pub health_check: HealthCheck,
+    /// GeoIP country routing rules (Wave G); empty = no geo routing.
+    #[serde(default)]
+    pub geo_rules: Vec<GeoRule>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -296,6 +381,54 @@ mod tests {
         let s: Stream = serde_json::from_value(stored).unwrap();
         assert_eq!(s.id, 7);
         assert_eq!(s.protocol, "tcp");
+    }
+
+    #[test]
+    fn legacy_proxy_host_without_lb_fields_loads_with_defaults() {
+        // A host document stored before Wave G (no upstreams /
+        // lb_algorithm / health_check / geo_rules) must deserialize
+        // with the contract defaults, and round-trip them back out.
+        let legacy = serde_json::json!({
+            "id": 3,
+            "domain_names": ["app.example.com"],
+            "forward_scheme": "http",
+            "forward_host": "127.0.0.1",
+            "forward_port": 3000,
+            "certificate_id": null,
+            "access_list_id": null,
+            "enabled": true
+        });
+        let h: ProxyHost = serde_json::from_value(legacy).expect("legacy host must parse");
+        assert!(h.upstreams.is_empty());
+        assert_eq!(h.lb_algorithm, "round_robin");
+        assert!(!h.health_check.enabled);
+        assert_eq!(h.health_check.path, "/");
+        assert_eq!(h.health_check.interval_seconds, 30);
+        assert_eq!(h.health_check.expected_status, 200);
+        assert!(h.geo_rules.is_empty());
+        assert!(h.error_pages);
+
+        // Partial new fields: upstream weight and health-check
+        // subfields default individually.
+        let partial = serde_json::json!({
+            "id": 4,
+            "domain_names": ["lb.example.com"],
+            "forward_scheme": "https",
+            "forward_host": "127.0.0.1",
+            "forward_port": 3000,
+            "certificate_id": null,
+            "access_list_id": null,
+            "upstreams": [{"host": "10.0.0.1", "port": 8080}],
+            "health_check": {"enabled": true},
+            "geo_rules": [{"countries": ["IR"], "host": "10.0.0.9", "port": 9000}],
+            "enabled": true
+        });
+        let h: ProxyHost = serde_json::from_value(partial).expect("partial host must parse");
+        assert_eq!(h.upstreams[0].weight, 1);
+        assert!(h.health_check.enabled);
+        assert_eq!(h.health_check.path, "/");
+        assert_eq!(h.health_check.interval_seconds, 30);
+        assert_eq!(h.geo_rules[0].countries, vec!["IR".to_string()]);
     }
 
     #[test]
