@@ -45,21 +45,20 @@ container: Pingora data plane (80/443), axum admin API and React panel
 
 <br>
 
-<p align="center">
-  <sub><b>Built with</b></sub>
-  <br>
-  <br>
-  <a href="https://www.rust-lang.org"><img src="docs/assets/icons/rust.svg" alt="Rust" title="Rust" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
-  <a href="https://github.com/cloudflare/pingora"><img src="docs/assets/icons/cloudflare.svg" alt="Cloudflare Pingora" title="Cloudflare Pingora" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
-  <a href="https://react.dev"><img src="docs/assets/icons/react.svg" alt="React" title="React" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
-  <a href="https://www.typescriptlang.org"><img src="docs/assets/icons/typescript.svg" alt="TypeScript" title="TypeScript" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
-  <a href="https://tailwindcss.com"><img src="docs/assets/icons/tailwindcss.svg" alt="Tailwind CSS" title="Tailwind CSS" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
-  <a href="https://vite.dev"><img src="docs/assets/icons/vite.svg" alt="Vite" title="Vite" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
-  <a href="https://www.sqlite.org"><img src="docs/assets/icons/sqlite.svg" alt="SQLite" title="SQLite" width="36" height="36"></a>&nbsp;&nbsp;&nbsp;
-  <a href="https://www.docker.com"><img src="docs/assets/icons/docker.svg" alt="Docker" title="Docker" width="36" height="36"></a>
-  <br>
-  <sub>Rust · Cloudflare Pingora · React · TypeScript · Tailwind CSS · Vite · SQLite · Docker</sub>
-</p>
+<p align="center"><sub><b>Built with</b></sub></p>
+
+<table align="center">
+  <tr>
+    <td align="center"><a href="https://www.rust-lang.org"><img src="docs/assets/icons/rust.svg" alt="Rust" width="36" height="36"></a><br><sub><b>Rust</b></sub></td>
+    <td align="center"><a href="https://github.com/cloudflare/pingora"><img src="docs/assets/icons/cloudflare.svg" alt="Cloudflare Pingora" width="36" height="36"></a><br><sub><b>Pingora</b></sub></td>
+    <td align="center"><a href="https://react.dev"><img src="docs/assets/icons/react.svg" alt="React" width="36" height="36"></a><br><sub><b>React</b></sub></td>
+    <td align="center"><a href="https://www.typescriptlang.org"><img src="docs/assets/icons/typescript.svg" alt="TypeScript" width="36" height="36"></a><br><sub><b>TypeScript</b></sub></td>
+    <td align="center"><a href="https://tailwindcss.com"><img src="docs/assets/icons/tailwindcss.svg" alt="Tailwind CSS" width="36" height="36"></a><br><sub><b>Tailwind CSS</b></sub></td>
+    <td align="center"><a href="https://vite.dev"><img src="docs/assets/icons/vite.svg" alt="Vite" width="36" height="36"></a><br><sub><b>Vite</b></sub></td>
+    <td align="center"><a href="https://www.sqlite.org"><img src="docs/assets/icons/sqlite.svg" alt="SQLite" width="36" height="36"></a><br><sub><b>SQLite</b></sub></td>
+    <td align="center"><a href="https://www.docker.com"><img src="docs/assets/icons/docker.svg" alt="Docker" width="36" height="36"></a><br><sub><b>Docker</b></sub></td>
+  </tr>
+</table>
 
 <br>
 
