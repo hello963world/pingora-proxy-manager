@@ -13,6 +13,7 @@
 //!                   Let's Encrypt account + directory (see acme.rs)
 
 mod access;
+mod ai;
 mod acme;
 mod api;
 #[cfg(test)]

@@ -243,6 +243,54 @@ impl UserRow {
     }
 }
 
+
+/// One configured AI provider (see ai.rs). `api_key` is server-side
+/// only: API responses expose just a masked form.
+#[derive(Debug, Clone)]
+pub struct AiProviderRow {
+    pub id: i64,
+    pub name: String,
+    /// "openai" (OpenAI-compatible chat completions) | "anthropic"
+    pub kind: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub enabled: bool,
+    pub is_default: bool,
+    pub builtin: bool,
+    // Recorded for archive completeness; not part of the wire shape.
+    #[allow(dead_code)]
+    pub created_at: i64,
+    #[allow(dead_code)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiConversationRow {
+    pub id: i64,
+    pub title: String,
+    pub provider_id: Option<i64>,
+    pub provider_name: String,
+    pub model: String,
+    pub message_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiMessageRow {
+    pub id: i64,
+    #[allow(dead_code)]
+    pub conversation_id: i64,
+    /// "user" | "assistant" | "tool"
+    pub role: String,
+    pub content: String,
+    /// JSON: assistant tool calls + pending write actions, or the
+    /// tool-call id a tool result answers. Never contains API keys.
+    pub meta: Option<Value>,
+    pub created_at: i64,
+}
+
 const MIGRATION: &str = "
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -307,6 +355,37 @@ CREATE TABLE IF NOT EXISTS acme_requests (
     created_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS ai_providers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'openai',
+    base_url TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    api_key TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 0,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    builtin INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ai_conversations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL DEFAULT '',
+    provider_id INTEGER,
+    provider_name TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ai_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    meta TEXT,
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ai_messages_conversation ON ai_messages (conversation_id, id);
 ";
 
 impl Store {
@@ -1072,6 +1151,330 @@ impl Store {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    // ---- AI assistant (providers / conversations / messages) ----
+
+    fn row_to_ai_provider(row: &rusqlite::Row) -> rusqlite::Result<AiProviderRow> {
+        Ok(AiProviderRow {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            kind: row.get(2)?,
+            base_url: row.get(3)?,
+            model: row.get(4)?,
+            api_key: row.get(5)?,
+            enabled: row.get::<_, i64>(6)? != 0,
+            is_default: row.get::<_, i64>(7)? != 0,
+            builtin: row.get::<_, i64>(8)? != 0,
+            created_at: row.get(9)?,
+            updated_at: row.get(10)?,
+        })
+    }
+
+    const AI_PROVIDER_COLS: &'static str = "id, name, kind, base_url, model, api_key, \
+         enabled, is_default, builtin, created_at, updated_at";
+
+    /// Seed the builtin provider presets on first use (no builtin rows
+    /// yet). Presets start keyless and disabled; the admin adds a key
+    /// and may edit base URL / model freely. Builtin rows are never
+    /// deleted through the API (delete clears the key instead), so
+    /// this runs at most once per database.
+    pub fn ai_providers_seed(&self, presets: &[(&str, &str, &str, &str)]) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let builtins: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ai_providers WHERE builtin = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if builtins > 0 {
+            return Ok(());
+        }
+        let now = now_unix();
+        for (name, kind, base_url, model) in presets {
+            conn.execute(
+                "INSERT INTO ai_providers
+                 (name, kind, base_url, model, api_key, enabled, is_default, builtin, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '', 0, 0, 1, ?5, ?5)",
+                params![name, kind, base_url, model, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn ai_providers_list(&self) -> Result<Vec<AiProviderRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {} FROM ai_providers ORDER BY builtin DESC, id",
+                Self::AI_PROVIDER_COLS
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::row_to_ai_provider)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn ai_provider_get(&self, id: i64) -> Result<Option<AiProviderRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let r = conn.query_row(
+            &format!(
+                "SELECT {} FROM ai_providers WHERE id = ?1",
+                Self::AI_PROVIDER_COLS
+            ),
+            params![id],
+            Self::row_to_ai_provider,
+        );
+        match r {
+            Ok(p) => Ok(Some(p)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn ai_provider_insert(
+        &self,
+        name: &str,
+        kind: &str,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        enabled: bool,
+        builtin: bool,
+    ) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_unix();
+        conn.execute(
+            "INSERT INTO ai_providers
+             (name, kind, base_url, model, api_key, enabled, is_default, builtin, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?8)",
+            params![
+                name,
+                kind,
+                base_url,
+                model,
+                api_key,
+                enabled as i64,
+                builtin as i64,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Persist a whole provider row. When the row is marked default,
+    /// every other row's default flag is cleared in the same lock, so
+    /// there is never more than one default.
+    pub fn ai_provider_update(&self, p: &AiProviderRow) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        if p.is_default {
+            conn.execute(
+                "UPDATE ai_providers SET is_default = 0 WHERE id != ?1",
+                params![p.id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let n = conn
+            .execute(
+                "UPDATE ai_providers SET name = ?1, kind = ?2, base_url = ?3, model = ?4,
+                 api_key = ?5, enabled = ?6, is_default = ?7, updated_at = ?8
+                 WHERE id = ?9",
+                params![
+                    p.name,
+                    p.kind,
+                    p.base_url,
+                    p.model,
+                    p.api_key,
+                    p.enabled as i64,
+                    p.is_default as i64,
+                    now_unix(),
+                    p.id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn ai_provider_delete(&self, id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute("DELETE FROM ai_providers WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn ai_conversation_insert(
+        &self,
+        title: &str,
+        provider_id: Option<i64>,
+        provider_name: &str,
+        model: &str,
+    ) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_unix();
+        conn.execute(
+            "INSERT INTO ai_conversations (title, provider_id, provider_name, model, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![title, provider_id, provider_name, model, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    fn row_to_ai_conversation(row: &rusqlite::Row) -> rusqlite::Result<AiConversationRow> {
+        Ok(AiConversationRow {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            provider_id: row.get(2)?,
+            provider_name: row.get(3)?,
+            model: row.get(4)?,
+            message_count: row.get(5)?,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    }
+
+    const AI_CONVERSATION_COLS: &'static str = "c.id, c.title, c.provider_id, c.provider_name, \
+         c.model, (SELECT COUNT(*) FROM ai_messages m WHERE m.conversation_id = c.id), \
+         c.created_at, c.updated_at";
+
+    pub fn ai_conversations_list(&self) -> Result<Vec<AiConversationRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {} FROM ai_conversations c ORDER BY c.updated_at DESC, c.id DESC",
+                Self::AI_CONVERSATION_COLS
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::row_to_ai_conversation)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn ai_conversation_get(&self, id: i64) -> Result<Option<AiConversationRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let r = conn.query_row(
+            &format!(
+                "SELECT {} FROM ai_conversations c WHERE c.id = ?1",
+                Self::AI_CONVERSATION_COLS
+            ),
+            params![id],
+            Self::row_to_ai_conversation,
+        );
+        match r {
+            Ok(c) => Ok(Some(c)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Record which provider/model served the latest turn and bump
+    /// `updated_at` (archive ordering is by last activity).
+    pub fn ai_conversation_touch(
+        &self,
+        id: i64,
+        provider_id: Option<i64>,
+        provider_name: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE ai_conversations SET provider_id = ?1, provider_name = ?2,
+             model = ?3, updated_at = ?4 WHERE id = ?5",
+            params![provider_id, provider_name, model, now_unix(), id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn ai_conversation_delete(&self, id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM ai_messages WHERE conversation_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        let n = conn
+            .execute("DELETE FROM ai_conversations WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn ai_message_insert(
+        &self,
+        conversation_id: i64,
+        role: &str,
+        content: &str,
+        meta: Option<&Value>,
+    ) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO ai_messages (conversation_id, role, content, meta, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                conversation_id,
+                role,
+                content,
+                meta.map(|m| m.to_string()),
+                now_unix()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn ai_messages_list(&self, conversation_id: i64) -> Result<Vec<AiMessageRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, conversation_id, role, content, meta, created_at
+                 FROM ai_messages WHERE conversation_id = ?1 ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![conversation_id], |r| {
+                let meta_s: Option<String> = r.get(4)?;
+                Ok(AiMessageRow {
+                    id: r.get(0)?,
+                    conversation_id: r.get(1)?,
+                    role: r.get(2)?,
+                    content: r.get(3)?,
+                    meta: meta_s.and_then(|s| serde_json::from_str(&s).ok()),
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Rewrite one message's meta JSON (pending-action status
+    /// transitions: pending -> approved/rejected after confirmation).
+    pub fn ai_message_update_meta(&self, id: i64, meta: &Value) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE ai_messages SET meta = ?1 WHERE id = ?2",
+                params![meta.to_string(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
     }
 
     /// Day-based log retention: delete request-log and audit-log rows

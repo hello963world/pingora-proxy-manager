@@ -1,0 +1,2776 @@
+//! In-panel AI assistant: provider registry (famous presets + custom,
+//! OpenAI-compatible and Anthropic adapters), persisted conversations,
+//! and an agent loop over panel tools.
+//!
+//! Safety model (owner requirements):
+//! - Admin-only endpoints; provider API keys live server-side only and
+//!   are always returned masked.
+//! - READ tools execute immediately inside the loop. WRITE tools never
+//!   execute in the loop: they are persisted as pending actions on the
+//!   assistant message that proposed them and run only after an
+//!   explicit in-chat confirmation (`POST /api/ai/chat/confirm`), so a
+//!   page reload can still confirm or reject them.
+//! - Writes go through the exact same validation as the REST API
+//!   (`api::prepare`, role parsing, delete-in-use guards, settings
+//!   preservation rules) and write audit-log entries attributed to the
+//!   acting admin.
+//! - The system prompt scopes the assistant to this panel; off-topic
+//!   questions are refused, never answered.
+
+use crate::api::{
+    allow_private_upstreams, bad, err, not_found, parse_roles, prepare, require_admin,
+    sanitize_for_output, write_cert_files, ApiResult, AppState, AuthUser,
+};
+use crate::auth::{hash_password, now_unix};
+use crate::store::{AiConversationRow, AiMessageRow, AiProviderRow, Kind};
+use crate::validate;
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
+use serde_json::{json, Value};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+// ---------- providers ----------
+
+/// Builtin presets seeded on first use: (name, kind, base_url, model).
+/// Base URL and model stay editable; a preset is disabled until the
+/// admin stores an API key for it.
+const PRESETS: &[(&str, &str, &str, &str)] = &[
+    ("OpenAI", "openai", "https://api.openai.com/v1", "gpt-4o-mini"),
+    (
+        "Anthropic",
+        "anthropic",
+        "https://api.anthropic.com",
+        "claude-sonnet-4-5",
+    ),
+    (
+        "Google Gemini",
+        "openai",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "gemini-2.5-flash",
+    ),
+    (
+        "NVIDIA NIM",
+        "openai",
+        "https://integrate.api.nvidia.com/v1",
+        "meta/llama-3.3-70b-instruct",
+    ),
+    (
+        "OpenRouter",
+        "openai",
+        "https://openrouter.ai/api/v1",
+        "openai/gpt-4o-mini",
+    ),
+    ("DeepSeek", "openai", "https://api.deepseek.com/v1", "deepseek-chat"),
+    (
+        "Groq",
+        "openai",
+        "https://api.groq.com/openai/v1",
+        "llama-3.3-70b-versatile",
+    ),
+    ("xAI", "openai", "https://api.x.ai/v1", "grok-3-mini"),
+    (
+        "Mistral",
+        "openai",
+        "https://api.mistral.ai/v1",
+        "mistral-large-latest",
+    ),
+];
+
+fn ensure_presets(st: &AppState) -> Result<(), (StatusCode, Json<Value>)> {
+    st.store.ai_providers_seed(PRESETS).map_err(|e| bad(&e))
+}
+
+/// Display form of an API key: bullets + last 4 characters only.
+pub fn mask_key(key: &str) -> String {
+    let tail: String = key
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("\u{2022}\u{2022}\u{2022}\u{2022}{tail}")
+}
+
+fn provider_json(p: &AiProviderRow) -> Value {
+    json!({
+        "id": p.id,
+        "name": p.name,
+        "kind": p.kind,
+        "base_url": p.base_url,
+        "model": p.model,
+        "has_key": !p.api_key.is_empty(),
+        "api_key_masked": if p.api_key.is_empty() { Value::Null } else { json!(mask_key(&p.api_key)) },
+        "enabled": p.enabled,
+        "is_default": p.is_default,
+        "builtin": p.builtin,
+    })
+}
+
+fn validate_provider_fields(
+    name: &str,
+    kind: &str,
+    base_url: &str,
+    model: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if name.trim().is_empty() {
+        return Err(bad("provider name is required"));
+    }
+    if !["openai", "anthropic"].contains(&kind) {
+        return Err(bad("kind must be openai or anthropic"));
+    }
+    if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
+        return Err(bad("base_url must start with http:// or https://"));
+    }
+    if model.trim().is_empty() {
+        return Err(bad("model is required"));
+    }
+    Ok(())
+}
+
+pub async fn providers_list_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
+    require_admin(&auth)?;
+    ensure_presets(&st)?;
+    let rows = st.store.ai_providers_list().map_err(|e| bad(&e))?;
+    Ok(Json(json!(rows.iter().map(provider_json).collect::<Vec<_>>())))
+}
+
+pub async fn providers_create_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    ensure_presets(&st)?;
+    let name = body["name"].as_str().unwrap_or("").trim().to_string();
+    let kind = body["kind"].as_str().unwrap_or("openai").trim().to_string();
+    let base_url = body["base_url"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let model = body["model"].as_str().unwrap_or("").trim().to_string();
+    let api_key = body["api_key"].as_str().unwrap_or("").trim().to_string();
+    validate_provider_fields(&name, &kind, &base_url, &model)?;
+    let id = st
+        .store
+        .ai_provider_insert(
+            &name,
+            &kind,
+            &base_url,
+            &model,
+            &api_key,
+            !api_key.is_empty(),
+            false,
+        )
+        .map_err(|e| bad(&e))?;
+    maybe_make_default(&st, id, !api_key.is_empty())?;
+    st.store.audit(auth.id, "ai_provider_create", "ai", id);
+    let row = st
+        .store
+        .ai_provider_get(id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    Ok(Json(provider_json(&row)))
+}
+
+/// The first usable provider (enabled + key) becomes the default when
+/// none is marked yet, so chat works without an extra settings step.
+fn maybe_make_default(
+    st: &AppState,
+    id: i64,
+    usable: bool,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if !usable {
+        return Ok(());
+    }
+    let rows = st.store.ai_providers_list().map_err(|e| bad(&e))?;
+    if rows.iter().any(|p| p.is_default) {
+        return Ok(());
+    }
+    if let Some(mut row) = rows.into_iter().find(|p| p.id == id) {
+        row.is_default = true;
+        st.store.ai_provider_update(&row).map_err(|e| bad(&e))?;
+    }
+    Ok(())
+}
+
+pub async fn providers_update_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    ensure_presets(&st)?;
+    let mut row = st
+        .store
+        .ai_provider_get(id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    if let Some(v) = body["name"].as_str() {
+        row.name = v.trim().to_string();
+    }
+    if let Some(v) = body["kind"].as_str() {
+        row.kind = v.trim().to_string();
+    }
+    if let Some(v) = body["base_url"].as_str() {
+        row.base_url = v.trim().trim_end_matches('/').to_string();
+    }
+    if let Some(v) = body["model"].as_str() {
+        row.model = v.trim().to_string();
+    }
+    let mut key_just_set = false;
+    if let Some(v) = body["api_key"].as_str() {
+        let v = v.trim();
+        if !v.is_empty() {
+            row.api_key = v.to_string();
+            key_just_set = true;
+        }
+    }
+    if let Some(v) = body["enabled"].as_bool() {
+        row.enabled = v;
+    } else if key_just_set {
+        // Storing a key is the enable signal for presets.
+        row.enabled = true;
+    }
+    if let Some(v) = body["is_default"].as_bool() {
+        row.is_default = v;
+    }
+    validate_provider_fields(&row.name, &row.kind, &row.base_url, &row.model)?;
+    st.store.ai_provider_update(&row).map_err(|e| bad(&e))?;
+    maybe_make_default(&st, id, row.enabled && !row.api_key.is_empty())?;
+    st.store.audit(auth.id, "ai_provider_update", "ai", id);
+    let row = st
+        .store
+        .ai_provider_get(id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    Ok(Json(provider_json(&row)))
+}
+
+pub async fn providers_delete_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    ensure_presets(&st)?;
+    let mut row = st
+        .store
+        .ai_provider_get(id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    if row.builtin {
+        // Presets stay listed; delete only removes the credential.
+        row.api_key = String::new();
+        row.enabled = false;
+        row.is_default = false;
+        st.store.ai_provider_update(&row).map_err(|e| bad(&e))?;
+        st.store.audit(auth.id, "ai_provider_key_clear", "ai", id);
+        return Ok(Json(provider_json(&row)));
+    }
+    st.store.ai_provider_delete(id).map_err(|e| bad(&e))?;
+    st.store.audit(auth.id, "ai_provider_delete", "ai", id);
+    Ok(Json(json!({ "deleted": true })))
+}
+
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("reqwest client builds with rustls")
+    })
+}
+
+fn base_trimmed(p: &AiProviderRow) -> String {
+    p.base_url.trim().trim_end_matches('/').to_string()
+}
+
+/// Extract a human error from a provider response body without ever
+/// echoing credentials (keys travel in headers, not bodies).
+fn provider_error_text(status: reqwest::StatusCode, body: &Value) -> String {
+    let msg = body["error"]["message"]
+        .as_str()
+        .or_else(|| body["error"].as_str())
+        .or_else(|| body["message"].as_str())
+        .unwrap_or("request failed");
+    let msg: String = msg.chars().take(300).collect();
+    format!("HTTP {}: {}", status.as_u16(), msg)
+}
+
+pub async fn providers_test_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    ensure_presets(&st)?;
+    let row = st
+        .store
+        .ai_provider_get(id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    if row.api_key.is_empty() {
+        return Ok(Json(json!({
+            "ok": false,
+            "detail": "no api key configured for this provider",
+        })));
+    }
+    let base = base_trimmed(&row);
+    let (url, req) = if row.kind == "anthropic" {
+        let url = if base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1/models")
+        };
+        let req = http_client()
+            .get(&url)
+            .header("x-api-key", &row.api_key)
+            .header("anthropic-version", "2023-06-01");
+        (url, req)
+    } else {
+        let url = format!("{base}/models");
+        let req = http_client().get(&url).bearer_auth(&row.api_key);
+        (url, req)
+    };
+    let _ = url;
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            if status.is_success() {
+                let count = body["data"].as_array().map(|a| a.len());
+                Ok(Json(json!({
+                    "ok": true,
+                    "detail": match count {
+                        Some(n) => format!("connected; {n} models listed"),
+                        None => "connected".to_string(),
+                    },
+                })))
+            } else {
+                Ok(Json(json!({
+                    "ok": false,
+                    "detail": provider_error_text(status, &body),
+                })))
+            }
+        }
+        Err(e) => Ok(Json(json!({
+            "ok": false,
+            "detail": format!("request failed: {e}"),
+        }))),
+    }
+}
+
+// ---------- conversations (archive) ----------
+
+fn conversation_json(c: &AiConversationRow) -> Value {
+    json!({
+        "id": c.id,
+        "title": c.title,
+        "provider_name": c.provider_name,
+        "model": c.model,
+        "message_count": c.message_count,
+        "created_at": c.created_at,
+        "updated_at": c.updated_at,
+    })
+}
+
+/// Redact secret-bearing argument values before they leave the server
+/// (pending-action args are shown in the chat UI for confirmation).
+fn redact_args(v: &Value) -> Value {
+    const SECRET_KEYS: &[&str] = &[
+        "password",
+        "cert_pem",
+        "key_pem",
+        "api_key",
+        "token",
+        "secret",
+        "cf_api_token",
+    ];
+    match v {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                if SECRET_KEYS.contains(&k.as_str()) {
+                    out.insert(k.clone(), json!("********"));
+                } else {
+                    out.insert(k.clone(), redact_args(val));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_args).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Pending (unresolved) write actions recorded on one message, in the
+/// wire shape the chat UI confirms against.
+fn pending_of_message(m: &AiMessageRow) -> Vec<Value> {
+    let Some(meta) = &m.meta else {
+        return Vec::new();
+    };
+    let Some(actions) = meta["pending_actions"].as_array() else {
+        return Vec::new();
+    };
+    actions
+        .iter()
+        .filter(|a| a["status"].as_str() == Some("pending"))
+        .map(|a| {
+            json!({
+                "action_id": a["action_id"],
+                "tool": a["tool"],
+                "summary": a["summary"],
+                "args": redact_args(&a["args"]),
+            })
+        })
+        .collect()
+}
+
+fn all_pending(messages: &[AiMessageRow]) -> Vec<Value> {
+    messages.iter().flat_map(pending_of_message).collect()
+}
+
+pub async fn conversations_list_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let rows = st.store.ai_conversations_list().map_err(|e| bad(&e))?;
+    Ok(Json(json!(rows
+        .iter()
+        .map(conversation_json)
+        .collect::<Vec<_>>())))
+}
+
+pub async fn conversation_get_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let conv = st
+        .store
+        .ai_conversation_get(id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    let messages = st.store.ai_messages_list(id).map_err(|e| bad(&e))?;
+    let pending = all_pending(&messages);
+    let msgs: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            let mut v = json!({
+                "id": m.id,
+                "role": m.role,
+                "content": m.content,
+                "created_at": m.created_at,
+            });
+            let p = pending_of_message(m);
+            if !p.is_empty() {
+                v["pending_actions"] = json!(p);
+            }
+            v
+        })
+        .collect();
+    Ok(Json(json!({
+        "id": conv.id,
+        "title": conv.title,
+        "provider_id": conv.provider_id,
+        "provider_name": conv.provider_name,
+        "model": conv.model,
+        "message_count": conv.message_count,
+        "created_at": conv.created_at,
+        "updated_at": conv.updated_at,
+        "messages": msgs,
+        "pending_actions": pending,
+    })))
+}
+
+pub async fn conversation_delete_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    if !st.store.ai_conversation_delete(id).map_err(|e| bad(&e))? {
+        return Err(not_found());
+    }
+    st.store.audit(auth.id, "ai_conversation_delete", "ai", id);
+    Ok(Json(json!({ "deleted": true })))
+}
+
+// ---------- tool registry ----------
+
+#[derive(Debug, Clone)]
+pub struct ToolDef {
+    pub name: &'static str,
+    pub description: String,
+    pub schema: Value,
+    /// Write tools never run inside the agent loop; they become
+    /// pending actions awaiting in-chat confirmation.
+    pub write: bool,
+}
+
+fn obj_schema(props: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn id_schema() -> Value {
+    obj_schema(
+        json!({ "id": { "type": "integer", "description": "Entity id" } }),
+        &["id"],
+    )
+}
+
+fn data_schema(fields: &str) -> Value {
+    obj_schema(
+        json!({
+            "data": {
+                "type": "object",
+                "description": format!("Entity fields: {fields}"),
+            }
+        }),
+        &["data"],
+    )
+}
+
+fn update_schema(fields: &str) -> Value {
+    obj_schema(
+        json!({
+            "id": { "type": "integer", "description": "Entity id" },
+            "data": {
+                "type": "object",
+                "description": format!(
+                    "Fields to change (merged into the stored entity, then fully validated): {fields}"
+                ),
+            }
+        }),
+        &["id", "data"],
+    )
+}
+
+/// (tool segment, singular label, kind, field guide, toggleable)
+struct ResSpec {
+    segment: &'static str,
+    label: &'static str,
+    kind: Option<Kind>,
+    fields: &'static str,
+    toggle: bool,
+}
+
+const RESOURCES: &[ResSpec] = &[
+    ResSpec {
+        segment: "proxy_host",
+        label: "proxy host",
+        kind: Some(Kind::ProxyHosts),
+        fields: "domain_names (array of hostnames, wildcards like *.example.com allowed), \
+                 forward_scheme (http|https), forward_host, forward_port, certificate_id (id or null), \
+                 ssl_forced, http2_support, hsts_enabled, block_exploits, websocket_support (booleans), \
+                 access_list_id (id or null), locations (array of {path, forward_scheme, forward_host, forward_port}), \
+                 error_pages (boolean), enabled (boolean)",
+        toggle: true,
+    },
+    ResSpec {
+        segment: "redirection_host",
+        label: "redirection host",
+        kind: Some(Kind::RedirectionHosts),
+        fields: "domain_names (array), forward_scheme (http|https), forward_domain, \
+                 status_code (301|302|307|308), preserve_path, certificate_id (id or null), \
+                 ssl_forced, enabled (booleans)",
+        toggle: true,
+    },
+    ResSpec {
+        segment: "dead_host",
+        label: "404 (dead) host",
+        kind: Some(Kind::DeadHosts),
+        fields: "domain_names (array), certificate_id (id or null), ssl_forced, enabled (booleans)",
+        toggle: true,
+    },
+    ResSpec {
+        segment: "stream",
+        label: "stream",
+        kind: Some(Kind::Streams),
+        fields: "incoming_port, protocol (tcp|udp), forward_host, forward_port, \
+                 certificate_id (id or null), ssl_enabled, enabled (booleans)",
+        toggle: true,
+    },
+    ResSpec {
+        segment: "access_list",
+        label: "access list",
+        kind: Some(Kind::AccessLists),
+        fields: "name, satisfy_any, pass_auth (booleans), clients (array of {address (IP or CIDR), \
+                 directive (allow|deny)}), auth_items (array of {username, password})",
+        // The REST API refuses to toggle access lists (no enabled
+        // state in the model), so no toggle tool is offered either.
+        toggle: false,
+    },
+    ResSpec {
+        segment: "user",
+        label: "user",
+        kind: None,
+        fields: "email, name, password (required on create), roles (array of admin|user|viewer)",
+        toggle: true,
+    },
+    ResSpec {
+        segment: "certificate",
+        label: "certificate",
+        kind: Some(Kind::Certificates),
+        fields: "domain_names (array), provider (letsencrypt|custom), auto_renew (boolean)",
+        toggle: false,
+    },
+];
+
+pub fn tools() -> Vec<ToolDef> {
+    let mut out: Vec<ToolDef> = Vec::new();
+    let mut push = |name: &'static str, description: String, schema: Value, write: bool| {
+        out.push(ToolDef {
+            name,
+            description,
+            schema,
+            write,
+        });
+    };
+    // Reads: panel state.
+    push(
+        "dashboard",
+        "Panel overview counts: hosts, streams, certificates (incl. expiring soon), access lists, users, version.".into(),
+        obj_schema(json!({}), &[]),
+        false,
+    );
+    push(
+        "system",
+        "Host and container resource usage (CPU, memory, disk, load, uptime).".into(),
+        obj_schema(json!({}), &[]),
+        false,
+    );
+    push(
+        "security_checks",
+        "Live security posture report: every check with pass/warn/fail/info status and remediation.".into(),
+        obj_schema(json!({}), &[]),
+        false,
+    );
+    push(
+        "settings_get",
+        "Current panel settings document (secrets are never included).".into(),
+        obj_schema(json!({}), &[]),
+        false,
+    );
+    push(
+        "panel_domain_get",
+        "Panel domain status: domain, state (unset|pending|active|failed), certificate expiry.".into(),
+        obj_schema(json!({}), &[]),
+        false,
+    );
+    push(
+        "request_logs",
+        "Recent data-plane request logs, newest first, with optional filters.".into(),
+        obj_schema(
+            json!({
+                "host": { "type": "string" },
+                "status": { "type": "string", "description": "Exact code (200) or class (2xx, 4xx, 5xx)" },
+                "method": { "type": "string" },
+                "q": { "type": "string", "description": "Free text matched against path and host" },
+                "page": { "type": "integer" },
+                "page_size": { "type": "integer", "description": "1..200, default 20" },
+            }),
+            &[],
+        ),
+        false,
+    );
+    // Reads + writes per resource.
+    for spec in RESOURCES {
+        let seg = spec.segment;
+        let label = spec.label;
+        // Leak-free static names: the registry is built per call, so
+        // names are interned through a match on the known segments.
+        let (list_name, get_name, create_name, update_name, delete_name, toggle_name) =
+            tool_names(seg);
+        push(
+            list_name,
+            format!("List all {label}s."),
+            obj_schema(json!({}), &[]),
+            false,
+        );
+        push(
+            get_name,
+            format!("Get one {label} by id."),
+            id_schema(),
+            false,
+        );
+        if seg != "certificate" {
+            push(
+                create_name,
+                format!("Create a {label}. Requires user confirmation before it is applied."),
+                data_schema(spec.fields),
+                true,
+            );
+            push(
+                update_name,
+                format!("Update a {label}. Requires user confirmation before it is applied."),
+                update_schema(spec.fields),
+                true,
+            );
+            push(
+                delete_name,
+                format!("Delete a {label}. Requires user confirmation before it is applied."),
+                id_schema(),
+                true,
+            );
+            if spec.toggle {
+                push(
+                    toggle_name,
+                    format!(
+                        "Enable/disable a {label}. Requires user confirmation before it is applied."
+                    ),
+                    id_schema(),
+                    true,
+                );
+            }
+        }
+    }
+    // Certificate actions.
+    push(
+        "certificate_renew",
+        "Queue a Let's Encrypt renewal for a certificate. Requires user confirmation.".into(),
+        id_schema(),
+        true,
+    );
+    push(
+        "certificate_delete",
+        "Delete a certificate (refused while a host references it). Requires user confirmation.".into(),
+        id_schema(),
+        true,
+    );
+    // Settings / panel domain writes.
+    push(
+        "settings_set",
+        "Set one panel setting key. Requires user confirmation. The Cloudflare token cannot be set this way.".into(),
+        obj_schema(
+            json!({
+                "key": { "type": "string", "description": "Setting key, e.g. allow_private_upstreams, session_timeout_minutes, request_log_retention_days" },
+                "value": { "description": "New JSON value for the key" },
+            }),
+            &["key", "value"],
+        ),
+        true,
+    );
+    push(
+        "panel_domain_set",
+        "Set the panel domain (creates/adopts the managed host and queues its certificate). Requires user confirmation.".into(),
+        obj_schema(
+            json!({ "domain": { "type": "string" } }),
+            &["domain"],
+        ),
+        true,
+    );
+    push(
+        "panel_domain_remove",
+        "Remove the panel domain and its managed host/certificate. Requires user confirmation.".into(),
+        obj_schema(json!({}), &[]),
+        true,
+    );
+    // Cloudflare reads.
+    push(
+        "cloudflare_status",
+        "Cloudflare connection status (connected, masked token, account email).".into(),
+        obj_schema(json!({}), &[]),
+        false,
+    );
+    push(
+        "cloudflare_zones",
+        "List Cloudflare zones on the connected account.".into(),
+        obj_schema(json!({}), &[]),
+        false,
+    );
+    push(
+        "cloudflare_dns_list",
+        "List DNS records of a Cloudflare zone.".into(),
+        obj_schema(
+            json!({ "zone_id": { "type": "string" } }),
+            &["zone_id"],
+        ),
+        false,
+    );
+    push(
+        "cloudflare_settings_get",
+        "Curated zone settings of a Cloudflare zone (SSL/TLS, security, cache, speed).".into(),
+        obj_schema(
+            json!({ "zone_id": { "type": "string" } }),
+            &["zone_id"],
+        ),
+        false,
+    );
+    // Cloudflare writes.
+    let dns_props = json!({
+        "zone_id": { "type": "string" },
+        "type": { "type": "string", "enum": ["A","AAAA","CNAME","MX","TXT","SRV","CAA","NS","PTR"] },
+        "name": { "type": "string" },
+        "content": { "type": "string" },
+        "ttl": { "type": "integer", "description": "1 = automatic" },
+        "proxied": { "type": "boolean" },
+        "priority": { "type": "integer", "description": "MX/SRV only" },
+    });
+    push(
+        "cloudflare_dns_create",
+        "Create a DNS record in a Cloudflare zone. Requires user confirmation.".into(),
+        obj_schema(dns_props.clone(), &["zone_id", "type", "name", "content"]),
+        true,
+    );
+    let mut dns_update_props = dns_props
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    dns_update_props.insert(
+        "record_id".to_string(),
+        json!({ "type": "string" }),
+    );
+    push(
+        "cloudflare_dns_update",
+        "Replace a DNS record in a Cloudflare zone. Requires user confirmation.".into(),
+        obj_schema(
+            Value::Object(dns_update_props),
+            &["zone_id", "record_id", "type", "name", "content"],
+        ),
+        true,
+    );
+    push(
+        "cloudflare_dns_delete",
+        "Delete a DNS record from a Cloudflare zone. Requires user confirmation.".into(),
+        obj_schema(
+            json!({
+                "zone_id": { "type": "string" },
+                "record_id": { "type": "string" },
+            }),
+            &["zone_id", "record_id"],
+        ),
+        true,
+    );
+    push(
+        "cloudflare_settings_set",
+        format!(
+            "Set one curated Cloudflare zone setting. Requires user confirmation. Keys: {}.",
+            crate::cloudflare::CURATED_SETTINGS.join(", ")
+        ),
+        obj_schema(
+            json!({
+                "zone_id": { "type": "string" },
+                "key": { "type": "string", "enum": crate::cloudflare::CURATED_SETTINGS },
+                "value": { "description": "Boolean for on/off settings, number for TTLs, string for enums (ssl, min_tls_version, tls_1_3, security_level, cache_level)" },
+            }),
+            &["zone_id", "key", "value"],
+        ),
+        true,
+    );
+    push(
+        "cloudflare_purge",
+        "Purge Cloudflare cache for a zone: everything, or specific file URLs. Requires user confirmation.".into(),
+        obj_schema(
+            json!({
+                "zone_id": { "type": "string" },
+                "everything": { "type": "boolean" },
+                "files": { "type": "array", "items": { "type": "string" } },
+            }),
+            &["zone_id"],
+        ),
+        true,
+    );
+    out
+}
+
+/// Static tool names per resource segment (list, get, create, update,
+/// delete, toggle). Certificates only expose list/get here; their
+/// renew/delete actions are registered separately.
+fn tool_names(
+    segment: &str,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
+    match segment {
+        "proxy_host" => (
+            "list_proxy_hosts",
+            "get_proxy_host",
+            "create_proxy_host",
+            "update_proxy_host",
+            "delete_proxy_host",
+            "toggle_proxy_host",
+        ),
+        "redirection_host" => (
+            "list_redirection_hosts",
+            "get_redirection_host",
+            "create_redirection_host",
+            "update_redirection_host",
+            "delete_redirection_host",
+            "toggle_redirection_host",
+        ),
+        "dead_host" => (
+            "list_dead_hosts",
+            "get_dead_host",
+            "create_dead_host",
+            "update_dead_host",
+            "delete_dead_host",
+            "toggle_dead_host",
+        ),
+        "stream" => (
+            "list_streams",
+            "get_stream",
+            "create_stream",
+            "update_stream",
+            "delete_stream",
+            "toggle_stream",
+        ),
+        "access_list" => (
+            "list_access_lists",
+            "get_access_list",
+            "create_access_list",
+            "update_access_list",
+            "delete_access_list",
+            "toggle_access_list",
+        ),
+        "user" => (
+            "list_users",
+            "get_user",
+            "create_user",
+            "update_user",
+            "delete_user",
+            "toggle_user",
+        ),
+        _ => (
+            "list_certificates",
+            "get_certificate",
+            "create_certificate",
+            "update_certificate",
+            "delete_certificate",
+            "toggle_certificate",
+        ),
+    }
+}
+
+pub fn tool_def(name: &str) -> Option<ToolDef> {
+    tools().into_iter().find(|t| t.name == name)
+}
+
+/// Whether a tool mutates state (and therefore needs confirmation).
+/// Unknown tools classify as reads so the model receives an error
+/// result instead of a confirmation prompt for a nonexistent action;
+/// execution of an unknown tool always fails without side effects.
+pub fn tool_is_write(name: &str) -> bool {
+    tool_def(name).map(|t| t.write).unwrap_or(false)
+}
+
+/// One-line human summary of a proposed write, shown in the chat
+/// confirmation card. Never includes secret values.
+fn summarize(tool: &str, args: &Value) -> String {
+    let data = &args["data"];
+    let domains = data["domain_names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| d.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty());
+    let id = args["id"].as_i64();
+    for spec in RESOURCES {
+        let (_, _, create, update, delete, toggle) = tool_names(spec.segment);
+        if tool == create {
+            return match (spec.segment, &domains) {
+                ("proxy_host", Some(d)) => format!(
+                    "Create proxy host {d} -> {}://{}:{}",
+                    data["forward_scheme"].as_str().unwrap_or("http"),
+                    data["forward_host"].as_str().unwrap_or("?"),
+                    data["forward_port"].as_i64().unwrap_or(0)
+                ),
+                ("redirection_host", Some(d)) => format!(
+                    "Create redirection host {d} -> {}://{}",
+                    data["forward_scheme"].as_str().unwrap_or("https"),
+                    data["forward_domain"].as_str().unwrap_or("?")
+                ),
+                ("stream", _) => format!(
+                    "Create stream :{} ({}) -> {}:{}",
+                    data["incoming_port"].as_i64().unwrap_or(0),
+                    data["protocol"].as_str().unwrap_or("tcp"),
+                    data["forward_host"].as_str().unwrap_or("?"),
+                    data["forward_port"].as_i64().unwrap_or(0)
+                ),
+                ("access_list", _) => format!(
+                    "Create access list '{}'",
+                    data["name"].as_str().unwrap_or("?")
+                ),
+                ("user", _) => format!(
+                    "Create user {} with roles {}",
+                    data["email"].as_str().unwrap_or("?"),
+                    data["roles"].to_string()
+                ),
+                (_, Some(d)) => format!("Create {} {d}", spec.label),
+                _ => format!("Create {}", spec.label),
+            };
+        }
+        if tool == update {
+            let keys: Vec<&str> = data
+                .as_object()
+                .map(|o| o.keys().map(|k| k.as_str()).collect())
+                .unwrap_or_default();
+            return format!(
+                "Update {} #{} ({})",
+                spec.label,
+                id.unwrap_or(0),
+                keys.join(", ")
+            );
+        }
+        if tool == delete {
+            return format!("Delete {} #{}", spec.label, id.unwrap_or(0));
+        }
+        if tool == toggle {
+            return format!("Toggle {} #{}", spec.label, id.unwrap_or(0));
+        }
+    }
+    match tool {
+        "certificate_renew" => format!("Renew certificate #{}", id.unwrap_or(0)),
+        "certificate_delete" => format!("Delete certificate #{}", id.unwrap_or(0)),
+        "settings_set" => format!(
+            "Set setting {} = {}",
+            args["key"].as_str().unwrap_or("?"),
+            redact_args(&args["value"])
+        ),
+        "panel_domain_set" => format!(
+            "Set panel domain to {}",
+            args["domain"].as_str().unwrap_or("?")
+        ),
+        "panel_domain_remove" => "Remove the panel domain".to_string(),
+        "cloudflare_dns_create" => format!(
+            "Create Cloudflare DNS record {} {} -> {}",
+            args["type"].as_str().unwrap_or("?"),
+            args["name"].as_str().unwrap_or("?"),
+            args["content"].as_str().unwrap_or("?")
+        ),
+        "cloudflare_dns_update" => format!(
+            "Update Cloudflare DNS record {} {} -> {}",
+            args["type"].as_str().unwrap_or("?"),
+            args["name"].as_str().unwrap_or("?"),
+            args["content"].as_str().unwrap_or("?")
+        ),
+        "cloudflare_dns_delete" => format!(
+            "Delete Cloudflare DNS record {}",
+            args["record_id"].as_str().unwrap_or("?")
+        ),
+        "cloudflare_settings_set" => format!(
+            "Set Cloudflare zone setting {} = {}",
+            args["key"].as_str().unwrap_or("?"),
+            args["value"]
+        ),
+        "cloudflare_purge" => {
+            if args["everything"].as_bool() == Some(true) {
+                "Purge the entire Cloudflare cache for the zone".to_string()
+            } else {
+                format!(
+                    "Purge {} URL(s) from the Cloudflare cache",
+                    args["files"].as_array().map(|a| a.len()).unwrap_or(0)
+                )
+            }
+        }
+        other => format!("Run {other}"),
+    }
+}
+
+// ---------- tool execution (same validation as the REST API) ----------
+
+fn arg_id(args: &Value) -> Result<i64, String> {
+    args["id"]
+        .as_i64()
+        .ok_or_else(|| "id (integer) is required".to_string())
+}
+
+fn arg_data(args: &Value) -> Result<Value, String> {
+    let data = &args["data"];
+    if data.is_object() {
+        Ok(data.clone())
+    } else {
+        Err("data (object) is required".to_string())
+    }
+}
+
+fn entity_create(
+    st: &AppState,
+    auth_id: i64,
+    kind: Kind,
+    body: Value,
+) -> Result<Value, String> {
+    let allow_private = allow_private_upstreams(st);
+    let doc = prepare(kind, body.clone(), None, allow_private)?;
+    let enabled = doc["enabled"].as_bool().unwrap_or(true);
+    let id = st.store.insert(kind, &doc, enabled)?;
+    st.store.patch_id(kind, id)?;
+    if kind == Kind::Certificates {
+        write_cert_files(st, id, &body)?;
+    }
+    st.store.write_snapshot()?;
+    st.store.audit(auth_id, "create", kind.name(), id);
+    let saved = st.store.get(kind, id)?;
+    Ok(sanitize_for_output(kind, saved.unwrap_or(Value::Null)))
+}
+
+fn entity_update(
+    st: &AppState,
+    auth_id: i64,
+    kind: Kind,
+    id: i64,
+    data: Value,
+) -> Result<Value, String> {
+    let existing = st
+        .store
+        .get(kind, id)?
+        .ok_or_else(|| format!("{} #{id} not found", kind.name()))?;
+    // Merge the requested changes into the stored document, then run
+    // the full REST validation on the result (prepare()).
+    let mut merged = existing.clone();
+    if let (Some(dst), Some(src)) = (merged.as_object_mut(), data.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    merged["id"] = json!(id);
+    let allow_private = allow_private_upstreams(st);
+    let doc = prepare(kind, merged.clone(), Some(&existing), allow_private)?;
+    let enabled = doc["enabled"].as_bool().unwrap_or(true);
+    st.store.update(kind, id, &doc, enabled)?;
+    if kind == Kind::Certificates {
+        write_cert_files(st, id, &merged)?;
+    }
+    st.store.write_snapshot()?;
+    st.store.audit(auth_id, "update", kind.name(), id);
+    let saved = st.store.get(kind, id)?;
+    Ok(sanitize_for_output(kind, saved.unwrap_or(Value::Null)))
+}
+
+fn entity_delete(st: &AppState, auth_id: i64, kind: Kind, id: i64) -> Result<Value, String> {
+    // Same dangling-reference guards as the REST delete handler.
+    if kind == Kind::Certificates {
+        for host_kind in [Kind::ProxyHosts, Kind::RedirectionHosts, Kind::DeadHosts] {
+            let in_use = st
+                .store
+                .list(host_kind)?
+                .iter()
+                .any(|h| h["certificate_id"].as_i64() == Some(id));
+            if in_use {
+                return Err(
+                    "certificate is in use by a host; detach it first".to_string(),
+                );
+            }
+        }
+    }
+    if kind == Kind::AccessLists {
+        let in_use = st
+            .store
+            .list(Kind::ProxyHosts)?
+            .iter()
+            .any(|h| h["access_list_id"].as_i64() == Some(id));
+        if in_use {
+            return Err("access list is in use by a host; detach it first".to_string());
+        }
+    }
+    if !st.store.delete(kind, id)? {
+        return Err(format!("{} #{id} not found", kind.name()));
+    }
+    if kind == Kind::Certificates {
+        let _ = std::fs::remove_file(st.store.data_dir.join(format!("certs/{id}.crt")));
+        let _ = std::fs::remove_file(st.store.data_dir.join(format!("certs/{id}.key")));
+    }
+    st.store.write_snapshot()?;
+    st.store.audit(auth_id, "delete", kind.name(), id);
+    Ok(json!({ "deleted": true, "id": id }))
+}
+
+fn entity_toggle(st: &AppState, auth_id: i64, kind: Kind, id: i64) -> Result<Value, String> {
+    if !kind.toggleable() {
+        return Err("this resource cannot be toggled".to_string());
+    }
+    match st.store.toggle(kind, id)? {
+        Some(enabled) => {
+            st.store.write_snapshot()?;
+            st.store.audit(auth_id, "toggle", kind.name(), id);
+            Ok(json!({ "id": id, "enabled": enabled }))
+        }
+        None => Err(format!("{} #{id} not found", kind.name())),
+    }
+}
+
+fn user_create(st: &AppState, auth_id: i64, data: &Value) -> Result<Value, String> {
+    let email = data["email"].as_str().unwrap_or("");
+    let name = data["name"].as_str().unwrap_or("");
+    let password = data["password"].as_str().unwrap_or("");
+    validate::email(email)?;
+    validate::password(password)?;
+    let roles = parse_roles(data)?;
+    let hash = hash_password(password)?;
+    let id = st
+        .store
+        .create_user(email, name, &hash, &roles)
+        .map_err(|_| "email already exists".to_string())?;
+    st.store.audit(auth_id, "create", "users", id);
+    let u = st.store.user_by_id(id)?;
+    Ok(u.map(|u| u.to_json()).unwrap_or(Value::Null))
+}
+
+fn user_update(st: &AppState, auth_id: i64, id: i64, data: &Value) -> Result<Value, String> {
+    let existing = st
+        .store
+        .user_by_id(id)?
+        .ok_or_else(|| format!("user #{id} not found"))?;
+    let name = data["name"].as_str().unwrap_or(&existing.name);
+    let roles = if data.get("roles").is_some() {
+        parse_roles(data)?
+    } else {
+        existing.roles.clone()
+    };
+    let hash = match data["password"].as_str() {
+        Some(p) if !p.is_empty() => {
+            validate::password(p)?;
+            Some(hash_password(p)?)
+        }
+        _ => None,
+    };
+    st.store.update_user(id, name, &roles, hash.as_deref())?;
+    st.store.audit(auth_id, "update", "users", id);
+    let u = st.store.user_by_id(id)?;
+    Ok(u.map(|u| u.to_json()).unwrap_or(Value::Null))
+}
+
+fn settings_public(st: &AppState) -> Result<Value, String> {
+    let mut doc = st.store.settings_get()?;
+    if let Some(obj) = doc.as_object_mut() {
+        obj.remove(crate::cloudflare::TOKEN_KEY);
+    }
+    Ok(doc)
+}
+
+fn settings_set(st: &AppState, auth_id: i64, args: &Value) -> Result<Value, String> {
+    let key = args["key"].as_str().unwrap_or("").trim();
+    if key.is_empty() {
+        return Err("key is required".to_string());
+    }
+    if key == crate::cloudflare::TOKEN_KEY {
+        return Err(
+            "the Cloudflare token is managed only via the Cloudflare page".to_string(),
+        );
+    }
+    if args.get("value").is_none() {
+        return Err("value is required".to_string());
+    }
+    // Start from the stored document so the Cloudflare token and every
+    // other setting survive (same preservation rules as settings PUT).
+    let mut doc = st.store.settings_get()?;
+    if !doc.is_object() {
+        doc = json!({});
+    }
+    let obj = doc.as_object_mut().expect("checked object above");
+    let mut value = args["value"].clone();
+    if key == crate::store::REQUEST_LOG_RETENTION_KEY
+        || key == crate::store::AUDIT_LOG_RETENTION_KEY
+    {
+        if value.is_null() {
+            obj.remove(key);
+            st.store.settings_put(&doc)?;
+            st.store.audit(auth_id, "update", "settings", 0);
+            return settings_public(st);
+        }
+        value = json!(crate::store::normalize_retention_days(&value)
+            .ok_or_else(|| format!("{key} must be an integer number of days"))?);
+    }
+    obj.insert(key.to_string(), value);
+    st.store.settings_put(&doc)?;
+    st.store.audit(auth_id, "update", "settings", 0);
+    settings_public(st)
+}
+
+fn dashboard_value(st: &AppState) -> Result<Value, String> {
+    let s = &st.store;
+    let certs = s.list(Kind::Certificates)?;
+    let today = now_unix().div_euclid(86_400);
+    let expiring = certs
+        .iter()
+        .filter(|c| {
+            let Some(exp) = c["expires_at"].as_str() else {
+                return false;
+            };
+            let Some(date) = exp.get(..10) else {
+                return false;
+            };
+            let mut parts = date.split('-');
+            let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            let (Ok(y), Ok(m), Ok(d)) = (y.parse::<i64>(), m.parse::<i64>(), d.parse::<i64>())
+            else {
+                return false;
+            };
+            let days = crate::api::days_from_civil(y, m, d);
+            days >= today && days - today <= 30
+        })
+        .count();
+    Ok(json!({
+        "proxy_hosts": s.count(Kind::ProxyHosts)?,
+        "redirection_hosts": s.count(Kind::RedirectionHosts)?,
+        "dead_hosts": s.count(Kind::DeadHosts)?,
+        "streams": s.count(Kind::Streams)?,
+        "certificates": s.count(Kind::Certificates)?,
+        "certificates_expiring_soon": expiring,
+        "access_lists": s.count(Kind::AccessLists)?,
+        "users": s.user_count()?,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+// ---- Cloudflare tools (same validation/audit as cloudflare.rs) ----
+
+fn cf_token(st: &AppState) -> Result<String, String> {
+    crate::cloudflare::stored_token(&st.store)
+        .ok_or_else(|| "cloudflare_not_connected".to_string())
+}
+
+async fn cf_call(
+    token: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let url = format!("https://api.cloudflare.com/client/v4{path}");
+    let mut req = http_client().request(method, &url).bearer_auth(token);
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("cloudflare request failed: {e}"))?;
+    let status = resp.status();
+    let parsed: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("cloudflare invalid response: {e}"))?;
+    if parsed["success"].as_bool() != Some(true) {
+        let msg = parsed["errors"][0]["message"]
+            .as_str()
+            .unwrap_or("unknown error");
+        return Err(format!("cloudflare: {msg} (HTTP {})", status.as_u16()));
+    }
+    Ok(parsed["result"].clone())
+}
+
+fn cf_map_record(r: &Value) -> Value {
+    json!({
+        "id": r["id"].clone(),
+        "type": r["type"].clone(),
+        "name": r["name"].clone(),
+        "content": r["content"].clone(),
+        "ttl": r["ttl"].clone(),
+        "proxied": r["proxied"].as_bool().unwrap_or(false),
+        "priority": r["priority"].clone(),
+    })
+}
+
+fn cf_dns_payload(args: &Value) -> Result<Value, String> {
+    let ty = args["type"]
+        .as_str()
+        .and_then(crate::cloudflare::valid_dns_type)
+        .ok_or_else(|| "invalid_dns_type".to_string())?;
+    let name = args["name"].as_str().unwrap_or("");
+    let content = args["content"].as_str().unwrap_or("");
+    if name.is_empty() || content.is_empty() {
+        return Err("dns_name_and_content_required".to_string());
+    }
+    let mut out = json!({ "type": ty, "name": name, "content": content });
+    for key in ["ttl", "proxied", "priority"] {
+        if !args[key].is_null() {
+            out[key] = args[key].clone();
+        }
+    }
+    Ok(out)
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("{key} (string) is required"))
+}
+
+async fn execute_cloudflare(
+    st: &AppState,
+    auth_id: i64,
+    tool: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    match tool {
+        "cloudflare_status" => match crate::cloudflare::stored_token(&st.store) {
+            None => Ok(json!({
+                "connected": false, "token_masked": null, "account_email": null
+            })),
+            Some(token) => {
+                let masked = crate::cloudflare::mask_token(&token);
+                let verify = cf_call(
+                    &token,
+                    reqwest::Method::GET,
+                    "/user/tokens/verify",
+                    None,
+                )
+                .await;
+                match verify {
+                    Ok(result) if result["status"].as_str() == Some("active") => {
+                        let email = cf_call(&token, reqwest::Method::GET, "/user", None)
+                            .await
+                            .ok()
+                            .and_then(|u| u["email"].as_str().map(|s| s.to_string()));
+                        Ok(json!({
+                            "connected": true,
+                            "token_masked": masked,
+                            "account_email": email,
+                        }))
+                    }
+                    _ => Ok(json!({
+                        "connected": false,
+                        "token_masked": masked,
+                        "account_email": null,
+                    })),
+                }
+            }
+        },
+        "cloudflare_zones" => {
+            let token = cf_token(st)?;
+            let mut out = Vec::new();
+            for page in 1..=5 {
+                let result = cf_call(
+                    &token,
+                    reqwest::Method::GET,
+                    &format!("/zones?per_page=50&page={page}"),
+                    None,
+                )
+                .await?;
+                let items = result.as_array().cloned().unwrap_or_default();
+                let n = items.len();
+                for z in &items {
+                    out.push(json!({
+                        "id": z["id"].clone(),
+                        "name": z["name"].clone(),
+                        "status": z["status"].clone(),
+                        "plan": z["plan"]["name"].clone(),
+                    }));
+                }
+                if n < 50 {
+                    break;
+                }
+            }
+            Ok(json!(out))
+        }
+        "cloudflare_dns_list" => {
+            let token = cf_token(st)?;
+            let zid = arg_str(args, "zone_id")?;
+            let result = cf_call(
+                &token,
+                reqwest::Method::GET,
+                &format!("/zones/{zid}/dns_records?per_page=100"),
+                None,
+            )
+            .await?;
+            let records: Vec<Value> = result
+                .as_array()
+                .map(|items| items.iter().map(cf_map_record).collect())
+                .unwrap_or_default();
+            Ok(json!(records))
+        }
+        "cloudflare_dns_create" => {
+            let token = cf_token(st)?;
+            let zid = arg_str(args, "zone_id")?;
+            let payload = cf_dns_payload(args)?;
+            let created = cf_call(
+                &token,
+                reqwest::Method::POST,
+                &format!("/zones/{zid}/dns_records"),
+                Some(payload),
+            )
+            .await?;
+            st.store.audit(auth_id, "cloudflare_dns_create", "cloudflare", 0);
+            Ok(cf_map_record(&created))
+        }
+        "cloudflare_dns_update" => {
+            let token = cf_token(st)?;
+            let zid = arg_str(args, "zone_id")?;
+            let rid = arg_str(args, "record_id")?;
+            let payload = cf_dns_payload(args)?;
+            let updated = cf_call(
+                &token,
+                reqwest::Method::PUT,
+                &format!("/zones/{zid}/dns_records/{rid}"),
+                Some(payload),
+            )
+            .await?;
+            st.store.audit(auth_id, "cloudflare_dns_update", "cloudflare", 0);
+            Ok(cf_map_record(&updated))
+        }
+        "cloudflare_dns_delete" => {
+            let token = cf_token(st)?;
+            let zid = arg_str(args, "zone_id")?;
+            let rid = arg_str(args, "record_id")?;
+            cf_call(
+                &token,
+                reqwest::Method::DELETE,
+                &format!("/zones/{zid}/dns_records/{rid}"),
+                None,
+            )
+            .await?;
+            st.store.audit(auth_id, "cloudflare_dns_delete", "cloudflare", 0);
+            Ok(json!({ "ok": true }))
+        }
+        "cloudflare_settings_get" => {
+            let token = cf_token(st)?;
+            let zid = arg_str(args, "zone_id")?;
+            let result = cf_call(
+                &token,
+                reqwest::Method::GET,
+                &format!("/zones/{zid}/settings"),
+                None,
+            )
+            .await?;
+            let mut out = serde_json::Map::new();
+            if let Some(items) = result.as_array() {
+                for item in items {
+                    if let Some(id) = item["id"].as_str() {
+                        if let Some(v) =
+                            crate::cloudflare::normalize_setting(id, &item["value"])
+                        {
+                            out.insert(id.to_string(), v);
+                        }
+                    }
+                }
+            }
+            Ok(Value::Object(out))
+        }
+        "cloudflare_settings_set" => {
+            let token = cf_token(st)?;
+            let zid = arg_str(args, "zone_id")?;
+            let key = arg_str(args, "key")?;
+            let wire = crate::cloudflare::denormalize_setting(key, &args["value"])
+                .ok_or_else(|| "invalid_setting_key_or_value".to_string())?;
+            let result = cf_call(
+                &token,
+                reqwest::Method::PATCH,
+                &format!("/zones/{zid}/settings/{key}"),
+                Some(json!({ "value": wire })),
+            )
+            .await?;
+            st.store
+                .audit(auth_id, "cloudflare_setting_change", "cloudflare", 0);
+            let value = crate::cloudflare::normalize_setting(key, &result["value"])
+                .unwrap_or_else(|| {
+                    crate::cloudflare::normalize_setting(key, &args["value"])
+                        .unwrap_or(Value::Null)
+                });
+            Ok(json!({ "key": key, "value": value }))
+        }
+        "cloudflare_purge" => {
+            let token = cf_token(st)?;
+            let zid = arg_str(args, "zone_id")?;
+            let payload = if args["everything"].as_bool() == Some(true) {
+                json!({ "purge_everything": true })
+            } else if let Some(files) = args["files"].as_array() {
+                if files.is_empty() || files.iter().any(|f| !f.is_string()) {
+                    return Err("nothing_to_purge".to_string());
+                }
+                json!({ "files": files })
+            } else {
+                return Err("nothing_to_purge".to_string());
+            };
+            cf_call(
+                &token,
+                reqwest::Method::POST,
+                &format!("/zones/{zid}/purge_cache"),
+                Some(payload),
+            )
+            .await?;
+            st.store.audit(auth_id, "cloudflare_purge", "cloudflare", 0);
+            Ok(json!({ "ok": true }))
+        }
+        other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+/// Execute one tool. Reads run immediately in the agent loop; writes
+/// reach here only after in-chat confirmation.
+async fn execute_tool(
+    st: &AppState,
+    auth_id: i64,
+    tool: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    if tool.starts_with("cloudflare_") {
+        return execute_cloudflare(st, auth_id, tool, args).await;
+    }
+    match tool {
+        "dashboard" => return dashboard_value(st),
+        "system" => {
+            return Ok(
+                serde_json::to_value(crate::api::sysstat::sample())
+                    .unwrap_or(Value::Null),
+            )
+        }
+        "security_checks" => return crate::api::security_checks::collect(st),
+        "settings_get" => return settings_public(st),
+        "settings_set" => return settings_set(st, auth_id, args),
+        "panel_domain_get" => return Ok(crate::panel::panel_domain_status(&st.store)),
+        "panel_domain_set" => {
+            let domain = arg_str(args, "domain")?;
+            return match crate::panel::setup_panel_domain(&st.store, domain) {
+                Ok(_) => {
+                    st.store.audit(auth_id, "panel_domain.set", "panel_domain", 0);
+                    Ok(crate::panel::panel_domain_status(&st.store))
+                }
+                Err(crate::panel::SetupError::InvalidDomain) => {
+                    Err("invalid_domain".to_string())
+                }
+                Err(crate::panel::SetupError::DomainInUse) => {
+                    Err("domain_in_use".to_string())
+                }
+                Err(crate::panel::SetupError::Store(e)) => Err(e),
+            };
+        }
+        "panel_domain_remove" => {
+            crate::panel::remove_panel_domain(&st.store)?;
+            st.store
+                .audit(auth_id, "panel_domain.remove", "panel_domain", 0);
+            return Ok(json!({ "ok": true }));
+        }
+        "request_logs" => {
+            let mut params = std::collections::HashMap::new();
+            for key in ["host", "status", "method", "q"] {
+                if let Some(v) = args[key].as_str() {
+                    params.insert(key.to_string(), v.to_string());
+                }
+            }
+            for key in ["page", "page_size"] {
+                if let Some(v) = args[key].as_i64() {
+                    params.insert(key.to_string(), v.to_string());
+                }
+            }
+            let query = crate::reqlog::RequestLogQuery::from_params(&params);
+            let (items, total) = st.store.request_logs_query(&query)?;
+            return Ok(json!({
+                "items": items,
+                "total": total,
+                "page": query.page,
+                "page_size": query.page_size,
+            }));
+        }
+        "certificate_renew" => {
+            let id = arg_id(args)?;
+            let doc = st
+                .store
+                .get(Kind::Certificates, id)?
+                .ok_or_else(|| format!("certificate #{id} not found"))?;
+            return match doc["provider"].as_str().unwrap_or("") {
+                "custom" => Err(
+                    "custom certificates cannot be renewed automatically; \
+                     upload a replacement certificate instead"
+                        .to_string(),
+                ),
+                "letsencrypt" => {
+                    let req_id = st.store.acme_enqueue(
+                        id,
+                        "renew",
+                        "manual renew requested from AI assistant",
+                    )?;
+                    st.store.audit(auth_id, "renew", "certificates", id);
+                    Ok(json!({
+                        "id": id,
+                        "status": "queued",
+                        "acme_request_id": req_id,
+                    }))
+                }
+                _ => Err("unknown certificate provider".to_string()),
+            };
+        }
+        "certificate_delete" => {
+            return entity_delete(st, auth_id, Kind::Certificates, arg_id(args)?)
+        }
+        _ => {}
+    }
+    // Generic resource tools.
+    for spec in RESOURCES {
+        let (list, get, create, update, delete, toggle) = tool_names(spec.segment);
+        if tool == list {
+            return match spec.kind {
+                Some(kind) => {
+                    let items = st.store.list(kind)?;
+                    Ok(json!(items
+                        .into_iter()
+                        .map(|d| sanitize_for_output(kind, d))
+                        .collect::<Vec<_>>()))
+                }
+                None => {
+                    let users = st.store.list_users()?;
+                    Ok(json!(users.iter().map(|u| u.to_json()).collect::<Vec<_>>()))
+                }
+            };
+        }
+        if tool == get {
+            let id = arg_id(args)?;
+            return match spec.kind {
+                Some(kind) => st
+                    .store
+                    .get(kind, id)?
+                    .map(|d| sanitize_for_output(kind, d))
+                    .ok_or_else(|| format!("{} #{id} not found", spec.label)),
+                None => st
+                    .store
+                    .user_by_id(id)?
+                    .map(|u| u.to_json())
+                    .ok_or_else(|| format!("user #{id} not found")),
+            };
+        }
+        if tool == create && spec.segment != "certificate" {
+            let data = arg_data(args)?;
+            return match spec.kind {
+                Some(kind) => entity_create(st, auth_id, kind, data),
+                None => user_create(st, auth_id, &data),
+            };
+        }
+        if tool == update && spec.segment != "certificate" {
+            let id = arg_id(args)?;
+            let data = arg_data(args)?;
+            return match spec.kind {
+                Some(kind) => entity_update(st, auth_id, kind, id, data),
+                None => user_update(st, auth_id, id, &data),
+            };
+        }
+        if tool == delete && spec.segment != "certificate" {
+            let id = arg_id(args)?;
+            return match spec.kind {
+                Some(kind) => entity_delete(st, auth_id, kind, id),
+                None => {
+                    if id == auth_id {
+                        return Err("cannot delete yourself".to_string());
+                    }
+                    if !st.store.delete_user(id)? {
+                        return Err(format!("user #{id} not found"));
+                    }
+                    st.store.audit(auth_id, "delete", "users", id);
+                    Ok(json!({ "deleted": true, "id": id }))
+                }
+            };
+        }
+        if tool == toggle && spec.toggle {
+            let id = arg_id(args)?;
+            return match spec.kind {
+                Some(kind) => entity_toggle(st, auth_id, kind, id),
+                None => match st.store.toggle_user(id)? {
+                    Some(enabled) => {
+                        st.store.audit(auth_id, "toggle", "users", id);
+                        Ok(json!({ "id": id, "enabled": enabled }))
+                    }
+                    None => Err(format!("user #{id} not found")),
+                },
+            };
+        }
+    }
+    Err(format!("unknown tool: {tool}"))
+}
+
+// ---------- provider adapters ----------
+
+#[derive(Debug, Clone)]
+struct ToolCall {
+    id: String,
+    name: String,
+    args: Value,
+}
+
+#[derive(Debug, Clone)]
+enum ChatMsg {
+    User(String),
+    Assistant {
+        text: String,
+        tool_calls: Vec<ToolCall>,
+    },
+    ToolResult {
+        tool_call_id: String,
+        name: String,
+        content: String,
+    },
+}
+
+#[derive(Debug, Default)]
+struct ProviderReply {
+    text: String,
+    tool_calls: Vec<ToolCall>,
+}
+
+const SYSTEM_PROMPT: &str = "\
+You are the built-in assistant of Pingora Proxy Manager, a reverse-proxy \
+management panel. You help the administrator operate THIS panel only.
+
+Scope: this panel and everything in it — proxy hosts, redirection hosts, \
+404 hosts, streams, certificates and ACME, access lists, users and roles, \
+panel settings, the panel domain, monitoring and system resources, request \
+logs and audit, security checks, and the connected Cloudflare account \
+(zones, DNS, zone settings, cache). Questions about how to use these \
+features are in scope.
+
+Anything outside that scope (general knowledge, coding help unrelated to \
+this panel, news, math, other products, personal topics, ...) must be \
+refused: politely say you only help with this panel and ask the user not to \
+talk outside these topics. Do not answer the off-topic question, not even \
+partially. Reply in the user's language (Persian or English).
+
+Rules:
+- Use the tools to read real panel state before answering questions about \
+it; never invent hosts, ids, or values.
+- Before proposing any change, explain briefly what you intend to do and \
+why. Changes are proposed as tool calls and are applied ONLY after the \
+user confirms them in the chat — never claim a change was applied before \
+the tool result says so.
+- Prefer the smallest change that solves the request. For destructive \
+actions (deletes, purges, panel-domain removal) state exactly what will \
+be removed.
+- Never reveal or guess API keys, tokens, passwords, or private keys. If \
+the user pastes a secret, do not repeat it.
+- Keep answers concise and technical. Use tables or short lists when they \
+help. Refer to entities by domain/name and id.";
+
+async fn call_provider(
+    provider: &AiProviderRow,
+    history: &[ChatMsg],
+) -> Result<ProviderReply, String> {
+    if provider.kind == "anthropic" {
+        call_anthropic(provider, history).await
+    } else {
+        call_openai_compatible(provider, history).await
+    }
+}
+
+async fn call_openai_compatible(
+    provider: &AiProviderRow,
+    history: &[ChatMsg],
+) -> Result<ProviderReply, String> {
+    let mut messages = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
+    for m in history {
+        match m {
+            ChatMsg::User(text) => messages.push(json!({ "role": "user", "content": text })),
+            ChatMsg::Assistant { text, tool_calls } => {
+                let mut msg = json!({ "role": "assistant", "content": text });
+                if !tool_calls.is_empty() {
+                    msg["tool_calls"] = json!(tool_calls
+                        .iter()
+                        .map(|c| json!({
+                            "id": c.id,
+                            "type": "function",
+                            "function": {
+                                "name": c.name,
+                                "arguments": c.args.to_string(),
+                            },
+                        }))
+                        .collect::<Vec<_>>());
+                }
+                messages.push(msg);
+            }
+            ChatMsg::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => messages.push(json!({
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "content": content,
+            })),
+        }
+    }
+    let tool_defs: Vec<Value> = tools()
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.schema,
+                },
+            })
+        })
+        .collect();
+    let url = format!("{}/chat/completions", base_trimmed(provider));
+    let resp = http_client()
+        .post(&url)
+        .bearer_auth(&provider.api_key)
+        .json(&json!({
+            "model": provider.model,
+            "messages": messages,
+            "tools": tool_defs,
+            "tool_choice": "auto",
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid response: {e}"))?;
+    if !status.is_success() {
+        return Err(provider_error_text(status, &body));
+    }
+    let msg = &body["choices"][0]["message"];
+    if msg.is_null() {
+        return Err("provider returned no choices".to_string());
+    }
+    let mut reply = ProviderReply {
+        text: msg["content"].as_str().unwrap_or("").to_string(),
+        tool_calls: Vec::new(),
+    };
+    if let Some(calls) = msg["tool_calls"].as_array() {
+        for (i, c) in calls.iter().enumerate() {
+            let name = c["function"]["name"].as_str().unwrap_or("").to_string();
+            let raw_args = c["function"]["arguments"].as_str().unwrap_or("{}");
+            let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+            let id = c["id"]
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("call_{i}"));
+            reply.tool_calls.push(ToolCall { id, name, args });
+        }
+    }
+    Ok(reply)
+}
+
+async fn call_anthropic(
+    provider: &AiProviderRow,
+    history: &[ChatMsg],
+) -> Result<ProviderReply, String> {
+    let mut messages: Vec<Value> = Vec::new();
+    for m in history {
+        match m {
+            ChatMsg::User(text) => {
+                messages.push(json!({ "role": "user", "content": text }))
+            }
+            ChatMsg::Assistant { text, tool_calls } => {
+                let mut blocks: Vec<Value> = Vec::new();
+                if !text.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": text }));
+                }
+                for c in tool_calls {
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": c.id,
+                        "name": c.name,
+                        "input": c.args,
+                    }));
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": "" }));
+                }
+                messages.push(json!({ "role": "assistant", "content": blocks }));
+            }
+            ChatMsg::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                // Consecutive tool results merge into one user turn.
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_call_id,
+                    "content": content,
+                });
+                match messages.last_mut() {
+                    Some(last)
+                        if last["role"].as_str() == Some("user")
+                            && last["content"].is_array() =>
+                    {
+                        if let Some(arr) = last["content"].as_array_mut() {
+                            arr.push(block);
+                        }
+                    }
+                    _ => messages.push(json!({ "role": "user", "content": [block] })),
+                }
+            }
+        }
+    }
+    let tool_defs: Vec<Value> = tools()
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "input_schema": t.schema,
+            })
+        })
+        .collect();
+    let base = base_trimmed(provider);
+    let url = if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    };
+    let resp = http_client()
+        .post(&url)
+        .header("x-api-key", &provider.api_key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": provider.model,
+            "max_tokens": 4096,
+            "system": SYSTEM_PROMPT,
+            "messages": messages,
+            "tools": tool_defs,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid response: {e}"))?;
+    if !status.is_success() {
+        return Err(provider_error_text(status, &body));
+    }
+    let mut reply = ProviderReply::default();
+    if let Some(blocks) = body["content"].as_array() {
+        for b in blocks {
+            match b["type"].as_str() {
+                Some("text") => {
+                    if let Some(t) = b["text"].as_str() {
+                        if !reply.text.is_empty() {
+                            reply.text.push('\n');
+                        }
+                        reply.text.push_str(t);
+                    }
+                }
+                Some("tool_use") => {
+                    reply.tool_calls.push(ToolCall {
+                        id: b["id"].as_str().unwrap_or("").to_string(),
+                        name: b["name"].as_str().unwrap_or("").to_string(),
+                        args: if b["input"].is_object() {
+                            b["input"].clone()
+                        } else {
+                            json!({})
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(reply)
+}
+
+// ---------- agent loop ----------
+
+const MAX_TOOL_ROUNDS: usize = 8;
+const MAX_HISTORY_MESSAGES: usize = 60;
+
+fn random_hex(bytes: usize) -> String {
+    use std::io::Read;
+    let mut buf = vec![0u8; bytes];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn history_to_chat(messages: &[AiMessageRow]) -> Vec<ChatMsg> {
+    let mut out: Vec<ChatMsg> = Vec::new();
+    for m in messages {
+        match m.role.as_str() {
+            "user" => out.push(ChatMsg::User(m.content.clone())),
+            "assistant" => {
+                let mut tool_calls = Vec::new();
+                if let Some(calls) = m
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta["tool_calls"].as_array().cloned())
+                {
+                    for c in calls {
+                        tool_calls.push(ToolCall {
+                            id: c["id"].as_str().unwrap_or("").to_string(),
+                            name: c["name"].as_str().unwrap_or("").to_string(),
+                            args: c["args"].clone(),
+                        });
+                    }
+                }
+                out.push(ChatMsg::Assistant {
+                    text: m.content.clone(),
+                    tool_calls,
+                });
+            }
+            "tool" => {
+                let meta = m.meta.clone().unwrap_or(Value::Null);
+                out.push(ChatMsg::ToolResult {
+                    tool_call_id: meta["tool_call_id"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string(),
+                    name: meta["tool"].as_str().unwrap_or("").to_string(),
+                    content: m.content.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    // Bound the context: keep the newest messages, starting at a user
+    // turn so tool-call/result pairs are never split.
+    if out.len() > MAX_HISTORY_MESSAGES {
+        let mut start = out.len() - MAX_HISTORY_MESSAGES;
+        while start < out.len() && !matches!(out[start], ChatMsg::User(_)) {
+            start += 1;
+        }
+        if start < out.len() {
+            out = out.split_off(start);
+        }
+    }
+    out
+}
+
+struct LoopOutcome {
+    reply: String,
+    pending: Vec<Value>,
+}
+
+/// Run the agent loop for one turn. Persists assistant and tool
+/// messages as it goes; stops (without executing) at the first batch
+/// of write proposals, returning them as pending actions.
+async fn run_loop(
+    st: &AppState,
+    auth_id: i64,
+    conversation_id: i64,
+    provider: &AiProviderRow,
+) -> Result<LoopOutcome, (StatusCode, Json<Value>)> {
+    for _round in 0..MAX_TOOL_ROUNDS {
+        let messages = st
+            .store
+            .ai_messages_list(conversation_id)
+            .map_err(|e| bad(&e))?;
+        let history = history_to_chat(&messages);
+        let reply = match call_provider(provider, &history).await {
+            Ok(r) => r,
+            Err(e) => {
+                // Provider failures surface as a clean assistant reply
+                // (persisted), never a panic or a hung chat.
+                let text = format!(
+                    "The AI provider ({}) returned an error: {e}. \
+                     Check the provider settings (base URL, model, API key) and try again.",
+                    provider.name
+                );
+                st.store
+                    .ai_message_insert(conversation_id, "assistant", &text, None)
+                    .map_err(|e| bad(&e))?;
+                return Ok(LoopOutcome {
+                    reply: text,
+                    pending: Vec::new(),
+                });
+            }
+        };
+        if reply.tool_calls.is_empty() {
+            st.store
+                .ai_message_insert(conversation_id, "assistant", &reply.text, None)
+                .map_err(|e| bad(&e))?;
+            return Ok(LoopOutcome {
+                reply: reply.text,
+                pending: Vec::new(),
+            });
+        }
+        // Partition: reads execute now; writes become pending actions.
+        let mut pending_meta: Vec<Value> = Vec::new();
+        let mut pending_wire: Vec<Value> = Vec::new();
+        for call in &reply.tool_calls {
+            if tool_is_write(&call.name) {
+                let action_id = format!("act_{}", random_hex(8));
+                let summary = summarize(&call.name, &call.args);
+                pending_meta.push(json!({
+                    "action_id": action_id,
+                    "tool_call_id": call.id,
+                    "tool": call.name,
+                    "summary": summary,
+                    "args": call.args,
+                    "status": "pending",
+                }));
+                pending_wire.push(json!({
+                    "action_id": action_id,
+                    "tool": call.name,
+                    "summary": summary,
+                    "args": redact_args(&call.args),
+                }));
+            }
+        }
+        let meta = json!({
+            "tool_calls": reply.tool_calls.iter().map(|c| json!({
+                "id": c.id, "name": c.name, "args": c.args,
+            })).collect::<Vec<_>>(),
+            "pending_actions": pending_meta,
+        });
+        st.store
+            .ai_message_insert(conversation_id, "assistant", &reply.text, Some(&meta))
+            .map_err(|e| bad(&e))?;
+        // Execute the read tools in this batch immediately.
+        for call in &reply.tool_calls {
+            if tool_is_write(&call.name) {
+                continue;
+            }
+            let content = match execute_tool(st, auth_id, &call.name, &call.args).await {
+                Ok(v) => v.to_string(),
+                Err(e) => json!({ "error": e }).to_string(),
+            };
+            let meta = json!({ "tool_call_id": call.id, "tool": call.name });
+            st.store
+                .ai_message_insert(conversation_id, "tool", &content, Some(&meta))
+                .map_err(|e| bad(&e))?;
+        }
+        if !pending_wire.is_empty() {
+            let text = if reply.text.trim().is_empty() {
+                let lines: Vec<String> = pending_wire
+                    .iter()
+                    .map(|a| format!("- {}", a["summary"].as_str().unwrap_or("")))
+                    .collect();
+                format!(
+                    "I need your confirmation before applying:\n{}",
+                    lines.join("\n")
+                )
+            } else {
+                reply.text
+            };
+            return Ok(LoopOutcome {
+                reply: text,
+                pending: pending_wire,
+            });
+        }
+        // Read-only batch: loop so the model can answer from results.
+    }
+    let text = "I reached the tool-call limit for this turn. \
+                Please ask again or narrow the request."
+        .to_string();
+    st.store
+        .ai_message_insert(conversation_id, "assistant", &text, None)
+        .map_err(|e| bad(&e))?;
+    Ok(LoopOutcome {
+        reply: text,
+        pending: Vec::new(),
+    })
+}
+
+/// Resolve which provider serves a turn: explicit request first, then
+/// the conversation's recorded provider, then the marked default, then
+/// any enabled provider with a key.
+fn resolve_provider(
+    st: &AppState,
+    requested: Option<i64>,
+    conversation: Option<&AiConversationRow>,
+) -> Result<AiProviderRow, (StatusCode, Json<Value>)> {
+    ensure_presets(st)?;
+    let rows = st.store.ai_providers_list().map_err(|e| bad(&e))?;
+    let usable = |p: &AiProviderRow| p.enabled && !p.api_key.is_empty();
+    if let Some(id) = requested {
+        let row = rows
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or_else(not_found)?;
+        if row.api_key.is_empty() {
+            return Err(bad("ai_provider_has_no_key"));
+        }
+        if !row.enabled {
+            return Err(bad("ai_provider_disabled"));
+        }
+        return Ok(row);
+    }
+    if let Some(conv) = conversation {
+        if let Some(pid) = conv.provider_id {
+            if let Some(row) = rows.iter().find(|p| p.id == pid && usable(p)) {
+                return Ok(row.clone());
+            }
+        }
+    }
+    if let Some(row) = rows.iter().find(|p| p.is_default && usable(p)) {
+        return Ok(row.clone());
+    }
+    if let Some(row) = rows.iter().find(|p| usable(p)) {
+        return Ok(row.clone());
+    }
+    Err(bad("no_ai_provider_configured"))
+}
+
+fn make_title(message: &str) -> String {
+    let one_line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = one_line.chars().take(60).collect();
+    if truncated.is_empty() {
+        "Conversation".to_string()
+    } else {
+        truncated
+    }
+}
+
+/// Reject every still-pending action (used when a new user message
+/// supersedes an unconfirmed proposal): mark them rejected and append
+/// the tool results the provider protocol requires.
+fn reject_all_pending(
+    st: &AppState,
+    conversation_id: i64,
+    reason: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let messages = st
+        .store
+        .ai_messages_list(conversation_id)
+        .map_err(|e| bad(&e))?;
+    for m in &messages {
+        let Some(meta) = &m.meta else { continue };
+        let Some(actions) = meta["pending_actions"].as_array() else {
+            continue;
+        };
+        if !actions
+            .iter()
+            .any(|a| a["status"].as_str() == Some("pending"))
+        {
+            continue;
+        }
+        let mut new_meta = meta.clone();
+        let mut results: Vec<(String, String)> = Vec::new();
+        if let Some(arr) = new_meta["pending_actions"].as_array_mut() {
+            for a in arr.iter_mut() {
+                if a["status"].as_str() == Some("pending") {
+                    a["status"] = json!("rejected");
+                    results.push((
+                        a["tool_call_id"].as_str().unwrap_or("").to_string(),
+                        a["tool"].as_str().unwrap_or("").to_string(),
+                    ));
+                }
+            }
+        }
+        st.store
+            .ai_message_update_meta(m.id, &new_meta)
+            .map_err(|e| bad(&e))?;
+        for (tool_call_id, tool) in results {
+            let content = json!({
+                "rejected": true,
+                "detail": reason,
+            })
+            .to_string();
+            let meta = json!({ "tool_call_id": tool_call_id, "tool": tool });
+            st.store
+                .ai_message_insert(conversation_id, "tool", &content, Some(&meta))
+                .map_err(|e| bad(&e))?;
+        }
+    }
+    Ok(())
+}
+
+fn chat_response(
+    conv: &AiConversationRow,
+    outcome: LoopOutcome,
+) -> Value {
+    json!({
+        "conversation_id": conv.id,
+        "title": conv.title,
+        "reply": outcome.reply,
+        "pending_actions": outcome.pending,
+    })
+}
+
+pub async fn chat_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let message = body["message"].as_str().unwrap_or("").trim().to_string();
+    if message.is_empty() {
+        return Err(bad("message is required"));
+    }
+    if message.chars().count() > 8000 {
+        return Err(bad("message is too long (max 8000 characters)"));
+    }
+    let requested_provider = body["provider_id"].as_i64();
+    let existing = match body["conversation_id"].as_i64() {
+        Some(id) => Some(
+            st.store
+                .ai_conversation_get(id)
+                .map_err(|e| bad(&e))?
+                .ok_or_else(not_found)?,
+        ),
+        None => None,
+    };
+    // Resolve the provider before creating anything, so a missing
+    // configuration never leaves an orphan conversation behind.
+    let provider = resolve_provider(&st, requested_provider, existing.as_ref())?;
+    let conv = match existing {
+        Some(c) => c,
+        None => {
+            let id = st
+                .store
+                .ai_conversation_insert(
+                    &make_title(&message),
+                    Some(provider.id),
+                    &provider.name,
+                    &provider.model,
+                )
+                .map_err(|e| bad(&e))?;
+            st.store
+                .ai_conversation_get(id)
+                .map_err(|e| bad(&e))?
+                .ok_or_else(not_found)?
+        }
+    };
+    // A new message supersedes unconfirmed proposals.
+    reject_all_pending(
+        &st,
+        conv.id,
+        "The user sent a new message instead of confirming; the action was not applied.",
+    )?;
+    st.store
+        .ai_message_insert(conv.id, "user", &message, None)
+        .map_err(|e| bad(&e))?;
+    st.store
+        .ai_conversation_touch(conv.id, Some(provider.id), &provider.name, &provider.model)
+        .map_err(|e| bad(&e))?;
+    let outcome = run_loop(&st, auth.id, conv.id, &provider).await?;
+    let conv = st
+        .store
+        .ai_conversation_get(conv.id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    Ok(Json(chat_response(&conv, outcome)))
+}
+
+pub async fn chat_confirm_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let conversation_id = body["conversation_id"]
+        .as_i64()
+        .ok_or_else(|| bad("conversation_id is required"))?;
+    let action_id = body["action_id"].as_str().unwrap_or("").to_string();
+    let approve = body["approve"].as_bool().unwrap_or(false);
+    let conv = st
+        .store
+        .ai_conversation_get(conversation_id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    // Locate the pending action on its assistant message.
+    let messages = st
+        .store
+        .ai_messages_list(conversation_id)
+        .map_err(|e| bad(&e))?;
+    let mut found: Option<(i64, Value, Value)> = None; // (message id, meta, action)
+    for m in &messages {
+        let Some(meta) = &m.meta else { continue };
+        let Some(actions) = meta["pending_actions"].as_array() else {
+            continue;
+        };
+        for a in actions {
+            if a["action_id"].as_str() == Some(action_id.as_str())
+                && a["status"].as_str() == Some("pending")
+            {
+                found = Some((m.id, meta.clone(), a.clone()));
+            }
+        }
+    }
+    let (message_id, mut meta, action) = found.ok_or_else(|| {
+        err(StatusCode::NOT_FOUND, "pending action not found")
+    })?;
+    let tool = action["tool"].as_str().unwrap_or("").to_string();
+    let tool_call_id = action["tool_call_id"].as_str().unwrap_or("").to_string();
+    let summary = action["summary"].as_str().unwrap_or("").to_string();
+    // Execute (or record the rejection) and persist the tool result.
+    let (status, content, note) = if approve {
+        match execute_tool(&st, auth.id, &tool, &action["args"]).await {
+            Ok(v) => (
+                "approved",
+                v.to_string(),
+                format!("Applied: {summary}"),
+            ),
+            Err(e) => (
+                "approved",
+                json!({ "error": e }).to_string(),
+                format!("The confirmed action failed: {summary} ({e})"),
+            ),
+        }
+    } else {
+        (
+            "rejected",
+            json!({
+                "rejected": true,
+                "detail": "The user rejected this action in the chat; it was not applied.",
+            })
+            .to_string(),
+            format!("Rejected, not applied: {summary}"),
+        )
+    };
+    if let Some(arr) = meta["pending_actions"].as_array_mut() {
+        for a in arr.iter_mut() {
+            if a["action_id"].as_str() == Some(action_id.as_str()) {
+                a["status"] = json!(status);
+            }
+        }
+    }
+    st.store
+        .ai_message_update_meta(message_id, &meta)
+        .map_err(|e| bad(&e))?;
+    let tool_meta = json!({ "tool_call_id": tool_call_id, "tool": tool });
+    st.store
+        .ai_message_insert(conversation_id, "tool", &content, Some(&tool_meta))
+        .map_err(|e| bad(&e))?;
+    // Other proposals from the same batch must be resolved before the
+    // model can continue (provider protocols require a result for
+    // every tool call in the batch).
+    let messages = st
+        .store
+        .ai_messages_list(conversation_id)
+        .map_err(|e| bad(&e))?;
+    let remaining = all_pending(&messages);
+    if !remaining.is_empty() {
+        return Ok(Json(json!({
+            "conversation_id": conv.id,
+            "title": conv.title,
+            "reply": format!(
+                "{note}\n{} action(s) still waiting for your confirmation.",
+                remaining.len()
+            ),
+            "pending_actions": remaining,
+        })));
+    }
+    // Continue the loop so the model can report the outcome (and may
+    // propose follow-up writes, which again need confirmation).
+    let provider = match resolve_provider(&st, None, Some(&conv)) {
+        Ok(p) => p,
+        Err(_) => {
+            return Ok(Json(json!({
+                "conversation_id": conv.id,
+                "title": conv.title,
+                "reply": note,
+                "pending_actions": [],
+            })));
+        }
+    };
+    st.store
+        .ai_conversation_touch(conv.id, Some(provider.id), &provider.name, &provider.model)
+        .map_err(|e| bad(&e))?;
+    let outcome = run_loop(&st, auth.id, conv.id, &provider).await?;
+    let conv = st
+        .store
+        .ai_conversation_get(conv.id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    Ok(Json(chat_response(&conv, outcome)))
+}
+
+// ---------- tests ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masking_never_reveals_the_key() {
+        assert_eq!(mask_key("sk-1234567890abcd"), "\u{2022}\u{2022}\u{2022}\u{2022}abcd");
+        assert_eq!(mask_key("abc"), "\u{2022}\u{2022}\u{2022}\u{2022}abc");
+        let p = AiProviderRow {
+            id: 1,
+            name: "X".into(),
+            kind: "openai".into(),
+            base_url: "https://example.com/v1".into(),
+            model: "m".into(),
+            api_key: "sk-secret-value-9999".into(),
+            enabled: true,
+            is_default: false,
+            builtin: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let v = provider_json(&p);
+        assert_eq!(v["has_key"], json!(true));
+        assert_eq!(v["api_key_masked"], json!("\u{2022}\u{2022}\u{2022}\u{2022}9999"));
+        assert!(!v.to_string().contains("secret-value"));
+    }
+
+    #[test]
+    fn write_classification_covers_the_contract() {
+        // Reads execute immediately.
+        for read in [
+            "dashboard",
+            "system",
+            "security_checks",
+            "list_proxy_hosts",
+            "get_user",
+            "list_certificates",
+            "settings_get",
+            "panel_domain_get",
+            "request_logs",
+            "cloudflare_status",
+            "cloudflare_zones",
+            "cloudflare_dns_list",
+            "cloudflare_settings_get",
+        ] {
+            assert!(!tool_is_write(read), "{read} must be a read tool");
+        }
+        // Every mutation needs confirmation.
+        for write in [
+            "create_proxy_host",
+            "update_proxy_host",
+            "delete_proxy_host",
+            "toggle_proxy_host",
+            "create_redirection_host",
+            "create_dead_host",
+            "create_stream",
+            "create_access_list",
+            "update_access_list",
+            "delete_access_list",
+            "create_user",
+            "update_user",
+            "delete_user",
+            "toggle_user",
+            "certificate_renew",
+            "certificate_delete",
+            "settings_set",
+            "panel_domain_set",
+            "panel_domain_remove",
+            "cloudflare_dns_create",
+            "cloudflare_dns_update",
+            "cloudflare_dns_delete",
+            "cloudflare_settings_set",
+            "cloudflare_purge",
+        ] {
+            assert!(tool_is_write(write), "{write} must be a write tool");
+        }
+        // No toggle for access lists / certificates (REST refuses too),
+        // and unknown tools are not writes (they error without effect).
+        assert!(tool_def("toggle_access_list").is_none());
+        assert!(tool_def("toggle_certificate").is_none());
+        assert!(!tool_is_write("no_such_tool"));
+        // Tool names are unique.
+        let names: Vec<&str> = tools().iter().map(|t| t.name).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(names.len(), sorted.len());
+    }
+
+    #[test]
+    fn pending_action_lifecycle_and_redaction() {
+        let meta = json!({
+            "tool_calls": [{ "id": "call_1", "name": "create_user", "args": {} }],
+            "pending_actions": [{
+                "action_id": "act_1",
+                "tool_call_id": "call_1",
+                "tool": "create_user",
+                "summary": "Create user a@example.com",
+                "args": { "data": { "email": "a@example.com", "password": "hunter2-hunter2" } },
+                "status": "pending",
+            }, {
+                "action_id": "act_2",
+                "tool_call_id": "call_2",
+                "tool": "delete_user",
+                "summary": "Delete user #3",
+                "args": { "id": 3 },
+                "status": "approved",
+            }],
+        });
+        let msg = AiMessageRow {
+            id: 1,
+            conversation_id: 1,
+            role: "assistant".into(),
+            content: "proposing".into(),
+            meta: Some(meta),
+            created_at: 0,
+        };
+        let pending = pending_of_message(&msg);
+        // Only the unresolved action is confirmable after a reload.
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["action_id"], json!("act_1"));
+        // Secrets in args never leave the server.
+        assert_eq!(pending[0]["args"]["data"]["password"], json!("********"));
+        assert!(!pending[0].to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn summaries_are_human_and_secret_free() {
+        let s = summarize(
+            "create_proxy_host",
+            &json!({ "data": {
+                "domain_names": ["app.example.com"],
+                "forward_scheme": "http",
+                "forward_host": "127.0.0.1",
+                "forward_port": 3000,
+            }}),
+        );
+        assert_eq!(s, "Create proxy host app.example.com -> http://127.0.0.1:3000");
+        let s = summarize(
+            "create_user",
+            &json!({ "data": {
+                "email": "a@example.com",
+                "password": "hunter2-hunter2",
+                "roles": ["user"],
+            }}),
+        );
+        assert!(!s.contains("hunter2"));
+    }
+
+    #[test]
+    fn history_reconstruction_pairs_tool_results() {
+        let mk = |id: i64, role: &str, content: &str, meta: Option<Value>| AiMessageRow {
+            id,
+            conversation_id: 1,
+            role: role.into(),
+            content: content.into(),
+            meta,
+            created_at: 0,
+        };
+        let messages = vec![
+            mk(1, "user", "list hosts", None),
+            mk(
+                2,
+                "assistant",
+                "",
+                Some(json!({
+                    "tool_calls": [{ "id": "c1", "name": "list_proxy_hosts", "args": {} }],
+                    "pending_actions": [],
+                })),
+            ),
+            mk(
+                3,
+                "tool",
+                "[]",
+                Some(json!({ "tool_call_id": "c1", "tool": "list_proxy_hosts" })),
+            ),
+            mk(4, "assistant", "none yet", None),
+        ];
+        let history = history_to_chat(&messages);
+        assert_eq!(history.len(), 4);
+        match &history[1] {
+            ChatMsg::Assistant { tool_calls, .. } => {
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(tool_calls[0].name, "list_proxy_hosts");
+            }
+            _ => panic!("expected assistant tool call"),
+        }
+        match &history[2] {
+            ChatMsg::ToolResult { tool_call_id, .. } => assert_eq!(tool_call_id, "c1"),
+            _ => panic!("expected tool result"),
+        }
+    }
+}

@@ -318,6 +318,25 @@ export const api = {
 			method: "PATCH",
 			body: JSON.stringify(body),
 		}),
+	aiProviders: () => request<AiProvider[]>("/ai/providers"),
+	aiCreateProvider: (body: AiProviderInput) =>
+		request<AiProvider>("/ai/providers", { method: "POST", body: JSON.stringify(body) }),
+	aiUpdateProvider: (id: number, body: AiProviderPatch) =>
+		request<AiProvider>(`/ai/providers/${id}`, { method: "PUT", body: JSON.stringify(body) }),
+	aiDeleteProvider: async (id: number) => {
+		await request(`/ai/providers/${id}`, { method: "DELETE" });
+	},
+	aiTestProvider: (id: number) =>
+		request<AiProviderTest>(`/ai/providers/${id}/test`, { method: "POST" }),
+	aiConversations: () => request<AiConversationSummary[]>("/ai/conversations"),
+	aiConversation: (id: number) => request<AiConversation>(`/ai/conversations/${id}`),
+	aiDeleteConversation: async (id: number) => {
+		await request(`/ai/conversations/${id}`, { method: "DELETE" });
+	},
+	aiChat: (body: { conversation_id?: number; provider_id?: number; message: string }) =>
+		request<AiChatReply>("/ai/chat", { method: "POST", body: JSON.stringify(body) }),
+	aiChatConfirm: (body: { conversation_id: number; action_id: string; approve: boolean }) =>
+		request<AiChatReply>("/ai/chat/confirm", { method: "POST", body: JSON.stringify(body) }),
 };
 
 /* ---------- Cloudflare ---------- */
@@ -362,4 +381,86 @@ export type CfZoneSettings = Record<string, string | number | boolean>;
 export interface CfCacheSettings {
 	tiered_cache: string | null;
 	cache_reserve: string | null;
+}
+
+/* ---------- AI assistant ---------- */
+
+/** One configured model provider. Presets (OpenAI, Anthropic, Gemini,
+    NVIDIA, ...) arrive from the API with builtin=true; their base_url
+    stays editable. The API key itself never returns — only whether
+    one is stored and its masked form. */
+export interface AiProvider {
+	id: number;
+	name: string;
+	kind: string;
+	base_url: string;
+	model: string;
+	has_key: boolean;
+	api_key_masked: string | null;
+	enabled: boolean;
+	is_default: boolean;
+	builtin: boolean;
+}
+
+export interface AiProviderInput {
+	name: string;
+	kind: string;
+	base_url: string;
+	model: string;
+	api_key: string;
+}
+
+export interface AiProviderPatch {
+	name?: string;
+	base_url?: string;
+	model?: string;
+	api_key?: string;
+	enabled?: boolean;
+	is_default?: boolean;
+}
+
+export interface AiProviderTest {
+	ok: boolean;
+	detail: string;
+}
+
+export interface AiConversationSummary {
+	id: number;
+	title: string;
+	provider_name: string;
+	model: string;
+	message_count: number;
+	updated_at: number | string;
+	created_at: number | string;
+}
+
+export interface AiMessage {
+	id: number;
+	role: string;
+	content: string;
+	created_at: number | string;
+}
+
+export interface AiConversation {
+	id: number;
+	title: string;
+	provider_id: number;
+	model: string;
+	messages: AiMessage[];
+}
+
+/** A mutating tool call the assistant wants to run. It applies only
+    after the admin approves it in the chat (POST /ai/chat/confirm). */
+export interface AiPendingAction {
+	action_id: string;
+	tool: string;
+	summary: string;
+	args: unknown;
+}
+
+export interface AiChatReply {
+	conversation_id: number;
+	title: string;
+	reply: string;
+	pending_actions: AiPendingAction[];
 }

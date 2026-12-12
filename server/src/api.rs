@@ -175,7 +175,7 @@ pub(crate) fn bad(msg: &str) -> (StatusCode, Json<Value>) {
     err(StatusCode::BAD_REQUEST, msg)
 }
 
-fn not_found() -> (StatusCode, Json<Value>) {
+pub(crate) fn not_found() -> (StatusCode, Json<Value>) {
     err(StatusCode::NOT_FOUND, "not found")
 }
 
@@ -248,7 +248,7 @@ pub const PASSWORD_MASK: &str = "********";
 
 /// Copy of a document safe to return from the API: for access lists, all
 /// stored auth hashes are replaced by the fixed mask.
-fn sanitize_for_output(kind: Kind, mut doc: Value) -> Value {
+pub(crate) fn sanitize_for_output(kind: Kind, mut doc: Value) -> Value {
     if kind == Kind::AccessLists {
         if let Some(items) = doc["auth_items"].as_array_mut() {
             for item in items {
@@ -261,7 +261,7 @@ fn sanitize_for_output(kind: Kind, mut doc: Value) -> Value {
     doc
 }
 
-fn prepare(
+pub(crate) fn prepare(
     kind: Kind,
     mut doc: Value,
     existing: Option<&Value>,
@@ -440,7 +440,7 @@ fn prepare(
 
 /// The SSRF opt-in from settings (`allow_private_upstreams`, default
 /// false). Read per request so a settings change takes effect at once.
-fn allow_private_upstreams(st: &AppState) -> bool {
+pub(crate) fn allow_private_upstreams(st: &AppState) -> bool {
     st.store
         .settings_get()
         .ok()
@@ -606,7 +606,7 @@ async fn toggle_h(
 /// For provider=custom certificates: validate the PEM pair and write it to
 /// /data/certs/<id>.crt|.key (key mode 600). PEM bodies never enter the DB
 /// doc and are never logged.
-fn write_cert_files(st: &AppState, id: i64, body: &Value) -> Result<(), String> {
+pub(crate) fn write_cert_files(st: &AppState, id: i64, body: &Value) -> Result<(), String> {
     let provider = body["provider"].as_str().unwrap_or("");
     if provider != "custom" {
         return Ok(());
@@ -1511,7 +1511,7 @@ async fn user_create_h(
 /// never admin (SECURITY-REVIEW #2).
 pub const KNOWN_ROLES: &[&str] = &["admin", "user", "viewer"];
 
-fn parse_roles(body: &Value) -> Result<Vec<String>, String> {
+pub(crate) fn parse_roles(body: &Value) -> Result<Vec<String>, String> {
     let Some(arr) = body["roles"].as_array() else {
         return Ok(vec!["user".to_string()]);
     };
@@ -2212,7 +2212,7 @@ async fn panel_domain_delete_h(State(st): State<Arc<AppState>>, auth: AuthUser) 
 /// from the limiter types and stated in the check detail. Secrets are
 /// never included: the Cloudflare token is represented only by the
 /// existing masked form and the JWT secret only by its file mode.
-mod security_checks {
+pub(crate) mod security_checks {
     use super::*;
     use serde::de::DeserializeOwned;
     use std::path::Path;
@@ -2345,7 +2345,7 @@ mod security_checks {
         files
     }
 
-    pub(super) fn collect(st: &AppState) -> Result<Value, String> {
+    pub(crate) fn collect(st: &AppState) -> Result<Value, String> {
         let users = st
             .store
             .list_users()?
@@ -3383,6 +3383,28 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/users/{id}/toggle", post(user_toggle_h))
         .route("/api/audit-log", get(audit_h))
         .route("/api/security/checks", get(security_checks_h))
+        .route(
+            "/api/ai/providers",
+            get(crate::ai::providers_list_h).post(crate::ai::providers_create_h),
+        )
+        .route(
+            "/api/ai/providers/{id}",
+            put(crate::ai::providers_update_h).delete(crate::ai::providers_delete_h),
+        )
+        .route(
+            "/api/ai/providers/{id}/test",
+            post(crate::ai::providers_test_h),
+        )
+        .route(
+            "/api/ai/conversations",
+            get(crate::ai::conversations_list_h),
+        )
+        .route(
+            "/api/ai/conversations/{id}",
+            get(crate::ai::conversation_get_h).delete(crate::ai::conversation_delete_h),
+        )
+        .route("/api/ai/chat", post(crate::ai::chat_h))
+        .route("/api/ai/chat/confirm", post(crate::ai::chat_confirm_h))
         .route("/api/settings", get(settings_get_h).put(settings_put_h))
         .route(
             "/api/panel-domain",

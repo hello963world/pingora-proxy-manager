@@ -4,6 +4,7 @@ import {
 	IconGauge,
 	IconHistory,
 	IconLogout,
+	IconRobot,
 	IconArrowsExchange,
 	IconRoute,
 	IconSettings,
@@ -41,6 +42,7 @@ import {
 import { api, ApiError, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
 import { AppBackground } from "./components/AppBackground";
+import { AssistantWidget } from "./components/AssistantWidget";
 import { CfIcon } from "./components/CfIcon";
 import { Button } from "./components/primitives";
 import { NotificationsBell, SearchPalette } from "./components/HeaderExtras";
@@ -65,6 +67,7 @@ const ProfilePage = lazy(() => import("./pages/Profile").then((m) => ({ default:
 const MonitoringPage = lazy(() => import("./pages/Monitoring").then((m) => ({ default: m.MonitoringPage })));
 const CloudflarePage = lazy(() => import("./pages/Cloudflare").then((m) => ({ default: m.CloudflarePage })));
 const SecurityPage = lazy(() => import("./pages/Security").then((m) => ({ default: m.SecurityPage })));
+const AssistantPage = lazy(() => import("./pages/Assistant").then((m) => ({ default: m.AssistantPage })));
 
 type Gate = "checking" | "setup" | "login" | "ready";
 
@@ -152,6 +155,7 @@ function Layout({ children }: { children: ReactNode }) {
 					{children}
 				</Shell>
 			</SidebarProvider>
+			<AssistantWidget isAdmin={me?.roles?.includes("admin") ?? false} />
 		</>
 	);
 }
@@ -224,6 +228,7 @@ function Shell({
 					label: t("securityChecks"),
 				},
 				{ to: "/cloudflare", icon: <CfIcon name="cloud" size={16} />, label: t("cloudflare") },
+				{ to: "/assistant", icon: <IconRobot size={16} stroke={1.5} className="text-icon" />, label: t("assistant") },
 			],
 		},
 	];
@@ -383,6 +388,7 @@ export default function App() {
 					<Route path="/settings" element={<SettingsPage />} />
 					<Route path="/security" element={<SecurityPage />} />
 					<Route path="/cloudflare" element={<CloudflarePage />} />
+					<Route path="/assistant" element={<AssistantPage />} />
 					<Route path="/profile" element={<ProfilePage />} />
 					<Route path="*" element={<NotFoundPage />} />
 				</Routes>
