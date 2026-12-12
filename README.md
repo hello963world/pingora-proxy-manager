@@ -278,6 +278,23 @@ cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios
 ```
 
+## Built on Pingora by Cloudflare
+
+The data plane of this project is
+**[Pingora](https://github.com/cloudflare/pingora)**, the Rust proxy
+framework [Cloudflare](https://www.cloudflare.com) open-sourced after
+running it at the edge of their own network. Every proxied request,
+TLS handshake, load-balancing decision and geo-routing lookup in
+Pingora Proxy Manager runs on Pingora — this project is the management
+layer (panel, API, CLI, MCP, AI assistant) around it.
+
+- Pingora on GitHub: [github.com/cloudflare/pingora](https://github.com/cloudflare/pingora)
+- Cloudflare: [cloudflare.com](https://www.cloudflare.com)
+- Why Cloudflare built Pingora: [blog.cloudflare.com](https://blog.cloudflare.com/how-we-built-pingora-the-proxy-that-connects-cloudflare-to-the-internet/)
+
+Pingora Proxy Manager is an independent open-source project and is not
+affiliated with or endorsed by Cloudflare, Inc.
+
 ## Similar projects
 
 - [Nginx Proxy Manager](https://github.com/NginxProxyManager/nginx-proxy-manager) — a similar proxy management panel, built on Nginx instead of Pingora.
