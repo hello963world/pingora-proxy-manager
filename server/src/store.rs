@@ -205,6 +205,25 @@ pub struct SystemSampleRow {
     pub net_out_bps: f64,
 }
 
+/// One persisted performance-test run (see perf.rs). Only the summary
+/// figures are kept; per-request samples are not stored.
+#[derive(Debug, Clone)]
+pub struct PerfRun {
+    /// Row id; 0 on insert (assigned by SQLite), read back via
+    /// `perf_runs_list`'s SQL projection.
+    #[allow(dead_code)]
+    pub id: i64,
+    pub target_label: String,
+    pub requests: i64,
+    pub concurrency: i64,
+    pub duration_ms: f64,
+    pub success: i64,
+    pub failed: i64,
+    pub avg_ms: f64,
+    pub p95_ms: f64,
+    pub created_at: i64,
+}
+
 pub struct UserRow {
     pub id: i64,
     pub email: String,
@@ -386,6 +405,18 @@ CREATE TABLE IF NOT EXISTS ai_messages (
     created_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ai_messages_conversation ON ai_messages (conversation_id, id);
+CREATE TABLE IF NOT EXISTS perf_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_label TEXT NOT NULL DEFAULT '',
+    requests INTEGER NOT NULL DEFAULT 0,
+    concurrency INTEGER NOT NULL DEFAULT 0,
+    duration_ms REAL NOT NULL DEFAULT 0,
+    success INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    avg_ms REAL NOT NULL DEFAULT 0,
+    p95_ms REAL NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0
+);
 ";
 
 impl Store {
@@ -1127,6 +1158,71 @@ impl Store {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    // ---- performance-test runs (see perf.rs) ----
+
+    /// Persist one run summary; history is capped at the newest 200
+    /// rows so the table cannot grow without bound.
+    pub fn perf_run_insert(&self, run: &PerfRun) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO perf_runs (target_label, requests, concurrency, duration_ms,
+                                    success, failed, avg_ms, p95_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                run.target_label,
+                run.requests,
+                run.concurrency,
+                run.duration_ms,
+                run.success,
+                run.failed,
+                run.avg_ms,
+                run.p95_ms,
+                run.created_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "DELETE FROM perf_runs WHERE id NOT IN \
+             (SELECT id FROM perf_runs ORDER BY id DESC LIMIT 200)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub fn perf_runs_list(&self, limit: i64) -> Result<Vec<Value>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, target_label, requests, concurrency, duration_ms,
+                        success, failed, avg_ms, p95_ms, created_at
+                 FROM perf_runs ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "target_label": r.get::<_, String>(1)?,
+                    "requests": r.get::<_, i64>(2)?,
+                    "concurrency": r.get::<_, i64>(3)?,
+                    "duration_ms": r.get::<_, f64>(4)?,
+                    "success": r.get::<_, i64>(5)?,
+                    "failed": r.get::<_, i64>(6)?,
+                    "avg_ms": r.get::<_, f64>(7)?,
+                    "p95_ms": r.get::<_, f64>(8)?,
+                    "created_at": r.get::<_, i64>(9)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 
     pub fn settings_get(&self) -> Result<Value, String> {

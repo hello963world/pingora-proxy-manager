@@ -257,6 +257,9 @@ export const api = {
 	},
 	securityChecks: async (): Promise<SecurityChecks> =>
 		normalizeSecurityChecks(await request<unknown>("/security/checks")),
+	perfTest: (body: PerfTestInput) =>
+		request<PerfTestResult>("/perf/test", { method: "POST", body: JSON.stringify(body) }),
+	perfRuns: (limit = 20) => request<PerfRun[]>(`/perf/runs?limit=${limit}`),
 	getPanelDomain: () => request<import("./types").PanelDomain>("/panel-domain"),
 	setPanelDomain: (domain: string) =>
 		request<import("./types").PanelDomain>("/panel-domain", {
@@ -463,4 +466,41 @@ export interface AiChatReply {
 	title: string;
 	reply: string;
 	pending_actions: AiPendingAction[];
+}
+
+/* ---------- Performance tests ---------- */
+
+export type PerfTarget = { kind: "host"; host_id: number } | { kind: "url"; url: string };
+
+export interface PerfTestInput {
+	target: PerfTarget;
+	requests: number;
+	concurrency: number;
+}
+
+export interface PerfTestResult {
+	target_label: string;
+	requests: number;
+	concurrency: number;
+	duration_ms: number;
+	success: number;
+	failed: number;
+	status_counts: Record<string, number>;
+	bytes_total: number;
+	latency_ms: { min: number; avg: number; p50: number; p95: number; p99: number; max: number };
+	ttfb_ms: { avg: number; p95: number };
+	started_at: number | string;
+}
+
+export interface PerfRun {
+	id: number;
+	target_label: string;
+	requests: number;
+	concurrency: number;
+	duration_ms: number;
+	success: number;
+	failed: number;
+	avg_ms: number;
+	p95_ms: number;
+	created_at: number | string;
 }

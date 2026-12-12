@@ -22,7 +22,7 @@ import {
 	type AiConversationSummary,
 	type AiProvider,
 } from "../api/client";
-import { MarkdownLite } from "../components/AssistantWidget";
+import { AssistantChatMessage } from "../components/AssistantWidget";
 import { Button, ConfirmDialog, FieldLabel, Input, SelectField, Switch } from "../components/primitives";
 import { EmptyState, ErrorState, PageHeader } from "../components/ui";
 import { localeMeta, useLocale } from "../context/LocaleContext";
@@ -227,29 +227,19 @@ export function AssistantPage() {
 										<EmptyState text={t("assistantSelectConversation")} />
 									) : (
 										<>
-											<div className="space-y-2.5">
-												{transcript.messages
-													.filter((m) => m.role === "user" || m.role === "assistant")
-													.map((m) =>
-														m.role === "user" ? (
-															<div
-																key={m.id}
-																className="ms-auto w-fit max-w-[88%] rounded-[9px] bg-primary px-3 py-2 text-white"
-															>
-																<div className="text-[13.5px] leading-relaxed break-words whitespace-pre-wrap">
-																	{m.content}
-																</div>
-															</div>
-														) : (
-															<div
-																key={m.id}
-																className="me-auto w-fit max-w-[92%] rounded-[9px] bg-muted px-3 py-2"
-															>
-																<MarkdownLite text={m.content} />
-															</div>
-														),
-													)}
-											</div>
+										<div className="flex flex-col gap-3">
+											{transcript.messages
+												.filter((m) => m.role === "user" || m.role === "assistant")
+												.map((m, i, arr) => (
+													<AssistantChatMessage
+														key={m.id}
+														role={m.role as "user" | "assistant"}
+														content={m.content}
+														author={t("assistant")}
+														grouped={i > 0 && arr[i - 1].role === m.role}
+													/>
+												))}
+										</div>
 											<div className="mt-4 flex justify-end">
 												<Button variant="primary" size="sm" onClick={() => continueInWidget(transcript.id)}>
 													<IconMessages size={15} stroke={1.5} />

@@ -3383,6 +3383,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/users/{id}/toggle", post(user_toggle_h))
         .route("/api/audit-log", get(audit_h))
         .route("/api/security/checks", get(security_checks_h))
+        .route("/api/perf/test", post(crate::perf::perf_test_h))
+        .route("/api/perf/runs", get(crate::perf::perf_runs_h))
+        .route("/api/cache/clear", post(crate::perf::cache_clear_h))
         .route(
             "/api/ai/providers",
             get(crate::ai::providers_list_h).post(crate::ai::providers_create_h),

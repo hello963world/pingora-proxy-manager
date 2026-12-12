@@ -23,6 +23,7 @@ mod cloudflare;
 mod errpage;
 mod model;
 mod panel;
+mod perf;
 mod proxy;
 mod reqlog;
 mod store;

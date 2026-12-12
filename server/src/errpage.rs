@@ -321,6 +321,13 @@ static LAST_ATTEMPT: AtomicU64 = AtomicU64::new(0);
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 const REFRESH_GATE_SECS: u64 = 300;
 
+/// Drop the cached proxied-hostname set and re-arm the refresh gate
+/// so the next request re-fetches it (panel cache-clear, see perf.rs).
+pub(crate) fn clear_proxied_cache() {
+    proxied_set().write().unwrap().clear();
+    LAST_ATTEMPT.store(0, Ordering::Relaxed);
+}
+
 /// Decision used by the data plane: per-host opt-out + the cached
 /// Cloudflare-proxied set.
 pub fn brand_decision(error_pages_enabled: bool, host: &str) -> bool {

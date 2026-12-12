@@ -36,6 +36,19 @@ const CHECK_TITLES: Record<string, keyof Dict> = {
 	access_list_protection: "secCheckAccessListProtection",
 	certificate_key_perms: "secCheckCertificateKeyPerms",
 	data_integrity: "secCheckDataIntegrity",
+	security_headers: "secCheckSecurityHeaders",
+	cert_key_strength: "secCheckCertKeyStrength",
+	wildcard_certs: "secCheckWildcardCerts",
+	cert_chain: "secCheckCertChain",
+	password_age: "secCheckPasswordAge",
+	disk_usage: "secCheckDiskUsage",
+	memory_pressure: "secCheckMemoryPressure",
+	backup_status: "secCheckBackupStatus",
+	error_rate: "secCheckErrorRate",
+	failed_logins: "secCheckFailedLogins",
+	access_list_coverage: "secCheckAccessListCoverage",
+	panel_direct_port: "secCheckPanelDirectPort",
+	version_info: "secCheckVersionInfo",
 };
 
 const STATUS_ORDER: Record<SecurityCheckStatus, number> = {

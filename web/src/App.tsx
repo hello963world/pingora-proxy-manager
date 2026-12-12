@@ -42,7 +42,6 @@ import {
 import { api, ApiError, getToken, setToken } from "./api/client";
 import type { User } from "./api/types";
 import { AppBackground } from "./components/AppBackground";
-import { AssistantWidget } from "./components/AssistantWidget";
 import { CfIcon } from "./components/CfIcon";
 import { Button } from "./components/primitives";
 import { NotificationsBell, SearchPalette } from "./components/HeaderExtras";
@@ -67,7 +66,11 @@ const ProfilePage = lazy(() => import("./pages/Profile").then((m) => ({ default:
 const MonitoringPage = lazy(() => import("./pages/Monitoring").then((m) => ({ default: m.MonitoringPage })));
 const CloudflarePage = lazy(() => import("./pages/Cloudflare").then((m) => ({ default: m.CloudflarePage })));
 const SecurityPage = lazy(() => import("./pages/Security").then((m) => ({ default: m.SecurityPage })));
+const PerformancePage = lazy(() => import("./pages/Performance").then((m) => ({ default: m.PerformancePage })));
 const AssistantPage = lazy(() => import("./pages/Assistant").then((m) => ({ default: m.AssistantPage })));
+const AssistantWidget = lazy(() =>
+	import("./components/AssistantWidget").then((m) => ({ default: m.AssistantWidget })),
+);
 
 type Gate = "checking" | "setup" | "login" | "ready";
 
@@ -155,7 +158,9 @@ function Layout({ children }: { children: ReactNode }) {
 					{children}
 				</Shell>
 			</SidebarProvider>
-			<AssistantWidget isAdmin={me?.roles?.includes("admin") ?? false} />
+			<Suspense fallback={null}>
+				<AssistantWidget isAdmin={me?.roles?.includes("admin") ?? false} />
+			</Suspense>
 		</>
 	);
 }
@@ -221,6 +226,11 @@ function Shell({
 				{ to: "/users", icon: <IconUsers size={16} />, label: t("users") },
 				{ to: "/audit-log", icon: <IconHistory size={16} />, label: t("auditLog") },
 				{ to: "/logs", icon: <IconFileText size={16} />, label: t("logs") },
+				{
+					to: "/performance",
+					icon: <IconGauge size={16} stroke={1.5} className="text-icon" />,
+					label: t("performance"),
+				},
 				{ to: "/settings", icon: <IconSettings size={16} />, label: t("settings") },
 				{
 					to: "/security",
@@ -387,6 +397,7 @@ export default function App() {
 					<Route path="/logs" element={<LogsPage />} />
 					<Route path="/settings" element={<SettingsPage />} />
 					<Route path="/security" element={<SecurityPage />} />
+					<Route path="/performance" element={<PerformancePage />} />
 					<Route path="/cloudflare" element={<CloudflarePage />} />
 					<Route path="/assistant" element={<AssistantPage />} />
 					<Route path="/profile" element={<ProfilePage />} />

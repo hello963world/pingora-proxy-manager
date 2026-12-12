@@ -2,6 +2,7 @@ import {
 	IconAlertTriangle,
 	IconCheck,
 	IconCertificate,
+	IconEraser,
 	IconFileText,
 	IconRoute,
 	IconTrash,
@@ -14,10 +15,12 @@ import { buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogPopup } from "@/components/ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { cn } from "@/lib/utils";
-import { api, resource } from "../api/client";
+import { api, getToken, resource } from "../api/client";
 import { CfIcon } from "./CfIcon";
 import type { AuditLogEntry, Certificate, DeadHost, ProxyHost, RedirectionHost, Stream } from "../api/types";
 import { useLocale } from "../context/LocaleContext";
+import { useToast } from "../context/ToastContext";
+import { sfx } from "../lib/sfx";
 
 /* Same 36px square box as the rest of the header control family
    (controlBoxClass in components/ui.tsx — kept in sync by hand). */
@@ -364,6 +367,8 @@ export function NotificationsBell() {
 		});
 	};
 
+	const polledRef = useRef(false);
+
 	/* Client-side aggregation over the existing endpoints, polled
 	   every 60s. Each source is independent: an error skips that
 	   source silently so one broken endpoint never breaks the panel. */
@@ -436,6 +441,7 @@ export function NotificationsBell() {
 		} catch {
 			// source skipped
 		}
+		polledRef.current = true;
 		setItems(out);
 	}, [t]);
 
@@ -445,7 +451,47 @@ export function NotificationsBell() {
 		return () => clearInterval(id);
 	}, [refresh]);
 
+	/* Audible important reports. An item's identity is `id:sig`, so a
+	   genuinely new arrival is either a new id or the same id with new
+	   content (e.g. the failed-login count grew). The FIRST poll only
+	   establishes the baseline — pre-existing unread danger items stay
+	   silent on load/reload, so the sound always means "something just
+	   happened", never "you opened the panel". Items the user already
+	   read or dismissed (for that exact signature) never sound. The
+	   sfx master switch (Settings -> sound effects) silences both. */
+	const seenKeysRef = useRef<Set<string> | null>(null);
+	useEffect(() => {
+		const keys = new Set(items.map((n) => `${n.id}:${n.sig}`));
+		const prev = seenKeysRef.current;
+		if (prev === null) {
+			// Baseline only once the first poll has actually landed; the
+			// initial empty render must not become the baseline, or
+			// pre-existing danger items would sound on every load.
+			if (polledRef.current) seenKeysRef.current = keys;
+			return;
+		}
+		seenKeysRef.current = keys;
+		const fresh = items.filter(
+			(n) => !prev.has(`${n.id}:${n.sig}`) && readMap[n.id] !== n.sig && dismissedMap[n.id] !== n.sig,
+		);
+		if (fresh.some((n) => n.severity === "danger")) sfx.play("alert");
+		else if (fresh.length > 0) sfx.play("notice");
+	}, [items, readMap, dismissedMap]);
+
+	/* The clear-cache header button wipes the read/dismissed maps from
+	   localStorage; mirror that in state so the bell updates without a
+	   reload. Items themselves are untouched, so no alert sounds. */
+	useEffect(() => {
+		const onCleared = () => {
+			setReadMap({});
+			setDismissedMap({});
+		};
+		window.addEventListener("ppm:cache-cleared", onCleared);
+		return () => window.removeEventListener("ppm:cache-cleared", onCleared);
+	}, []);
+
 	return (
+		<>
 		<Menu
 			onOpenChange={(next) => {
 				if (next) void refresh();
@@ -547,5 +593,95 @@ export function NotificationsBell() {
 				)}
 			</MenuPopup>
 		</Menu>
+		<ClearCacheButton />
+		</>
+	);
+}
+
+/* ================= Clear panel cache ================= */
+
+/** Header control beside the bell: clears the server-side panel cache
+    (POST /api/cache/clear, admin) plus the client-side caches that are
+    safe to drop (notification read/dismissed state, remembered
+    Cloudflare zone). Language, theme and the auth token are NOT
+    touched. Admin-only: the header itself does not know roles, so the
+    button asks /api/auth/me once and stays hidden for non-admins
+    (the endpoint would 403 them anyway). */
+function ClearCacheButton() {
+	const { t } = useLocale();
+	const toast = useToast();
+	const [isAdmin, setIsAdmin] = useState(false);
+	const [busy, setBusy] = useState(false);
+
+	useEffect(() => {
+		let cancelled = false;
+		api
+			.me()
+			.then((me) => {
+				if (!cancelled) setIsAdmin(me.roles?.includes("admin") ?? false);
+			})
+			.catch(() => {
+				/* stay hidden */
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, []);
+
+	if (!isAdmin) return null;
+
+	const clear = async () => {
+		if (busy) return;
+		setBusy(true);
+		try {
+			const token = getToken();
+			const res = await fetch("/api/cache/clear", {
+				method: "POST",
+				headers: token ? { Authorization: `Bearer ${token}` } : {},
+			});
+			if (!res.ok) {
+				let detail = "";
+				try {
+					detail = ((await res.json()) as { error?: string }).error ?? "";
+				} catch {
+					/* non-JSON error body */
+				}
+				throw new Error(detail || `HTTP ${res.status}`);
+			}
+			try {
+				localStorage.removeItem("ppm-notif-read");
+				localStorage.removeItem("ppm-notif-dismissed");
+				localStorage.removeItem("ppm-cf-zone");
+			} catch {
+				/* storage unavailable */
+			}
+			if ("caches" in window) {
+				try {
+					const names = await caches.keys();
+					await Promise.all(names.map((n) => caches.delete(n)));
+				} catch {
+					/* Cache Storage unavailable */
+				}
+			}
+			window.dispatchEvent(new Event("ppm:cache-cleared"));
+			toast.push("success", t("cacheCleared")); // toast path plays the success sound
+		} catch {
+			toast.push("error", t("cacheClearFailed"));
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	return (
+		<button
+			type="button"
+			onClick={() => void clear()}
+			disabled={busy}
+			aria-label={t("clearCache")}
+			title={t("clearCache")}
+			className={cn(buttonVariants({ variant: "outline" }), controlBoxClass, "text-icon")}
+		>
+			<IconEraser size={20} stroke={1.5} className={cn("size-5 opacity-100", busy && "animate-spin")} />
+		</button>
 	);
 }

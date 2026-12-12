@@ -319,6 +319,12 @@ fn dns_cache(
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Drop every cached upstream DNS answer (panel cache-clear action,
+/// see perf.rs); the next request per hostname re-resolves.
+pub(crate) fn clear_dns_cache() {
+    dns_cache().lock().unwrap().clear();
+}
+
 /// Resolve an upstream hostname ourselves instead of letting
 /// `HttpPeer::new` do it: Pingora 0.9 resolves inside `new()` with
 /// `unwrap()`, so an unresolvable upstream hostname would panic the

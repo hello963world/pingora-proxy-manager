@@ -255,6 +255,11 @@ struct ZonesCache {
 
 static ZONES_CACHE: Mutex<Option<ZonesCache>> = Mutex::new(None);
 
+/// Drop the cached zones list (panel cache-clear action, see perf.rs).
+pub(crate) fn clear_zones_cache() {
+    ZONES_CACHE.lock().unwrap().take();
+}
+
 fn map_zone(z: &Value) -> Value {
     json!({
         "id": z["id"].clone(),

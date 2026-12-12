@@ -2,17 +2,31 @@ import {
 	IconCheck,
 	IconMessagePlus,
 	IconRobot,
-	IconSend,
 	IconSettings,
 	IconSparkles,
 	IconX,
 } from "@tabler/icons-react";
+import { ArrowUpIcon } from "lucide-react";
+import { motion, useReducedMotion } from "motion/react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { api, type AiPendingAction, type AiProvider } from "../api/client";
 import { useLocale } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
+import { getComposerText, type ComposerValue } from "../lib/composer-document";
+import { useChatScroll } from "../hooks/use-chat-scroll";
 import { Button, SelectField } from "./primitives";
+import { Button as CossButton } from "./ui/button";
+import { ChatConversation } from "./ui/chat-conversation";
+import { ChatMessage } from "./ui/chat-message";
+import { ChatTypingIndicator } from "./ui/chat-typing-indicator";
+import {
+	Composer,
+	ComposerActionGroup,
+	ComposerActions,
+	ComposerInput,
+	ComposerSubmit,
+} from "./ui/composer";
 
 /* ============================================================
    Floating AI assistant: a FAB on every authenticated page
@@ -26,6 +40,8 @@ import { Button, SelectField } from "./primitives";
 
 const CONVERSATION_KEY = "ppm-ai-conversation";
 const PROVIDER_KEY = "ppm-ai-provider";
+const ANNOUNCED_KEY = "ppm-ai-announced";
+const OPENED_KEY = "ppm-ai-opened";
 
 /* ---------- markdown-lite (safe: builds React nodes, never HTML) ---------- */
 
@@ -163,6 +179,44 @@ export function MarkdownLite({ text }: { text: string }) {
 	return <div className="text-[13.5px] leading-relaxed break-words">{blocks}</div>;
 }
 
+/* ---------- coss chat message (widget + archive) ---------- */
+
+export function AssistantChatMessage({
+	role,
+	content,
+	grouped = false,
+	animateEntrance = false,
+	author,
+}: {
+	role: "user" | "assistant";
+	content: string;
+	grouped?: boolean;
+	animateEntrance?: boolean;
+	author?: string;
+}) {
+	if (role === "user")
+		return (
+			<ChatMessage side="outgoing" grouped={grouped} animateEntrance={animateEntrance}>
+				{content}
+			</ChatMessage>
+		);
+	return (
+		<ChatMessage
+			side="incoming"
+			grouped={grouped}
+			animateEntrance={animateEntrance}
+			author={author}
+			avatar={
+				<span className="flex size-7 items-center justify-center rounded-full bg-icon-tile text-icon">
+					<IconRobot size={15} stroke={1.5} />
+				</span>
+			}
+		>
+			<MarkdownLite text={content} />
+		</ChatMessage>
+	);
+}
+
 /* ---------- widget ---------- */
 
 interface ChatMessage {
@@ -194,11 +248,17 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	});
 	const [messages, setMessages] = useState<ChatMessage[]>([]);
 	const [pending, setPending] = useState<PendingState[]>([]);
-	const [input, setInput] = useState("");
+	const [composerValue, setComposerValue] = useState<ComposerValue>([]);
+	const [announced, setAnnounced] = useState(() => localStorage.getItem(ANNOUNCED_KEY) === "1");
+	const [hasOpened, setHasOpened] = useState(() => localStorage.getItem(OPENED_KEY) === "1");
+	const reduceMotion = useReducedMotion();
 	const [sending, setSending] = useState(false);
 	const [loadedConversation, setLoadedConversation] = useState<number | null>(null);
-	const scrollRef = useRef<HTMLDivElement>(null);
-	const inputRef = useRef<HTMLTextAreaElement>(null);
+	const inputRef = useRef<HTMLDivElement>(null);
+	const chatScroll = useChatScroll({
+		active: open,
+		itemCount: messages.length + pending.length + (sending ? 1 : 0),
+	});
 
 	const usableProviders = (providers ?? []).filter((p) => p.enabled && p.has_key);
 	const setupNeeded = providers !== null && usableProviders.length === 0;
@@ -254,6 +314,10 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 				setLoadedConversation(null);
 			}
 			setOpen(true);
+			setHasOpened(true);
+			localStorage.setItem(OPENED_KEY, "1");
+			setAnnounced(true);
+			localStorage.setItem(ANNOUNCED_KEY, "1");
 		};
 		const onProvidersChanged = () => void loadProviders();
 		window.addEventListener("ppm:ai-open", onOpen);
@@ -265,11 +329,6 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	}, [loadProviders]);
 
 	useEffect(() => {
-		const el = scrollRef.current;
-		if (el) el.scrollTop = el.scrollHeight;
-	}, [messages, pending, sending, open]);
-
-	useEffect(() => {
 		if (!open) return;
 		const onKey = (e: KeyboardEvent) => {
 			if (e.key === "Escape") setOpen(false);
@@ -279,6 +338,19 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	}, [open]);
 
 	if (!isAdmin) return null;
+
+	const openChat = () => {
+		setOpen(true);
+		setHasOpened(true);
+		localStorage.setItem(OPENED_KEY, "1");
+		setAnnounced(true);
+		localStorage.setItem(ANNOUNCED_KEY, "1");
+	};
+
+	const dismissAnnouncement = () => {
+		setAnnounced(true);
+		localStorage.setItem(ANNOUNCED_KEY, "1");
+	};
 
 	const chooseProvider = (value: string) => {
 		const id = Number(value) || null;
@@ -310,9 +382,9 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	};
 
 	const send = async () => {
-		const message = input.trim();
+		const message = getComposerText(composerValue).trim();
 		if (!message || sending) return;
-		setInput("");
+		setComposerValue([]);
 		setMessages((prev) => [...prev, { key: nextKey(), role: "user", content: message }]);
 		setSending(true);
 		try {
@@ -359,15 +431,62 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 
 	if (!open) {
 		return (
-			<button
-				type="button"
-				aria-label={t("assistantOpen")}
-				title={t("assistantOpen")}
-				onClick={() => setOpen(true)}
-				className="fixed end-[18px] bottom-[18px] z-50 flex size-12 items-center justify-center rounded-full bg-[image:var(--brand-gradient)] text-white shadow-lg transition-transform hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-			>
-				<IconSparkles size={22} stroke={1.5} />
-			</button>
+			<div className="fixed end-[18px] bottom-[18px] z-50 flex flex-col items-end gap-3">
+				{!announced && (
+					<motion.div
+						role="status"
+						initial={reduceMotion ? false : { opacity: 0, transform: "translateY(8px) scale(0.97)" }}
+						animate={{ opacity: 1, transform: "translateY(0px) scale(1)" }}
+						transition={{ duration: reduceMotion ? 0 : 0.35, ease: [0.22, 1, 0.36, 1] }}
+						className="w-72 max-w-[calc(100vw-36px)] rounded-[9px] border bg-card p-4 shadow-2xl"
+					>
+						<div className="flex items-start gap-[9px]">
+							<span className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-icon-tile text-icon">
+								<IconSparkles size={18} stroke={1.5} />
+							</span>
+							<div className="min-w-0 flex-1">
+								<p className="text-[14px] font-semibold">{t("assistantAnnounceTitle")}</p>
+								<p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
+									{t("assistantAnnounceBody")}
+								</p>
+							</div>
+							<Button
+								variant="ghost"
+								size="sm"
+								iconOnly
+								title={t("assistantAnnounceDismiss")}
+								aria-label={t("assistantAnnounceDismiss")}
+								onClick={dismissAnnouncement}
+							>
+								<IconX size={15} stroke={1.5} />
+							</Button>
+						</div>
+						<div className="mt-3 flex justify-end gap-2">
+							<Button variant="ghost" size="sm" onClick={dismissAnnouncement}>
+								{t("assistantAnnounceDismiss")}
+							</Button>
+							<Button variant="primary" size="sm" onClick={openChat}>
+								{t("assistantAnnounceOpen")}
+							</Button>
+						</div>
+					</motion.div>
+				)}
+				<button
+					type="button"
+					aria-label={t("assistantOpen")}
+					title={t("assistantOpen")}
+					onClick={openChat}
+					className="relative flex size-12 items-center justify-center rounded-full bg-[image:var(--brand-gradient)] text-white shadow-lg transition-transform hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+				>
+					{!hasOpened && (
+						<span
+							aria-hidden="true"
+							className="absolute inset-0 animate-ping rounded-full bg-primary/40 motion-reduce:hidden"
+						/>
+					)}
+					<IconSparkles size={22} stroke={1.5} className="relative" />
+				</button>
+			</div>
 		);
 	}
 
@@ -432,125 +551,124 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 				</div>
 			) : (
 				<>
-					<div ref={scrollRef} data-lenis-prevent className="flex-1 space-y-2.5 overflow-y-auto px-4 py-3">
-						{messages.length === 0 && !sending && (
-							<p className="px-2 pt-6 text-center text-[13px] leading-relaxed text-muted-foreground">
-								{t("assistantEmptyChat")}
-							</p>
-						)}
-						{messages.map((m) =>
-							m.role === "user" ? (
-								<div
+					<ChatConversation
+						scroll={chatScroll}
+						label={t("assistant")}
+						jumpLabel={t("assistantJumpLatest")}
+						contentClassName="pt-3"
+					>
+						<div className="flex flex-col gap-3">
+							{messages.length === 0 && (
+								<AssistantChatMessage role="assistant" content={t("assistantGreeting")} author={t("assistant")} />
+							)}
+							{messages.map((m, i) => (
+								<AssistantChatMessage
 									key={m.key}
-									className="ms-auto w-fit max-w-[88%] rounded-[9px] bg-primary px-3 py-2 text-white"
-								>
-									<div className="text-[13.5px] leading-relaxed break-words whitespace-pre-wrap">
-										{m.content}
-									</div>
-								</div>
-							) : (
-								<div key={m.key} className="me-auto w-fit max-w-[92%] rounded-[9px] bg-muted px-3 py-2">
-									<MarkdownLite text={m.content} />
-								</div>
-							),
-						)}
-						{pending.map((entry) => (
-							<div
-								key={entry.action.action_id}
-								className="me-auto w-full max-w-[92%] rounded-[9px] border border-warning/50 bg-warning-bg px-3 py-2.5"
-							>
-								<div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-warning-text">
-									<IconSparkles size={15} stroke={1.5} className="shrink-0 text-icon" />
-									{t("assistantPendingAction")}
-									<code dir="ltr" className="ms-auto font-mono text-[11.5px] font-normal">
-										{entry.action.tool}
-									</code>
-								</div>
-								<p className="mt-1 text-[13px] leading-relaxed">{entry.action.summary}</p>
-								{entry.action.args != null && (
-									<pre
-										dir="ltr"
-										className="mt-1.5 max-h-36 overflow-auto rounded-[9px] bg-background/70 p-2 text-left font-mono text-[11.5px] leading-relaxed"
-									>
-										{JSON.stringify(entry.action.args, null, 2)}
-									</pre>
-								)}
-								{entry.status === "approved" || entry.status === "rejected" ? (
-									<p className="mt-2 flex items-center gap-1.5 text-[12.5px] font-medium text-muted-foreground">
-										{entry.status === "approved" ? (
-											<IconCheck size={15} stroke={1.5} className="text-success" />
-										) : (
-											<IconX size={15} stroke={1.5} className="text-destructive" />
-										)}
-										{t(entry.status === "approved" ? "assistantApproved" : "assistantRejected")}
-									</p>
-								) : (
-									<div className="mt-2.5 flex gap-2">
-										<Button
-											variant="primary"
-											size="sm"
-											disabled={entry.status === "busy"}
-											onClick={() => void decide(entry, true)}
-										>
-											<IconCheck size={15} stroke={1.5} />
-											{t("assistantApprove")}
-										</Button>
-										<Button
-											variant="outline-danger"
-											size="sm"
-											// coss destructive-outline uses text-destructive-foreground
-											// (white, meant for filled buttons) — invisible on the
-											// light popover surface; override with the text token.
-											className="text-destructive-text"
-											disabled={entry.status === "busy"}
-											onClick={() => void decide(entry, false)}
-										>
-											<IconX size={15} stroke={1.5} />
-											{t("assistantReject")}
-										</Button>
-									</div>
-								)}
-							</div>
-						))}
-						{sending && (
-							<div
-								aria-label={t("assistantThinking")}
-								className="me-auto flex w-fit items-center gap-1 rounded-[9px] bg-muted px-3 py-2.5"
-							>
-								<span className="size-1.5 animate-bounce rounded-full bg-muted-foreground [animation-delay:0ms]" />
-								<span className="size-1.5 animate-bounce rounded-full bg-muted-foreground [animation-delay:150ms]" />
-								<span className="size-1.5 animate-bounce rounded-full bg-muted-foreground [animation-delay:300ms]" />
-							</div>
-						)}
-					</div>
-					<div className="border-t px-3 py-2.5">
-						<div className="flex items-end gap-2">
-							<textarea
-								ref={inputRef}
-								value={input}
-								rows={1}
-								placeholder={t("assistantPlaceholder")}
-								aria-label={t("assistantPlaceholder")}
-								className="max-h-28 min-h-9 flex-1 resize-none rounded-[9px] border bg-background px-3 py-2 text-[13.5px] leading-relaxed outline-none placeholder:text-muted-foreground focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/30"
-								onChange={(e) => setInput(e.target.value)}
-								onKeyDown={(e) => {
-									if (e.key === "Enter" && !e.shiftKey) {
-										e.preventDefault();
-										void send();
+									role={m.role}
+									content={m.content}
+									author={t("assistant")}
+									grouped={i > 0 && messages[i - 1].role === m.role}
+									animateEntrance={m.key.startsWith("m")}
+								/>
+							))}
+							{pending.map((entry) => (
+								<ChatMessage
+									key={entry.action.action_id}
+									side="incoming"
+									author={t("assistant")}
+									avatar={
+										<span className="flex size-7 items-center justify-center rounded-full bg-icon-tile text-icon">
+											<IconRobot size={15} stroke={1.5} />
+										</span>
 									}
-								}}
-							/>
-							<Button
-								variant="primary"
-								iconOnly
-								disabled={sending || !input.trim()}
-								title={t("assistantSend")}
-								aria-label={t("assistantSend")}
-								onClick={() => void send()}
-							>
-								<IconSend size={17} stroke={1.5} className="rtl:-scale-x-100" />
-							</Button>
+									bubbleProps={{ className: "border border-warning/50 bg-warning-bg" }}
+								>
+									<div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-warning-text">
+										<IconSparkles size={15} stroke={1.5} className="shrink-0 text-icon" />
+										{t("assistantPendingAction")}
+										<code dir="ltr" className="ms-auto font-mono text-[11.5px] font-normal">
+											{entry.action.tool}
+										</code>
+									</div>
+									<p className="mt-1 text-[13px] leading-relaxed">{entry.action.summary}</p>
+									{entry.action.args != null && (
+										<pre
+											dir="ltr"
+											className="mt-1.5 max-h-36 overflow-auto rounded-[9px] bg-background/70 p-2 text-start font-mono text-[11.5px] leading-relaxed"
+										>
+											{JSON.stringify(entry.action.args, null, 2)}
+										</pre>
+									)}
+									{entry.status === "approved" || entry.status === "rejected" ? (
+										<p className="mt-2 flex items-center gap-1.5 text-[12.5px] font-medium text-muted-foreground">
+											{entry.status === "approved" ? (
+												<IconCheck size={15} stroke={1.5} className="text-success" />
+											) : (
+												<IconX size={15} stroke={1.5} className="text-destructive" />
+											)}
+											{t(entry.status === "approved" ? "assistantApproved" : "assistantRejected")}
+										</p>
+									) : (
+										<div className="mt-2.5 flex gap-2">
+											<Button
+												variant="primary"
+												size="sm"
+												disabled={entry.status === "busy"}
+												onClick={() => void decide(entry, true)}
+											>
+												<IconCheck size={15} stroke={1.5} />
+												{t("assistantApprove")}
+											</Button>
+											<Button
+												variant="outline-danger"
+												size="sm"
+												className="text-destructive-text"
+												disabled={entry.status === "busy"}
+												onClick={() => void decide(entry, false)}
+											>
+												<IconX size={15} stroke={1.5} />
+												{t("assistantReject")}
+											</Button>
+										</div>
+									)}
+								</ChatMessage>
+							))}
+							<ChatTypingIndicator visible={sending} label={t("assistantThinking")} />
 						</div>
+					</ChatConversation>
+					<div className="shrink-0 px-3 pb-3">
+						<Composer
+							layout="adaptive"
+							submitOnEnter="always"
+							value={composerValue}
+							onValueChange={setComposerValue}
+							onSubmit={() => void send()}
+							submitDisabled={sending || !getComposerText(composerValue).trim()}
+							className="[--composer-max-rows:5]"
+						>
+							<ComposerInput
+								ref={inputRef}
+								aria-label={t("assistantPlaceholder")}
+								placeholder={t("assistantPlaceholder")}
+							/>
+							<ComposerActions>
+								<ComposerActionGroup align="end">
+									<ComposerSubmit
+										aria-label={t("assistantSend")}
+										render={
+											<CossButton
+												aria-label={t("assistantSend")}
+												title={t("assistantSend")}
+												className="rounded-full before:rounded-full"
+												size="icon"
+											>
+												<ArrowUpIcon aria-hidden="true" className="size-4" />
+											</CossButton>
+										}
+									/>
+								</ComposerActionGroup>
+							</ComposerActions>
+						</Composer>
 					</div>
 				</>
 			)}

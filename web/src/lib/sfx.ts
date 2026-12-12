@@ -13,7 +13,7 @@ import { getToken } from "@/api/client";
  * default ON); it is not part of the server settings payload.
  */
 
-export type SfxName = "unlock" | "lock" | "error" | "success" | "delete" | "copy";
+export type SfxName = "unlock" | "lock" | "error" | "success" | "delete" | "copy" | "alert" | "notice";
 
 const STORAGE_KEY = "ppm-sfx";
 const MASTER_GAIN = 0.12;
@@ -170,6 +170,19 @@ const presets: Record<SfxName, () => void> = {
 	/* Copy to clipboard: a tiny tick. */
 	copy() {
 		tone({ freq: 1200, dur: 0.04, gain: 0.3 });
+	},
+	/* Important (danger) notification arrived: an insistent two-tone
+	   call (A5 -> D6, struck twice) — deliberately unlike the success
+	   blip and the error buzz so it reads as "look at the bell". */
+	alert() {
+		tone({ freq: 880, type: "triangle", dur: 0.14, gain: 0.5 });
+		tone({ freq: 1174.66, type: "triangle", at: 0.16, dur: 0.2, gain: 0.5 });
+		tone({ freq: 880, type: "triangle", at: 0.42, dur: 0.14, gain: 0.42 });
+		tone({ freq: 1174.66, type: "triangle", at: 0.58, dur: 0.24, gain: 0.42 });
+	},
+	/* Warning-level notification arrived: one soft high tick. */
+	notice() {
+		tone({ freq: 987.77, dur: 0.16, gain: 0.26 });
 	},
 };
 
