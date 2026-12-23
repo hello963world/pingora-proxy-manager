@@ -302,6 +302,23 @@ fn sanitize_upstream_headers(
     if strip_auth {
         let _ = req.remove_header("authorization");
     }
+    // HTTP/2 clients send each cookie as its own Cookie field. Forwarding
+    // several Cookie headers to an HTTP/1.1 upstream breaks parsers that
+    // concatenate same-name fields (Werkzeug/Flask merged the session
+    // cookie value with the next cookie, breaking Mailu webmail login).
+    // RFC 6265: combine into a single Cookie header joined by "; ".
+    let cookies: Vec<String> = req
+        .headers
+        .get_all("cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_end_matches(';').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cookies.len() > 1 {
+        let _ = req.remove_header("cookie");
+        req.insert_header("Cookie", cookies.join("; "))?;
+    }
     Ok(())
 }
 
@@ -2114,6 +2131,24 @@ mod tests {
         assert_eq!(get("forwarded"), None);
         assert_eq!(get("x-forwarded-port"), None);
         assert_eq!(get("authorization"), None, "strip_auth must drop it");
+    }
+
+    #[test]
+    fn multiple_cookie_headers_are_merged() {
+        // HTTP/2 clients send one Cookie field per cookie; the upstream
+        // must receive a single combined Cookie header.
+        let mut req = RequestHeader::build(http::Method::GET, b"/", None).unwrap();
+        req.append_header("Cookie", "session=abc").unwrap();
+        req.append_header("Cookie", "roundcube_sessid=xyz").unwrap();
+        sanitize_upstream_headers(&mut req, "https", "mail.example.com", None, false)
+            .unwrap();
+        let values: Vec<&str> = req
+            .headers
+            .get_all("cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(values, vec!["session=abc; roundcube_sessid=xyz"]);
     }
 
     #[test]
