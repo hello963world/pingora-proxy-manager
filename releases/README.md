@@ -14,11 +14,11 @@ Join, verify, load:
 ```sh
 # amd64
 cat pingora-proxy-manager-0.1.0.tar.part1 pingora-proxy-manager-0.1.0.tar.part2 > pingora-proxy-manager-0.1.0.tar
-echo "1f0770b9ca9e406188672792e1fc4fc41183847291fb28bb00304415f9e2512d  pingora-proxy-manager-0.1.0.tar" | sha256sum -c
+echo "db3a01dec2d969b069806e66a40a5e73f236c25aad6dae8e7cce699a7ee8cf5b  pingora-proxy-manager-0.1.0.tar" | sha256sum -c
 
 # arm64
 cat pingora-proxy-manager-0.1.0-arm64.tar.part1 pingora-proxy-manager-0.1.0-arm64.tar.part2 > pingora-proxy-manager-0.1.0-arm64.tar
-echo "614a75886dc9f77ad986acb71aac9f332f5e4d9d07b50199cea8053cfdcfb1e7  pingora-proxy-manager-0.1.0-arm64.tar" | sha256sum -c
+echo "490de318c266f2424425b5e320c4b1dc64d5ddc7a57c67ecbf6fc8bc50bfa161  pingora-proxy-manager-0.1.0-arm64.tar" | sha256sum -c
 
 docker load -i pingora-proxy-manager-0.1.0.tar        # or the -arm64 tarball
 docker run -d --name ppm --restart unless-stopped \
@@ -29,5 +29,5 @@ docker run -d --name ppm --restart unless-stopped \
 ```
 
 SHA-256:
-- amd64 tarball: `1f0770b9ca9e406188672792e1fc4fc41183847291fb28bb00304415f9e2512d`
-- arm64 tarball: `614a75886dc9f77ad986acb71aac9f332f5e4d9d07b50199cea8053cfdcfb1e7`
+- amd64 tarball: `db3a01dec2d969b069806e66a40a5e73f236c25aad6dae8e7cce699a7ee8cf5b`
+- arm64 tarball: `490de318c266f2424425b5e320c4b1dc64d5ddc7a57c67ecbf6fc8bc50bfa161`

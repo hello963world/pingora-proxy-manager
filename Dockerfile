@@ -88,6 +88,6 @@ EXPOSE 80 81 443
 # The \$ escapes stop the Docker builder from expanding the variables at
 # build time; the shell inside the container expands them at run time.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD-SHELL curl -fsS "http://127.0.0.1:81\${PPM_PANEL_SECRET_PATH:+/\$PPM_PANEL_SECRET_PATH}/api/health" || exit 1
+  CMD curl -fsS "http://127.0.0.1:81\${PPM_PANEL_SECRET_PATH:+/\$PPM_PANEL_SECRET_PATH}/api/health" || exit 1
 
 ENTRYPOINT ["/app/pingora-proxy-manager"]
