@@ -1424,7 +1424,7 @@ export function DashboardPage() {
 									/>
 									<GaugeCard
 										label={t("containerMemory")}
-										value={systemData.container.mem_percent}
+										value={systemData.container.mem_percent ?? systemData.container.mem_host_percent ?? null}
 										icon={<IconStack2 size={17} stroke={1.5} />}
 										intl={intl}
 										sub={
@@ -1434,7 +1434,7 @@ export function DashboardPage() {
 												</span>
 											) : (
 												<>
-													<span dir="ltr">{formatBytes(systemData.container.mem_rss_bytes, intl)}</span> · {t("dashNoLimit")}
+													<span dir="ltr">{formatBytes(systemData.container.mem_current_bytes ?? systemData.container.mem_rss_bytes, intl)}</span> · {t("dashNoLimit")}
 												</>
 											)
 										}

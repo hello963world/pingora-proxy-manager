@@ -1874,6 +1874,49 @@ function BotSettingsSection({
 }
 
 
+
+type OutboundProxy = { id: string; name: string; scheme: string; host: string; port: number; username: string; password: string; has_password?: boolean };
+function ProxySettingsSection({ data, setData }: { data: SettingsData; setData: React.Dispatch<React.SetStateAction<SettingsData>> }) {
+	const { t } = useLocale();
+	const proxies = (Array.isArray(data.outbound_proxies) ? data.outbound_proxies : []) as OutboundProxy[];
+	const setProxies = (next: OutboundProxy[]) => setData((p) => ({ ...p, outbound_proxies: next }));
+	const upd = (i: number, patch: Partial<OutboundProxy>) => setProxies(proxies.map((x, j) => (j === i ? { ...x, ...patch } : x)));
+	const sections = [
+		{ label: t("proxyForAi"), enabledKey: "proxy_ai_enabled", idKey: "proxy_ai_id" },
+		{ label: t("proxyForAcme"), enabledKey: "proxy_acme_enabled", idKey: "proxy_acme_id" },
+		{ label: t("proxyForCloudflare"), enabledKey: "proxy_cloudflare_enabled", idKey: "proxy_cloudflare_id" },
+	] as const;
+	return (
+		<Frame>
+			<FrameHeader><FrameTitle className="flex items-center gap-2"><IconRoute size={18} stroke={1.5} className="shrink-0 text-icon" />{t("outboundProxies")}</FrameTitle><FrameDescription>{t("outboundProxiesDesc")}</FrameDescription></FrameHeader>
+			<FramePanel>
+				<div className="divide-y divide-border">
+					{sections.map((s) => (
+						<SettingRow key={s.idKey} title={s.label}>
+							<span className="flex items-center gap-3">
+								<SelectField className="w-[180px]" value={String(data[s.idKey] ?? "")} onChange={(v) => setData((p) => ({ ...p, [s.idKey]: v }))} options={[{ value: "", label: t("none") }, ...proxies.map((x) => ({ value: x.id, label: x.name || `${x.scheme}://${x.host}:${x.port}` }))]} />
+								<Switch checked={Boolean(data[s.enabledKey])} onChange={(on) => setData((p) => ({ ...p, [s.enabledKey]: on }))} />
+							</span>
+						</SettingRow>
+					))}
+				</div>
+				{proxies.map((x, i) => (
+					<div key={x.id} className="mt-3 grid grid-cols-2 gap-2 rounded-[9px] border border-border p-3">
+						<Input placeholder={t("proxyName")} value={x.name} onChange={(e) => upd(i, { name: e.target.value })} />
+						<SelectField value={x.scheme} onChange={(v) => upd(i, { scheme: v })} options={["socks5", "socks5h", "http", "https"].map((v) => ({ value: v, label: v.toUpperCase() }))} />
+						<Input dir="ltr" placeholder={t("proxyHost")} value={x.host} onChange={(e) => upd(i, { host: e.target.value })} />
+						<Input dir="ltr" type="number" placeholder={t("proxyPort")} value={x.port || ""} onChange={(e) => upd(i, { port: Number(e.target.value) || 0 })} />
+						<Input dir="ltr" placeholder={t("proxyUsername")} value={x.username} onChange={(e) => upd(i, { username: e.target.value })} />
+						<Input dir="ltr" type="password" placeholder={x.has_password ? "••••••••" : t("proxyPassword")} value={x.password} onChange={(e) => upd(i, { password: e.target.value })} />
+						<Button type="button" variant="ghost-danger" onClick={() => setProxies(proxies.filter((_, j) => j !== i))}>{t("delete")}</Button>
+					</div>
+				))}
+				<Button type="button" className="mt-3" onClick={() => setProxies([...proxies, { id: `proxy-${Date.now()}`, name: "", scheme: "socks5", host: "", port: 1080, username: "", password: "" }])}>{t("addProxy")}</Button>
+			</FramePanel>
+		</Frame>
+	);
+}
+
 export function SettingsPage() {
 	const { t, lang, setLang } = useLocale();
 	const toast = useToast();
@@ -2193,6 +2236,7 @@ export function SettingsPage() {
 								</Button>
 							</FrameFooter>
 						</Frame>
+						<ProxySettingsSection data={data} setData={setData} />
 						<StealthSettingsSection data={data} setData={setData} submitting={submitting} />
 						<BotSettingsSection data={data} setData={setData} submitting={submitting} />
 						<DdosSettingsSection data={data} setData={setData} submitting={submitting} />

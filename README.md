@@ -167,8 +167,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(The prebuilt tarballs are still the 0.1.0 release; the current source
-version is 0.1.1 — build from source until a 0.1.1 tarball is published.)
+(Prebuilt tarballs are the 0.1.2 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -177,7 +176,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.1.1 .
+docker build -t pingora-proxy-manager:0.1.2 .
 docker compose up -d
 ```
 
@@ -200,12 +199,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.1.1 .
+docker build -t pingora-proxy-manager:0.1.2 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.1.1
+  pingora-proxy-manager:0.1.2
 ```
 
 ## CLI and MCP
@@ -348,7 +347,7 @@ Upgrading is rebuilding the image and recreating the container with the
 same volume; the database migrates itself on boot.
 
 Upgrade notes for the 2026-12-26 root-audit build (`cba6329`, still
-tagged `0.1.1`):
+tagged `0.1.2`):
 
 - Existing bot-challenge pass cookies are invalidated once; visitors
   solve one fresh challenge.

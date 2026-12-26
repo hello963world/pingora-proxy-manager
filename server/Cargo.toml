@@ -1,6 +1,6 @@
 [package]
 name = "pingora-proxy-manager"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 
 [dependencies]
@@ -41,13 +41,14 @@ qrcode = "0.14"
 instant-acme = { version = "=0.8.6", features = ["rcgen"] }
 base64 = "0.23"
 bytes = "1"
+http-body = "1"
 # statvfs for the /api/system disk figures (see api.rs sysstat module).
 libc = "0.2"
 # Cloudflare control plane (see cloudflare.rs): outbound HTTPS to
 # api.cloudflare.com only, on panel demand — no background tasks.
 # rustls (not native-tls) keeps the binary free of an OpenSSL runtime
 # dependency; the data plane's inbound TLS stays on Pingora's BoringSSL.
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "socks"] }
 # Cloudflare Origin CA (see cloudflare.rs): local keypair + CSR
 # generation. Already in the tree via instant-acme (aws-lc-rs backend,
 # which is also what makes RSA key generation available); declared

@@ -35,6 +35,9 @@ interface Props<T extends { id: number }> {
 	searchText?: (row: T) => string;
 	extraActions?: (row: T, reload: () => void) => ReactNode;
 	canToggle?: boolean;
+	canDeleteRow?: (row: T) => boolean;
+	canToggleRow?: (row: T) => boolean;
+	fieldsFor?: (editing: T | null) => FieldDef[];
 }
 
 /** Client-side page size for every CrudPage table (coss table pattern). */
@@ -65,6 +68,9 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 	searchText,
 	extraActions,
 	canToggle = true,
+	canDeleteRow,
+	canToggleRow,
+	fieldsFor,
 }: Props<T>) {
 	const { t } = useLocale();
 	const toast = useToast();
@@ -324,7 +330,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 											<TableCell>
 												<div className="ppm-row-actions flex items-center gap-1">
 													{isAdmin && extraActions?.(row, load)}
-													{isAdmin && canToggle && (
+													{isAdmin && canToggle && (canToggleRow?.(row) ?? true) && (
 														<Button
 															variant="ghost"
 															iconOnly
@@ -435,7 +441,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 					title={`${editing ? t("edit") : t("create")} · ${t(title)}`}
 					icon={icon}
 					description={description ? t(description) : undefined}
-					fields={fields}
+					fields={fieldsFor ? fieldsFor(editing) : fields}
 					initial={{ ...defaults, ...(editing ?? {}) } as Record<string, unknown>}
 					onClose={() => {
 						setCreating(false);

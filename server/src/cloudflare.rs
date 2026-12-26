@@ -73,14 +73,8 @@ pub fn mask_token(token: &str) -> String {
 
 // ---------- HTTP client + Cloudflare call plumbing ----------
 
-fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .expect("reqwest client builds with rustls")
-    })
+fn client() -> reqwest::Client {
+    crate::outbound::client_for("cloudflare", Duration::from_secs(15), false)
 }
 
 type CfResult = Result<Value, (StatusCode, Json<Value>)>;
@@ -100,14 +94,20 @@ async fn cf_call(
     body: Option<Value>,
 ) -> CfResult {
     let url = format!("{API_BASE}{path}");
-    let mut req = client().request(method, &url).bearer_auth(token);
-    if let Some(b) = body {
-        req = req.json(&b);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| cf_unavailable(&format!("request failed: {e}")))?;
+    let send = |c: reqwest::Client| {
+        let mut req = c.request(method.clone(), &url).bearer_auth(token);
+        if let Some(b) = &body { req = req.json(b); }
+        req.send()
+    };
+    let resp = match send(client()).await {
+        Ok(r) => r,
+        Err(e) if crate::outbound::proxy_active("cloudflare") && (e.is_timeout() || e.is_connect()) => {
+            log::warn!("cloudflare via proxy failed ({e}); retrying direct");
+            send(crate::outbound::direct_client(Duration::from_secs(15), false)).await
+                .map_err(|e| cf_unavailable(&format!("request failed: {e}")))?
+        }
+        Err(e) => return Err(cf_unavailable(&format!("request failed: {e}"))),
+    };
     let parsed: Value = resp
         .json()
         .await
@@ -133,14 +133,19 @@ async fn cf_call_checked(
     body: Option<Value>,
 ) -> Result<Value, CfCheckError> {
     let url = format!("{API_BASE}{path}");
-    let mut req = client().request(method, &url).bearer_auth(token);
-    if let Some(b) = body {
-        req = req.json(&b);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| CfCheckError::Transport(e.to_string()))?;
+    let send = |c: reqwest::Client| {
+        let mut req = c.request(method.clone(), &url).bearer_auth(token);
+        if let Some(b) = &body { req = req.json(b); }
+        req.send()
+    };
+    let resp = match send(client()).await {
+        Ok(r) => r,
+        Err(e) if crate::outbound::proxy_active("cloudflare") && (e.is_timeout() || e.is_connect()) => {
+            send(crate::outbound::direct_client(Duration::from_secs(15), false)).await
+                .map_err(|e| CfCheckError::Transport(e.to_string()))?
+        }
+        Err(e) => return Err(CfCheckError::Transport(e.to_string())),
+    };
     let parsed: Value = resp
         .json()
         .await

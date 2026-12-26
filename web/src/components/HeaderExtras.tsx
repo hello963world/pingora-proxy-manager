@@ -777,7 +777,7 @@ export function NotificationsBell() {
 					</span>
 				)}
 			</MenuTrigger>
-			<MenuPopup align="end" className="w-[384px] max-w-[92vw]" data-lenis-prevent>
+			<MenuPopup align="end" className="max-h-[80vh] w-[420px] max-w-[92vw] overflow-y-auto" data-lenis-prevent>
 				<div className="flex items-center justify-between px-2 pb-1 pt-1.5">
 					<span className="text-[13px] font-semibold">{t("notifications")}</span>
 					{visible.length > 0 && (
@@ -826,7 +826,7 @@ export function NotificationsBell() {
 							</span>
 							<span className="flex min-w-0 flex-1 flex-col gap-0.5">
 								<span className="flex items-center gap-2">
-									<span className="min-w-0 flex-1 truncate text-[13px] font-medium leading-tight">{n.title}</span>
+									<span className="min-w-0 flex-1 whitespace-normal break-words text-[13px] font-medium leading-snug">{n.title}</span>
 									{n.badge && (
 										<span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1.5 text-[11px] font-semibold leading-none text-primary-foreground tabular-nums">
 											{n.badge}
@@ -834,7 +834,7 @@ export function NotificationsBell() {
 									)}
 								</span>
 								{n.subtitle && (
-									<span className="truncate text-xs text-muted-foreground" dir="ltr">
+									<span className="whitespace-normal break-all text-xs leading-snug text-muted-foreground" dir="ltr">
 										{n.subtitle}
 									</span>
 								)}

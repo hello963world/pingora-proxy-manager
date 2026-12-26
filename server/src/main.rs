@@ -29,6 +29,7 @@ mod errpage;
 mod fixtures;
 mod geoip;
 mod model;
+mod outbound;
 mod panel;
 mod perf;
 mod proxy;

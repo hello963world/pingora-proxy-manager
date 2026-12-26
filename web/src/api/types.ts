@@ -37,6 +37,7 @@ export interface ProxyHost {
 	forward_host: string;
 	forward_port: number;
 	certificate_id: number | null;
+	__request_ssl?: boolean;
 	ssl_forced: boolean;
 	http2_support: boolean;
 	hsts_enabled: boolean;
@@ -169,6 +170,7 @@ export interface User {
 	password?: string;
 	/** Present on GET /api/auth/me: whether TOTP two-factor is on. */
 	totp_enabled?: boolean;
+	is_owner?: boolean;
 	/** Present on GET /api/auth/me: unix seconds; 0 = unknown. */
 	created_at?: number;
 	created_on?: string;
@@ -219,6 +221,8 @@ export interface SystemContainerStats {
 	mem_rss_bytes: number;
 	mem_limit_bytes: number | null;
 	mem_percent: number | null;
+	mem_current_bytes?: number;
+	mem_host_percent?: number | null;
 	uptime_seconds: number;
 }
 

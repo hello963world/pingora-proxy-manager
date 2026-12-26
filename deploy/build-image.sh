@@ -49,7 +49,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SERVER_DIR="$PROJECT_ROOT/server"
 WEB_DIR="$PROJECT_ROOT/web"
-IMAGE_TAG="pingora-proxy-manager:0.1.1"
+IMAGE_TAG="pingora-proxy-manager:0.1.2"
 BASE_IMAGE="ubuntu:24.04"
 CRANE="${CRANE:-$HOME/workspace/tools/crane}"
 
@@ -181,6 +181,7 @@ cp /etc/ssl/certs/ca-certificates.crt "$STAGE/etc/ssl/certs/ca-certificates.crt"
 cp "$BINARY" "$STAGE/app/pingora-proxy-manager"
 chmod 755 "$STAGE/app/pingora-proxy-manager"
 cp -r "$WEB_DIR/dist/." "$STAGE/app/frontend/"
+chmod -R a+rX "$STAGE/app/frontend"  # panel uid 10001 must read index.html
 
 # --- 3b. Precompressed variants for the staged frontend ----------------------
 # The server (api.rs static_fallback) serves <file>.br / <file>.gz when
@@ -279,7 +280,7 @@ cfg["Env"] = env
 cfg["ExposedPorts"] = {"80/tcp": {}, "81/tcp": {}, "443/tcp": {}}
 labels = cfg.get("Labels") or {}
 labels["org.opencontainers.image.title"] = "pingora-proxy-manager"
-labels["org.opencontainers.image.version"] = "0.1.1"
+labels["org.opencontainers.image.version"] = "0.1.2"
 cfg["Labels"] = labels
 
 new_cfg = json.dumps(config, separators=(",", ":")).encode()

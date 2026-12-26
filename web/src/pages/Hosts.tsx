@@ -762,6 +762,7 @@ export function ProxyHostsPage() {
 		const strip = (b: Partial<ProxyHost>) => {
 			const out = { ...(b as Record<string, unknown>) };
 			delete out.__lb_geo;
+			delete out.__request_ssl;
 			if (Array.isArray(out.upstreams))
 				out.upstreams = (out.upstreams as ProxyUpstream[]).map((u) => ({
 					host: u.host.trim(),
@@ -785,10 +786,21 @@ export function ProxyHostsPage() {
 			}
 			return out as Partial<ProxyHost>;
 		};
+		const withSsl = async (host: ProxyHost, want: unknown, cert: unknown) => {
+			if (want && !cert && host?.id) {
+				try {
+					await api.requestHostSsl(host.id, true);
+					toast.push("success", t("requestSslPending"));
+				} catch (e) {
+					toast.push("error", e instanceof Error && e.message ? `${t("requestSslFailed")}: ${e.message}` : t("requestSslFailed"));
+				}
+			}
+			return host;
+		};
 		return {
 			...base,
-			create: (b: Partial<ProxyHost>) => base.create(strip(b)),
-			update: (id: number, b: Partial<ProxyHost>) => base.update(id, strip(b)),
+			create: async (b: Partial<ProxyHost>) => withSsl(await base.create(strip(b)), (b as Record<string, unknown>).__request_ssl, b.certificate_id),
+			update: async (id: number, b: Partial<ProxyHost>) => withSsl(await base.update(id, strip(b)), (b as Record<string, unknown>).__request_ssl, b.certificate_id),
 		};
 	}, [certs, lists]);
 	const fields: FieldDef[] = [
@@ -802,6 +814,7 @@ export function ProxyHostsPage() {
 			type: "select",
 			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.domain_names[0] ?? `#${c.id}` }))],
 		},
+		{ key: "__request_ssl", label: "requestSsl", type: "checkbox", help: "requestSslDesc", half: true },
 		{ key: "ssl_forced", label: "forceSsl", type: "checkbox", help: "forceSslDesc", half: true },
 		{ key: "http2_support", label: "http2", type: "checkbox", help: "http2Desc", half: true },
 		{ key: "hsts_enabled", label: "hsts", type: "checkbox", help: "hstsDesc", half: true },
@@ -958,6 +971,7 @@ export function ProxyHostsPage() {
 				forward_host: "",
 				forward_port: 80,
 				certificate_id: null,
+				__request_ssl: true,
 				ssl_forced: false,
 				http2_support: false,
 				hsts_enabled: false,

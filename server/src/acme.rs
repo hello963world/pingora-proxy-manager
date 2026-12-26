@@ -386,7 +386,56 @@ fn apply_failure(store: &Store, req: &AcmeRequest, failure: Failure) {
 
 // ---------- account ----------
 
+
+// ACME over the selected outbound proxy (Settings): reqwest-backed
+// instant-acme HttpClient, direct fallback on timeout/connect.
+struct ProxyHttpClient;
+impl instant_acme::HttpClient for ProxyHttpClient {
+    fn request(
+        &self,
+        req: http::Request<instant_acme::BodyWrapper<bytes::Bytes>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<instant_acme::BytesResponse, instant_acme::Error>> + Send>> {
+        let (parts, body) = req.into_parts();
+        let body_bytes = {
+            use http_body::Body as _;
+            let mut b = Box::pin(body);
+            // BodyWrapper<Bytes> yields its bytes in one frame.
+            match b.as_mut().poll_frame(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap_or_default(),
+                _ => bytes::Bytes::new(),
+            }
+        };
+        Box::pin(async move {
+            let send = |c: reqwest::Client| {
+                let mut r = c.request(parts.method.clone(), parts.uri.to_string()).body(body_bytes.clone());
+                for (k, v) in parts.headers.iter() { r = r.header(k.clone(), v.clone()); }
+                r.send()
+            };
+            let resp = match send(crate::outbound::client_for("acme", Duration::from_secs(30), true)).await {
+                Ok(r) => r,
+                Err(e) if crate::outbound::proxy_active("acme") && (e.is_timeout() || e.is_connect()) => {
+                    log::warn!("ACME via proxy failed ({e}); retrying direct");
+                    send(crate::outbound::direct_client(Duration::from_secs(30), true)).await
+                        .map_err(|e| instant_acme::Error::Other(Box::new(e)))?
+                }
+                Err(e) => return Err(instant_acme::Error::Other(Box::new(e))),
+            };
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let bytes = resp.bytes().await.map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
+            let mut builder = http::Response::builder().status(status);
+            for (k, v) in headers.iter() { builder = builder.header(k.clone(), v.clone()); }
+            let response = builder.body(instant_acme::BodyWrapper::from(bytes.to_vec()))
+                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
+            Ok(instant_acme::BytesResponse::from(response))
+        })
+    }
+}
+
 fn account_builder(cfg: &AcmeConfig) -> Result<instant_acme::AccountBuilder, Failure> {
+    if crate::outbound::proxy_active("acme") && cfg.root_ca.is_none() {
+        return Ok(Account::builder_with_http(Box::new(ProxyHttpClient)));
+    }
     match &cfg.root_ca {
         Some(path) => Account::builder_with_root(path).map_err(|e| classify(&e)),
         None => Account::builder().map_err(|e| classify(&e)),

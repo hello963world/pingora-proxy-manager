@@ -298,6 +298,7 @@ pub struct UserRow {
     pub totp_enabled: bool,
     /// JSON array of SHA-256 hex hashes of the recovery codes.
     pub recovery_codes: String,
+    pub is_owner: bool,
 }
 
 impl UserRow {
@@ -311,6 +312,7 @@ impl UserRow {
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "totp_enabled": self.totp_enabled,
+            "is_owner": self.is_owner,
         })
     }
 
@@ -1147,6 +1149,19 @@ impl Store {
             "recovery_codes",
             "ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]'",
         )?;
+        ensure_column(
+            &conn,
+            "users",
+            "is_owner",
+            "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0",
+        )?;
+        // Owner = first account ever created; backfill legacy DBs.
+        conn.execute(
+            "UPDATE users SET is_owner = 1 WHERE id = (SELECT MIN(id) FROM users) \
+             AND NOT EXISTS (SELECT 1 FROM users WHERE is_owner = 1)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
         // Container memory % joined system_samples after the table
         // shipped; NULL when the container has no memory limit.
         ensure_column(
@@ -1470,8 +1485,8 @@ impl Store {
         }
         let now = now_unix();
         conn.execute(
-            "INSERT INTO users (email, name, password_hash, roles, enabled, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            "INSERT INTO users (email, name, password_hash, roles, enabled, created_at, updated_at, is_owner)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, 1)",
             params![
                 normalize_email(email),
                 name,
@@ -1524,6 +1539,7 @@ impl Store {
         i64,
         String,
         Option<String>,
+        i64,
     )> {
         Ok((
             row.get(0)?,
@@ -1538,6 +1554,7 @@ impl Store {
             row.get(9)?,
             row.get(10)?,
             row.get(11)?,
+            row.get(12)?,
         ))
     }
 
@@ -1557,6 +1574,7 @@ impl Store {
             i64,
             String,
             Option<String>,
+            i64,
         ),
     ) -> Result<UserRow, String> {
         let (
@@ -1572,6 +1590,7 @@ impl Store {
             totp_enabled,
             recovery_codes,
             totp_secret_hmac,
+            is_owner,
         ) = raw;
         // TOTP secret is encrypted at rest; a tampered/wrong-key row
         // is a clear error, never a plaintext fallback.
@@ -1598,12 +1617,13 @@ impl Store {
             totp_secret,
             totp_enabled: totp_enabled != 0,
             recovery_codes,
+            is_owner: is_owner != 0,
         })
     }
 
     const USER_COLS: &'static str =
         "id, email, name, roles, password_hash, enabled, created_at, updated_at, \
-         totp_secret, totp_enabled, recovery_codes, totp_secret_hmac";
+         totp_secret, totp_enabled, recovery_codes, totp_secret_hmac, is_owner";
 
     pub fn user_by_email(&self, email: &str) -> Result<Option<UserRow>, String> {
         let conn = self.conn.lock().unwrap();

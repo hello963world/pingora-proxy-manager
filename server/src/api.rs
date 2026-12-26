@@ -2221,6 +2221,10 @@ pub(crate) mod sysstat {
         pub mem_rss_bytes: u64,
         pub mem_limit_bytes: Option<u64>,
         pub mem_percent: Option<f64>,
+        /// cgroup memory.current (whole panel stack), fallback RSS.
+        pub mem_current_bytes: u64,
+        /// Stack usage as % of host RAM (shown when no limit).
+        pub mem_host_percent: Option<f64>,
         pub uptime_seconds: u64,
     }
 
@@ -2446,9 +2450,16 @@ pub(crate) mod sysstat {
             .map(|c| parse_status_rss(&c))
             .unwrap_or(0);
         let limit = cgroup_limit();
+        let current = read("/sys/fs/cgroup/memory.current")
+            .and_then(|c| c.trim().parse::<u64>().ok())
+            .or_else(|| read("/sys/fs/cgroup/memory/memory.usage_in_bytes").and_then(|c| c.trim().parse::<u64>().ok()))
+            .unwrap_or(rss);
         let mem_percent_c = limit
             .filter(|&l| l > 0)
-            .map(|l| pct1(rss as f64 / l as f64 * 100.0));
+            .map(|l| pct1(current as f64 / l as f64 * 100.0));
+        let mem_host_percent = if mem.total > 0 {
+            Some(pct1(current as f64 / mem.total as f64 * 100.0))
+        } else { None };
 
         // --- disk / load ---
         let (disk_total, disk_used) = disk_usage();
@@ -2481,6 +2492,8 @@ pub(crate) mod sysstat {
                 mem_rss_bytes: rss,
                 mem_limit_bytes: limit,
                 mem_percent: mem_percent_c,
+                mem_current_bytes: current,
+                mem_host_percent,
                 uptime_seconds: proc_uptime,
             },
             version: env!("CARGO_PKG_VERSION"),
@@ -2620,6 +2633,30 @@ pub(crate) fn parse_roles(body: &Value) -> Result<Vec<String>, String> {
     Ok(roles)
 }
 
+
+/// Owner/admin protection (owner order): an admin may not change the
+/// owner's password, nor another admin's password; the owner also
+/// cannot be demoted by someone else. Self-service is unaffected.
+pub(crate) fn check_user_update_allowed(
+    actor_id: i64,
+    existing: &crate::store::UserRow,
+    password_reset: bool,
+    roles: &[String],
+) -> Result<(), String> {
+    if actor_id != existing.id {
+        if password_reset && existing.is_owner {
+            return Err("cannot change the owner's password".to_string());
+        }
+        if password_reset && existing.roles.iter().any(|r| r == "admin") {
+            return Err("cannot change another admin's password".to_string());
+        }
+        if existing.is_owner && !roles.iter().any(|r| r == "admin") {
+            return Err("cannot demote the owner".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn enabled_admin_count(st: &AppState) -> Result<usize, (StatusCode, Json<Value>)> {
     Ok(st
         .store
@@ -2660,6 +2697,8 @@ async fn user_update_h(
         _ => None,
     };
     let password_reset = hash.is_some();
+    check_user_update_allowed(auth.id, &existing, password_reset, &roles)
+        .map_err(|e| err(StatusCode::FORBIDDEN, &e))?;
     let roles_changed = roles != existing.roles;
     // Last-admin guard (audit M22): demoting the final enabled admin
     // would lock everyone out of administration.
@@ -2704,6 +2743,9 @@ async fn user_delete_h(
     }
     let _guard = st.store.lock_mutations();
     if let Some(target) = st.store.user_by_id(id).map_err(|e| bad(&e))? {
+        if target.is_owner {
+            return Err(err(StatusCode::FORBIDDEN, "cannot delete the owner"));
+        }
         if target.enabled
             && target.roles.iter().any(|r| r == "admin")
             && enabled_admin_count(&st)? <= 1
@@ -2733,6 +2775,9 @@ async fn user_toggle_h(
     require_admin(&auth)?;
     let _guard = st.store.lock_mutations();
     if let Some(target) = st.store.user_by_id(id).map_err(|e| bad(&e))? {
+        if target.is_owner && target.enabled && id != auth.id {
+            return Err(err(StatusCode::FORBIDDEN, "cannot disable the owner"));
+        }
         if target.enabled
             && target.roles.iter().any(|r| r == "admin")
             && enabled_admin_count(&st)? <= 1
@@ -3433,8 +3478,11 @@ async fn settings_get_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiR
     // The Cloudflare API token lives in this document but must never
     // leave through the API (see cloudflare.rs); it is managed only
     // via the dedicated /api/cloudflare/token endpoint.
+    crate::outbound::refresh_from_settings(&doc);
+    let redacted = crate::outbound::parse(&doc).ok().map(|cfg| json!(cfg.proxies.iter().map(|p| p.redacted()).collect::<Vec<_>>()));
     if let Some(obj) = doc.as_object_mut() {
         obj.remove(crate::cloudflare::TOKEN_KEY);
+        if let Some(r) = redacted { obj.insert("outbound_proxies".into(), r); }
         // Internal session-revocation state is not a user setting.
         obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
         obj.remove("cf_api_token_hmac");
@@ -3446,7 +3494,7 @@ async fn settings_get_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiR
 async fn settings_put_h(
     State(st): State<Arc<AppState>>,
     auth: AuthUser,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> ApiResult {
     require_admin(&auth)?;
     if !body.is_object() {
@@ -3462,6 +3510,22 @@ async fn settings_put_h(
     // be treated as {} — merging over {} and writing back would
     // destroy the stored token, session versions and all other keys.
     let existing_doc = st.store.settings_get().map_err(|e| bad(&e))?;
+    // Outbound proxies: validate; blank password preserves stored one.
+    if body.get("outbound_proxies").is_some() {
+        let mut merged = body.clone();
+        if let (Some(new), Ok(old)) = (merged["outbound_proxies"].as_array_mut(), crate::outbound::parse(&existing_doc)) {
+            for p in new.iter_mut() {
+                if p["password"].as_str().unwrap_or("").is_empty() {
+                    if let Some(prev) = old.proxies.iter().find(|o| o.id == p["id"].as_str().unwrap_or("")) {
+                        p["password"] = json!(prev.password);
+                    }
+                }
+            }
+        }
+        crate::outbound::parse(&merged).map_err(|e| bad(&e))?;
+        // write merged proxies back into body below via explicit_nulls path
+        if let Some(obj) = body.as_object_mut() { obj.insert("outbound_proxies".into(), merged["outbound_proxies"].clone()); }
+    }
     let existing = existing_doc
         .get(crate::cloudflare::TOKEN_KEY)
         .and_then(|v| v.as_str())

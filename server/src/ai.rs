@@ -440,18 +440,8 @@ pub async fn providers_delete_h(
     Ok(Json(json!({ "deleted": true })))
 }
 
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            // Never follow redirects: a 3xx could bounce the request
-            // (with the API key header) to a private/metadata address
-            // or a different origin than the one validated.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("reqwest client builds with rustls")
-    })
+fn http_client() -> reqwest::Client {
+    crate::outbound::client_for("ai", Duration::from_secs(60), true)
 }
 
 fn base_trimmed(p: &AiProviderRow) -> String {
@@ -1704,6 +1694,7 @@ fn user_update(st: &AppState, auth_id: i64, id: i64, data: &Value) -> Result<Val
     };
     let roles_changed = roles != existing.roles;
     let password_reset = hash.is_some();
+    crate::api::check_user_update_allowed(auth_id, &existing, password_reset, &roles)?;
     // Last-admin guard, same as REST (audit M22).
     if existing.enabled
         && existing.roles.iter().any(|r| r == "admin")
@@ -1727,6 +1718,9 @@ fn user_delete(st: &AppState, auth_id: i64, id: i64) -> Result<Value, String> {
     }
     let _guard = st.store.lock_mutations();
     if let Some(target) = st.store.user_by_id(id)? {
+        if target.is_owner {
+            return Err("cannot delete the owner".to_string());
+        }
         if target.enabled
             && target.roles.iter().any(|r| r == "admin")
             && enabled_admin_count_ai(st)? <= 1
@@ -1747,6 +1741,9 @@ fn user_delete(st: &AppState, auth_id: i64, id: i64) -> Result<Value, String> {
 fn user_toggle(st: &AppState, auth_id: i64, id: i64) -> Result<Value, String> {
     let _guard = st.store.lock_mutations();
     if let Some(target) = st.store.user_by_id(id)? {
+        if target.is_owner && target.enabled && id != auth_id {
+            return Err("cannot disable the owner".to_string());
+        }
         if target.enabled
             && target.roles.iter().any(|r| r == "admin")
             && enabled_admin_count_ai(st)? <= 1
@@ -3597,6 +3594,35 @@ mod tests {
         let v2 = crate::stepup::session_version(&st.store, second_id);
         user_toggle(&st, admin_id, second_id).unwrap();
         assert!(crate::stepup::session_version(&st.store, second_id) > v2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_and_admin_password_protection() {
+        let dir = std::env::temp_dir().join(format!("ppm-owner-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = AppState {
+            store: Arc::new(crate::store::Store::open(&dir).unwrap()),
+            jwt_secret: "test-secret".to_string(),
+            login_limiter: crate::api::LoginLimiter::new(),
+            totp_limiter: crate::api::TotpLimiter::new(),
+            step_up: crate::stepup::StepUpState::new(),
+        };
+        let hash = hash_password("password-10").unwrap();
+        let owner_id = st.store.create_first_user("o@x.com", "O", &hash, &["admin".to_string()]).unwrap().unwrap();
+        assert!(st.store.user_by_id(owner_id).unwrap().unwrap().is_owner);
+        let second = user_create(&st, owner_id, &json!({"email":"b@x.com","name":"B","password":"password-10","roles":["admin"]})).unwrap();
+        let second_id = second["id"].as_i64().unwrap();
+        // Admin cannot delete owner, change owner password, demote/disable owner.
+        assert!(user_delete(&st, second_id, owner_id).is_err());
+        assert!(user_update(&st, second_id, owner_id, &json!({"password":"new-password-10"})).is_err());
+        assert!(user_update(&st, second_id, owner_id, &json!({"roles":["user"]})).is_err());
+        assert!(user_toggle(&st, second_id, owner_id).is_err());
+        // Owner cannot change another admin's password either.
+        assert!(user_update(&st, owner_id, second_id, &json!({"password":"new-password-10"})).is_err());
+        // Self password change still works.
+        assert!(user_update(&st, owner_id, owner_id, &json!({"password":"new-password-10"})).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

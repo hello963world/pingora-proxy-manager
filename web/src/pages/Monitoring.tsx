@@ -821,8 +821,8 @@ export function MonitoringPage() {
 							) : (
 								<StatTile
 									label={t("containerMemory")}
-									value={<span dir="ltr">{formatGB(container.mem_rss_bytes, intl)}</span>}
-									sub={formatUptime(container.uptime_seconds, intl)}
+									value={container.mem_host_percent != null ? formatPercent(container.mem_host_percent, intl) : <span dir="ltr">{formatGB(container.mem_current_bytes ?? container.mem_rss_bytes, intl)}</span>}
+									sub={<span dir="ltr">{formatGB(container.mem_current_bytes ?? container.mem_rss_bytes, intl)}</span>}
 									icon={<IconMemory size={18} stroke={1.5} />}
 								/>
 							)}

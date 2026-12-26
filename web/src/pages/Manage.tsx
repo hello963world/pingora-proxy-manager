@@ -1,7 +1,7 @@
 import { IconDownload, IconKey, IconShieldCheck, IconUsers, IconWorldWww } from "@tabler/icons-react";
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Badge as CossBadge, type BadgeProps } from "@/components/ui/badge";
-import { ApiError, resource, type Resource } from "../api/client";
+import { api, ApiError, resource, type Resource } from "../api/client";
 import type { AccessList, Certificate, User } from "../api/types";
 import { CfIcon } from "../components/CfIcon";
 import { CrudPage, type Column } from "../components/CrudPage";
@@ -211,6 +211,8 @@ export function AccessListsPage() {
 
 export function UsersPage() {
 	const { t } = useLocale();
+	const [meId, setMeId] = useState<number | null>(null);
+	useEffect(() => { api.me().then((me) => setMeId(me.id)).catch(() => setMeId(null)); }, []);
 	const wrapped = useMemo<Resource<User>>(() => {
 		const out = (b: Partial<User>) => {
 			const o = { ...(b as Record<string, unknown>) };
@@ -262,6 +264,7 @@ export function UsersPage() {
 			label: "roles",
 			render: (r) => (
 				<span className="inline-flex flex-wrap gap-1.5">
+					{r.is_owner && <Pill tone="warning">{t("roleOwner")}</Pill>}
 					{(Array.isArray(r.roles) ? r.roles : [String(r.roles)]).map((role) => (
 						<span key={role}>{rolePill(role)}</span>
 					))}
@@ -279,6 +282,13 @@ export function UsersPage() {
 			columns={columns}
 			fields={fields}
 			searchText={(r) => `${r.name} ${r.email}`}
+			canDeleteRow={(r) => !r.is_owner}
+			canToggleRow={(r) => !r.is_owner || r.id === meId}
+			fieldsFor={(editing) =>
+				editing && editing.id !== meId && (editing.is_owner || editing.roles?.includes("admin"))
+					? fields.filter((f) => f.key !== "password")
+					: fields
+			}
 			defaults={{ name: "", email: "", roles: ["user"], password: "", enabled: true }}
 		/>
 	);
