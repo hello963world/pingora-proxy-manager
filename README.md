@@ -347,6 +347,22 @@ docker run --rm -v ppm-data:/data -v "$PWD":/backup alpine \
 Upgrading is rebuilding the image and recreating the container with the
 same volume; the database migrates itself on boot.
 
+Upgrade notes for the 2026-12-26 root-audit build (`cba6329`, still
+tagged `0.1.1`):
+
+- Existing bot-challenge pass cookies are invalidated once; visitors
+  solve one fresh challenge.
+- MCP destructive tools require `"confirm": true`; first-admin setup
+  over MCP requires `PPM_MCP_ALLOW_SETUP=1`.
+- Enabling TOTP now requires the current password.
+- A host referencing a deleted certificate or access list fails
+  validation on update until the dangling reference is detached
+  (proxying itself fails closed with 503 for a dangling access list).
+- Compression is skipped for credentialed traffic (Authorization,
+  Cookie, Set-Cookie, private/no-store) as a BREACH guard; cache
+  headers are never injected over upstream Expires/Pragma/Vary or on
+  query-string responses.
+
 ## Documentation
 
 Full documentation — installation, every panel page (including DDoS
@@ -362,7 +378,7 @@ Design contract that lives in this repository: [ACME.md](ACME.md)
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 217 tests
+cd server && source build-env.sh && cargo test   # 272 tests
 cd web && npm ci && npm run build                # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios
