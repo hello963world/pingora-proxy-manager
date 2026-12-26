@@ -1,10 +1,10 @@
 import { IconPlus, IconTrash } from "@tabler/icons-react";
-import { useMemo, useState, type ReactNode } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { ApiError } from "../api/client";
 import { useLocale, type Dict } from "../context/LocaleContext";
-import { Alert, Button, Input, SelectField, Switch, Textarea } from "./primitives";
+import { Alert, Button, Checkbox, Input, SelectField, Switch, Textarea } from "./primitives";
 import { Modal } from "./ui";
 
 export type FieldType =
@@ -13,6 +13,7 @@ export type FieldType =
 	| "password"
 	| "number"
 	| "select"
+	| "multiselect"
 	| "checkbox"
 	| "textarea"
 	| "domains"
@@ -72,6 +73,11 @@ function RequiredMark() {
 	);
 }
 
+/** Parse the domains textarea raw text (one domain per line). */
+export function parseDomains(text: string): string[] {
+	return text.split("\n").map((s) => s.trim()).filter(Boolean);
+}
+
 /**
  * One form field in the real coss Field composition (ui/field):
  * Field.Root carries the validity state — the `invalid` prop is driven
@@ -97,6 +103,8 @@ function FieldInput({
 	setValue?: (key: string, v: unknown) => void;
 }) {
 	const { t } = useLocale();
+	const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+	const inputId = `field-${uid}-${field.key}`;
 	if (field.type === "custom") {
 		return (
 			<Field invalid={Boolean(invalid)}>
@@ -113,14 +121,42 @@ function FieldInput({
 			<Field invalid={Boolean(invalid)}>
 				<div className="flex w-full items-center justify-between gap-3 py-1.5">
 					<div className="min-w-0">
-						<FieldLabel>
+						<FieldLabel htmlFor={inputId}>
 							{t(field.label)}
 							{field.required && <RequiredMark />}
 						</FieldLabel>
 						{field.help && <FieldDescription className="mt-0.5">{t(field.help)}</FieldDescription>}
 					</div>
-					<Switch checked={Boolean(value)} onChange={onChange} />
+					<Switch id={inputId} checked={Boolean(value)} onChange={onChange} ariaLabel={t(field.label)} />
 				</div>
+				{invalid && <FormError>{invalid}</FormError>}
+			</Field>
+		);
+	}
+	if (field.type === "multiselect") {
+		const selected = Array.isArray(value) ? value.map(String) : value == null || value === "" ? [] : [String(value)];
+		return (
+			<Field invalid={Boolean(invalid)}>
+				<FieldLabel>
+					{t(field.label)}
+					{field.required && <RequiredMark />}
+				</FieldLabel>
+				<div className="flex flex-wrap items-center gap-x-4 gap-y-2" role="group" aria-label={t(field.label)}>
+					{(field.options ?? []).map((o) => {
+						const v = String(o.value);
+						return (
+							<Checkbox
+								key={v}
+								checked={selected.includes(v)}
+								label={o.label}
+								onChange={(checked) =>
+									onChange(checked ? [...selected, v] : selected.filter((s) => s !== v))
+								}
+							/>
+						);
+					})}
+				</div>
+				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
 				{invalid && <FormError>{invalid}</FormError>}
 			</Field>
 		);
@@ -128,11 +164,12 @@ function FieldInput({
 	if (field.type === "select") {
 		return (
 			<Field invalid={Boolean(invalid)}>
-				<FieldLabel>
+				<FieldLabel htmlFor={inputId}>
 					{t(field.label)}
 					{field.required && <RequiredMark />}
 				</FieldLabel>
 				<SelectField
+					id={inputId}
 					value={String(value ?? "")}
 					onChange={onChange}
 					invalid={Boolean(invalid)}
@@ -144,19 +181,24 @@ function FieldInput({
 		);
 	}
 	if (field.type === "domains") {
-		const text = Array.isArray(value) ? (value as string[]).join("\n") : "";
+		/* Raw text state while typing: trimming/filtering on every
+		   keystroke eats the newline the user just typed, so the value
+		   stays a string until blur (EntityForm also parses on submit). */
+		const text = typeof value === "string" ? value : Array.isArray(value) ? (value as string[]).join("\n") : "";
 		return (
 			<Field invalid={Boolean(invalid)}>
-				<FieldLabel>
+				<FieldLabel htmlFor={inputId}>
 					{t(field.label)}
 					{field.required && <RequiredMark />}
 				</FieldLabel>
 				<Textarea
+					id={inputId}
 					rows={3}
 					dir="ltr"
 					value={text}
 					invalid={Boolean(invalid)}
-					onChange={(e) => onChange(e.target.value.split("\n").map((s) => s.trim()).filter(Boolean))}
+					onChange={(e) => onChange(e.target.value)}
+					onBlur={(e) => onChange(parseDomains(e.target.value))}
 				/>
 				<FieldDescription>{t("domainsHint")}</FieldDescription>
 				{invalid && <FormError>{invalid}</FormError>}
@@ -166,11 +208,11 @@ function FieldInput({
 	if (field.type === "textarea") {
 		return (
 			<Field invalid={Boolean(invalid)}>
-				<FieldLabel>
+				<FieldLabel htmlFor={inputId}>
 					{t(field.label)}
 					{field.required && <RequiredMark />}
 				</FieldLabel>
-				<Textarea rows={4} dir="ltr" value={String(value ?? "")} invalid={Boolean(invalid)} onChange={(e) => onChange(e.target.value)} />
+				<Textarea id={inputId} rows={4} dir="ltr" value={String(value ?? "")} invalid={Boolean(invalid)} onChange={(e) => onChange(e.target.value)} />
 				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
 				{invalid && <FormError>{invalid}</FormError>}
 			</Field>
@@ -234,7 +276,7 @@ function FieldInput({
 											aria-label={t(c.label)}
 											value={String(row[c.key] ?? "")}
 											onChange={(e) => {
-												const v = c.type === "number" ? Number(e.target.value) : e.target.value;
+												const v = c.type === "number" ? (e.target.value === "" ? "" : Number(e.target.value)) : e.target.value;
 												const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
 												onChange(next);
 											}}
@@ -264,16 +306,19 @@ function FieldInput({
 	}
 	return (
 		<Field invalid={Boolean(invalid)}>
-			<FieldLabel>
+			<FieldLabel htmlFor={inputId}>
 				{t(field.label)}
 				{field.required && <RequiredMark />}
 			</FieldLabel>
 			<Input
+				id={inputId}
 				dir={field.type === "email" || field.type === "number" ? "ltr" : undefined}
 				type={field.type === "number" ? "number" : field.type}
 				value={value === null || value === undefined ? "" : String(value)}
 				invalid={Boolean(invalid)}
-				onChange={(e) => onChange(field.type === "number" ? Number(e.target.value) : e.target.value)}
+				onChange={(e) =>
+					onChange(field.type === "number" ? (e.target.value === "" ? "" : Number(e.target.value)) : e.target.value)
+				}
 			/>
 			{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
 			{invalid && <FormError>{invalid}</FormError>}
@@ -366,9 +411,21 @@ export function EntityForm({
 
 	const submit = async (e: React.FormEvent) => {
 		e.preventDefault();
+		/* Flush raw field state: domains may still be unparsed text
+		   (submit without blur) and a cleared number is "" (not 0). */
+		const normalized: Values = { ...values };
+		for (const f of fields) {
+			if (f.type === "domains" && typeof normalized[f.key] === "string")
+				normalized[f.key] = parseDomains(normalized[f.key] as string);
+			if (f.type === "number" && normalized[f.key] === "") normalized[f.key] = null;
+			if (f.type === "locations" && Array.isArray(normalized[f.key]))
+				normalized[f.key] = (normalized[f.key] as Record<string, unknown>[]).map((row) =>
+					row.forward_port === "" ? { ...row, forward_port: null } : row,
+				);
+		}
 		const errs: Record<string, string> = {};
 		for (const f of fields) {
-			const v = values[f.key];
+			const v = normalized[f.key];
 			if (f.required && (v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0)))
 				errs[f.key] = t("validationRequired");
 			else if (f.validate === "email" && v && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v))) errs[f.key] = t("validationEmail");
@@ -376,7 +433,7 @@ export function EntityForm({
 				errs[f.key] = t("validationPort");
 			else if (f.validate === "password" && v && String(v).length < 10) errs[f.key] = t("validationPassword");
 			if (!errs[f.key] && f.validateValues) {
-				const msg = f.validateValues(values);
+				const msg = f.validateValues(normalized);
 				if (msg) errs[f.key] = msg;
 			}
 		}
@@ -385,7 +442,7 @@ export function EntityForm({
 		setSubmitting(true);
 		setServerError("");
 		try {
-			await onSubmit(values);
+			await onSubmit(normalized);
 		} catch (err) {
 			const fieldErrs = apiFieldErrors(err);
 			if (Object.keys(fieldErrs).length) {

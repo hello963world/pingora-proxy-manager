@@ -21,7 +21,7 @@ import { api } from "../api/client";
 import type { SystemHistoryPoint, SystemInfo } from "../api/types";
 import { CfIcon } from "../components/CfIcon";
 import { Button, Segmented } from "../components/primitives";
-import { PageHeader } from "../components/ui";
+import { ErrorState, PageHeader } from "../components/ui";
 import { localeMeta, useLocale } from "../context/LocaleContext";
 
 /* ---------- formatting (same helpers the dashboard resource cards used) ---------- */
@@ -572,6 +572,16 @@ export function MonitoringPage() {
 	const [range, setRange] = useState<RangeKey>("5");
 	const [live, setLive] = useState(false);
 	const [history, setHistory] = useState<SystemHistoryPoint[] | null>(null);
+	/* First-load failure (no data yet) gets an error state + retry
+	   instead of skeletons forever; later poll failures keep last good. */
+	const [loadError, setLoadError] = useState(false);
+	const [retryKey, setRetryKey] = useState(0);
+	const sysRef = useRef<SystemInfo | null>(null);
+	const historyRef = useRef<SystemHistoryPoint[] | null>(null);
+	const retry = () => {
+		setLoadError(false);
+		setRetryKey((k) => k + 1);
+	};
 	/* Ticking clock while Live is on: anchors the charts' x-domain to
 	   [now - range, now] so the series visibly scrolls, and drives the
 	   seconds clock next to the Live button. */
@@ -602,9 +612,14 @@ export function MonitoringPage() {
 			if (document.hidden) return;
 			try {
 				const data = await api.getSystem();
-				if (alive) setSys(data);
+				if (alive) {
+					sysRef.current = data;
+					setSys(data);
+					setLoadError(false);
+				}
 			} catch {
-				/* keep the last good payload */
+				if (alive && !sysRef.current) setLoadError(true);
+				/* otherwise keep the last good payload */
 			}
 		};
 		fetchOnce();
@@ -618,7 +633,7 @@ export function MonitoringPage() {
 			window.clearInterval(id);
 			document.removeEventListener("visibilitychange", onVisible);
 		};
-	}, []);
+	}, [retryKey]);
 
 	/* History for the selected range; a failed fetch keeps the previous
 	   series, and only a first-load failure degrades to the empty state.
@@ -631,9 +646,13 @@ export function MonitoringPage() {
 			if (document.hidden) return;
 			try {
 				const d = await api.getSystemHistory(Number(range));
-				if (alive) setHistory(d.points);
+				if (alive) {
+					historyRef.current = d.points;
+					setHistory(d.points);
+				}
 			} catch {
-				if (alive) setHistory((prev) => prev ?? []);
+				if (alive && !historyRef.current) setLoadError(true);
+				/* otherwise keep the previous series */
 			}
 		};
 		void load();
@@ -652,7 +671,7 @@ export function MonitoringPage() {
 			window.clearInterval(id);
 			document.removeEventListener("visibilitychange", onVisible);
 		};
-	}, [range, live]);
+	}, [range, live, retryKey]);
 
 	const seriesOf = (pick: (p: SystemHistoryPoint) => number | null): SeriesPoint[] => {
 		if (!history) return [];
@@ -730,6 +749,10 @@ export function MonitoringPage() {
 				}
 			/>
 			<div className="ppm-page-body">
+				{loadError && (!sys || history === null) ? (
+					<ErrorState onRetry={retry} />
+				) : (
+					<>
 				{!sys || !host || !container ? (
 					<TilesSkeleton />
 				) : (
@@ -867,6 +890,8 @@ export function MonitoringPage() {
 						windowSec={rangeSec}
 					/>
 				</div>
+					</>
+				)}
 			</div>
 		</div>
 	);

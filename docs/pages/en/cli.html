@@ -1,5 +1,5 @@
 <h1>Complete CLI Guide — the <code>ppm</code> Command</h1>
-<p>The Pingora Proxy Manager command-line client is a single Rust binary named <code>ppm</code> that works against the same REST API as the panel. Hosts, certificates, users, settings, logs, and Cloudflare can be managed from the CLI; newer panel areas (DDoS status, GeoDNS, checklists, performance tests, Origin CA, load-balancer/geo editors) are panel/API-only for now, though host fields can ride in <code>--data</code> JSON, and its output is designed for both interactive use (a readable table) and scripting (<code>--json</code>).</p>
+<p>The Pingora Proxy Manager command-line client is a single Rust binary named <code>ppm</code> that works against the same REST API as the panel. Hosts, certificates, users, settings, logs, Cloudflare (including Origin CA), DDoS, GeoIP, checklists, performance tests, security checks, bot protection and cache operations can be managed from the CLI; GeoDNS and the load-balancer/geo-rule editors are panel/API-only for now, though host fields can ride in <code>--data</code> JSON, and its output is designed for both interactive use (a readable table) and scripting (<code>--json</code>).</p>
 
 <h2>Building and Installing</h2>
 <p>The CLI source lives in the repository's <code>cli/</code> directory and has no runtime dependencies; the output is a standalone binary:</p>
@@ -101,7 +101,7 @@ $ ppm panel-domain set panel.example.com</code></pre>
 <tr><td><code>get &lt;ID&gt;</code></td><td><code>GET /api/&lt;resource&gt;/&lt;id&gt;</code></td><td>The detail view of one record</td></tr>
 <tr><td><code>create</code></td><td><code>POST /api/&lt;resource&gt;</code></td><td>Create a new record</td></tr>
 <tr><td><code>update &lt;ID&gt;</code></td><td><code>PUT /api/&lt;resource&gt;/&lt;id&gt;</code></td><td>Edit; the complete document is saved</td></tr>
-<tr><td><code>delete &lt;ID&gt;</code></td><td><code>DELETE /api/&lt;resource&gt;/&lt;id&gt;</code></td><td>Delete a record</td></tr>
+<tr><td><code>delete &lt;ID&gt; [--yes]</code></td><td><code>DELETE /api/&lt;resource&gt;/&lt;id&gt;</code></td><td>Delete a record; asks for confirmation on a TTY, and scripts must pass <code>--yes</code></td></tr>
 <tr><td><code>toggle &lt;ID&gt;</code></td><td><code>POST /api/&lt;resource&gt;/&lt;id&gt;/toggle</code></td><td>Enable/disable — offered in the CLI for every resource except <code>access-lists</code></td></tr>
 </tbody>
 </table>
@@ -151,8 +151,8 @@ ppm users create --name "Ops" --email ops@example.com --password '...' --roles u
 <tr><td><code>ppm certificates validate &lt;ID&gt;</code></td><td>Inspect the stored certificate file: chain, validity period, and key match</td></tr>
 <tr><td><code>ppm certificates test-http &lt;ID&gt;</code></td><td>A plain HTTP probe of all of the certificate's domains and a reachability report</td></tr>
 <tr><td><code>ppm certificates acme &lt;ID&gt;</code></td><td>The latest ACME request and its queue status for that certificate</td></tr>
-<tr><td><code>ppm certificates download &lt;ID&gt; [--out FILE]</code></td><td>Download the certificate and private key (admin only, recorded in the audit log); without <code>--out</code> it is printed to standard output, and with <code>--out</code> the certificate is written to FILE and the key to <code>FILE.key</code></td></tr>
-<tr><td><code>ppm certificates delete &lt;ID&gt;</code></td><td>Delete a certificate; if the certificate is in use on a host, the server returns a 409 error</td></tr>
+<tr><td><code>ppm certificates download &lt;ID&gt; [--out FILE] [--force]</code></td><td>Download the certificate and private key (admin only, recorded in the audit log); without <code>--out</code> it is printed to standard output, and with <code>--out</code> the certificate is written to FILE and the key to <code>FILE.key</code> (mode <code>0600</code>); existing files are never overwritten without <code>--force</code></td></tr>
+<tr><td><code>ppm certificates delete &lt;ID&gt; [--yes]</code></td><td>Delete a certificate (confirmation on a TTY, <code>--yes</code> in scripts); if the certificate is in use on a host, the server returns a 409 error</td></tr>
 </tbody>
 </table>
 <pre><code>ppm certificates create --domain example.com --domain www.example.com --auto-renew
@@ -182,12 +182,12 @@ ppm audit-log list --limit 10</code></pre>
 <tbody>
 <tr><td><code>ppm cloudflare status</code></td><td>Connection status: whether it is connected, the masked token (only the last 4 characters), and the account email</td></tr>
 <tr><td><code>ppm cloudflare connect [--token T]</code></td><td>Connect an API token; the token is verified live with Cloudflare before it is stored, and an invalid token is rejected with the <code>invalid_token</code> error; without the flag, the token is prompted for</td></tr>
-<tr><td><code>ppm cloudflare disconnect</code></td><td>Remove the stored token and disconnect</td></tr>
+<tr><td><code>ppm cloudflare disconnect [--yes]</code></td><td>Remove the stored token and disconnect (confirmation on a TTY, <code>--yes</code> in scripts)</td></tr>
 <tr><td><code>ppm cloudflare zones</code></td><td>List the account's zones with status and plan</td></tr>
 <tr><td><code>ppm cloudflare dns list --zone Z</code></td><td>List the zone's DNS records</td></tr>
 <tr><td><code>ppm cloudflare dns create --zone Z --type T --name N --content C [--ttl S] [--proxied] [--priority N]</code></td><td>Create a record; allowed types: A, AAAA, CNAME, MX, TXT, SRV, CAA, NS, PTR; a TTL value of 1 means automatic</td></tr>
 <tr><td><code>ppm cloudflare dns update --zone Z &lt;RECORD_ID&gt; [same flags]</code></td><td>Edit a record; only the fields given are changed; <code>--no-proxied</code> to turn off Cloudflare proxying</td></tr>
-<tr><td><code>ppm cloudflare dns delete --zone Z &lt;RECORD_ID&gt;</code></td><td>Delete a record</td></tr>
+<tr><td><code>ppm cloudflare dns delete --zone Z &lt;RECORD_ID&gt; [--yes]</code></td><td>Delete a record (confirmation on a TTY, <code>--yes</code> in scripts)</td></tr>
 <tr><td><code>ppm cloudflare settings get --zone Z</code></td><td>Show selected zone settings (SSL/TLS, security, speed, and cache)</td></tr>
 <tr><td><code>ppm cloudflare settings set --zone Z &lt;KEY&gt; &lt;VALUE&gt;</code></td><td>Change one setting; a <code>true/false</code> value becomes a boolean, an integer becomes a number, and anything else becomes a string</td></tr>
 <tr><td><code>ppm cloudflare purge --zone Z (--all | --url U [--url U...])</code></td><td>Purge the zone cache: everything, or a list of URLs</td></tr>

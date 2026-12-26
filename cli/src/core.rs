@@ -13,13 +13,99 @@ use crate::Ctx;
 
 /// Read one line from stdin after printing `label` to stderr (used for
 /// password / 2FA prompts when the value was not passed as a flag).
-fn prompt(label: &str) -> Result<String> {
+/// On a TTY the terminal echo is disabled while typing, so passwords
+/// and one-time codes never appear on screen (or in terminal logs);
+/// piped stdin is read as-is for scripted use.
+pub(crate) fn prompt_secret(label: &str) -> Result<String> {
+    use std::io::Write;
     eprint!("{label}");
+    std::io::stderr().flush().ok();
+    #[cfg(unix)]
+    let echo_guard = EchoGuard::disable();
+    let mut line = String::new();
+    let read = std::io::stdin()
+        .read_line(&mut line)
+        .context("failed to read from stdin");
+    #[cfg(unix)]
+    drop(echo_guard);
+    // ECHONL already echoed the Enter newline on a TTY.
+    read?;
+    Ok(line.trim().to_string())
+}
+
+/// Restores the original terminal settings on drop (even on panic).
+#[cfg(unix)]
+struct EchoGuard(Option<libc::termios>);
+
+#[cfg(unix)]
+impl EchoGuard {
+    fn disable() -> Self {
+        use std::os::unix::io::AsRawFd;
+        let fd = std::io::stdin().as_raw_fd();
+        // SAFETY: tcgetattr/tcsetattr on stdin's fd with a valid
+        // termios buffer; failure (non-TTY) leaves echo untouched.
+        unsafe {
+            let mut orig: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut orig) != 0 {
+                return EchoGuard(None);
+            }
+            let mut noecho = orig;
+            noecho.c_lflag &= !libc::ECHO;
+            // Keep the newline visible so the cursor advances.
+            noecho.c_lflag |= libc::ECHONL;
+            if libc::tcsetattr(fd, libc::TCSANOW, &noecho) != 0 {
+                return EchoGuard(None);
+            }
+            EchoGuard(Some(orig))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        if let Some(orig) = self.0 {
+            use std::os::unix::io::AsRawFd;
+            let fd = std::io::stdin().as_raw_fd();
+            // SAFETY: restoring the termios captured in `disable`.
+            unsafe {
+                libc::tcsetattr(fd, libc::TCSANOW, &orig);
+            }
+        }
+    }
+}
+
+/// `--yes` flag shared by destructive commands.
+pub(crate) fn yes_arg() -> Arg {
+    Arg::new("yes")
+        .long("yes")
+        .action(clap::ArgAction::SetTrue)
+        .help("Skip the interactive confirmation prompt")
+}
+
+/// Gate a destructive CLI action: `--yes` proceeds; on a TTY the
+/// operator must type `y`/`yes`; non-TTY stdin without `--yes` is
+/// refused so scripts cannot delete by accident.
+pub(crate) fn confirm_destructive(what: &str, yes: bool) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(anyhow!(
+            "refusing to {what} without confirmation: stdin is not a TTY, pass --yes to proceed"
+        ));
+    }
+    eprint!("{what}? [y/N] ");
+    std::io::stderr().flush().ok();
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)
-        .context("failed to read from stdin")?;
-    Ok(line.trim().to_string())
+        .context("failed to read confirmation from stdin")?;
+    match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(()),
+        _ => Err(anyhow!("aborted")),
+    }
 }
 
 /// The URL a command should talk to: `--url` (global) wins, then the
@@ -70,7 +156,7 @@ fn setup(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
     let email = m.get_one::<String>("email").expect("required by clap");
     let password = match m.get_one::<String>("password") {
         Some(p) => p.clone(),
-        None => prompt("Admin password: ")?,
+        None => prompt_secret("Admin password: ")?,
     };
     let mut body = json!({ "name": name, "email": email, "password": password });
     if let Some(t) = m.get_one::<String>("setup-token") {
@@ -100,7 +186,7 @@ fn login(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
     let email = m.get_one::<String>("email").expect("required by clap");
     let password = match m.get_one::<String>("password") {
         Some(p) => p.clone(),
-        None => prompt("Password: ")?,
+        None => prompt_secret("Password: ")?,
     };
     let client = Client::new(url.clone(), None);
     let mut resp = client.post_no_auth(
@@ -112,7 +198,7 @@ fn login(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
             .as_str()
             .ok_or_else(|| anyhow!("server sent a 2FA challenge without a token"))?
             .to_string();
-        let code = prompt("2FA code: ")?;
+        let code = prompt_secret("2FA code: ")?;
         resp = client.post_no_auth(
             "/api/auth/login/2fa",
             json!({ "challenge": challenge, "code": code }),
@@ -141,7 +227,7 @@ fn login(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
 fn step_up(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
     let code = match m.get_one::<String>("code") {
         Some(c) => c.clone(),
-        None => prompt("2FA code: ")?,
+        None => prompt_secret("2FA code: ")?,
     };
     let v = ctx
         .client
@@ -398,7 +484,8 @@ fn panel_domain(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
             }
             Ok(())
         }
-        Some(("remove", _)) => {
+        Some(("remove", sm)) => {
+            confirm_destructive("Remove the panel domain", sm.get_flag("yes"))?;
             let v = ctx.client.delete("/api/panel-domain")?;
             if ctx.json {
                 out::print_json(&v);
@@ -470,8 +557,8 @@ fn profile(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
             _ => Err(anyhow!("usage: ppm profile 2fa status")),
         },
         Some(("password", _)) => {
-            let current = prompt("Current password: ")?;
-            let new = prompt("New password: ")?;
+            let current = prompt_secret("Current password: ")?;
+            let new = prompt_secret("New password: ")?;
             let v = ctx.client.put(
                 "/api/auth/password",
                 json!({ "current_password": current, "new_password": new }),
@@ -634,7 +721,11 @@ pub fn register(app: Command) -> Command {
                     .about("Set the panel domain")
                     .arg(Arg::new("domain").value_name("DOMAIN").required(true)),
             )
-            .subcommand(Command::new("remove").about("Remove the panel domain")),
+            .subcommand(
+                Command::new("remove")
+                    .about("Remove the panel domain")
+                    .arg(yes_arg()),
+            ),
     )
     .subcommand(
         Command::new("profile")

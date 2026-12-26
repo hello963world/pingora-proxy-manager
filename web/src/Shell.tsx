@@ -14,7 +14,7 @@ import {
 	IconWorld,
 } from "@tabler/icons-react";
 import { lazy, Suspense, useEffect, useState, type CSSProperties, type ReactNode } from "react";
-import { Link, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import {
 	Breadcrumb,
@@ -89,12 +89,22 @@ function NavItem({ to, icon, label }: { to: string; icon: ReactNode; label: stri
 	);
 }
 
-function Layout({ children }: { children: ReactNode }) {
+function Layout({
+	children,
+}: {
+	children: (ctx: { isAdmin: boolean; meKnown: boolean }) => ReactNode;
+}) {
 	const { lang } = useLocale();
 	const [me, setMe] = useState<User | null>(null);
+	const [meKnown, setMeKnown] = useState(false);
 	const [version, setVersion] = useState("");
 	useEffect(() => {
-		const loadMe = () => api.me().then(setMe).catch(() => {});
+		const loadMe = () =>
+			api
+				.me()
+				.then(setMe)
+				.catch(() => setMe(null))
+				.finally(() => setMeKnown(true));
 		loadMe();
 		// The profile page announces identity changes (name/email/2FA)
 		// so the sidebar user card stays current without a reload.
@@ -113,7 +123,7 @@ function Layout({ children }: { children: ReactNode }) {
 			<AppBackground />
 			<SidebarProvider style={{ "--sidebar-width": "15rem" } as CSSProperties}>
 				<Shell me={me} version={version} side={localeMeta(lang)?.dir === "rtl" ? "right" : "left"}>
-					{children}
+					{children({ isAdmin: me?.roles?.includes("admin") ?? false, meKnown })}
 				</Shell>
 			</SidebarProvider>
 			<StepUpModal />
@@ -155,7 +165,8 @@ function Shell({
 		setToken(null);
 		navigate("/login", { replace: true });
 	};
-	const groups: { label: string; items: { to: string; icon: ReactNode; label: string }[] }[] = [
+	const isAdmin = me?.roles?.includes("admin") ?? false;
+	const allGroups: { label: string; items: { to: string; icon: ReactNode; label: string }[] }[] = [
 		{
 			label: t("navOverview"),
 			items: [
@@ -211,6 +222,24 @@ function Shell({
 			],
 		},
 	];
+	/* Admin-only pages (their APIs 403 for user/viewer): hidden from
+	   nav/search/breadcrumb until admin is proven — unknown me counts
+	   as non-admin, so admin entries never flash. */
+	const ADMIN_ONLY = new Set([
+		"/monitoring",
+		"/users",
+		"/audit-log",
+		"/logs",
+		"/performance",
+		"/settings",
+		"/security",
+		"/checklists",
+		"/cloudflare",
+		"/assistant",
+	]);
+	const groups = allGroups
+		.map((g) => ({ ...g, items: g.items.filter((i) => isAdmin || !ADMIN_ONLY.has(i.to)) }))
+		.filter((g) => g.items.length > 0);
 	/* Flat page list for the global search palette — same NAV structure,
 	   single source, localized labels included. */
 	const searchPages = groups.flatMap((g) => g.items.map((i) => ({ to: i.to, label: i.label, icon: i.icon })));
@@ -333,33 +362,58 @@ function NotFoundPage() {
 }
 
 
+/** Admin-only route: spinner while the role is unknown (never render
+    the admin page), redirect home once known non-admin. */
+function AdminRoute({
+	isAdmin,
+	meKnown,
+	children,
+}: {
+	isAdmin: boolean;
+	meKnown: boolean;
+	children: ReactNode;
+}) {
+	if (!meKnown) return <PageSpinner />;
+	if (!isAdmin) return <Navigate to="/" replace />;
+	return <>{children}</>;
+}
+
 export default function PanelShell() {
 	return (
 		<Layout>
-			<Suspense fallback={<PageSpinner />}>
-				<Routes>
-					<Route path="/" element={<DashboardPage />} />
-					<Route path="/monitoring" element={<MonitoringPage />} />
-					<Route path="/hosts/proxy" element={<ProxyHostsPage />} />
-					<Route path="/hosts/redirection" element={<RedirectionHostsPage />} />
-					<Route path="/hosts/404" element={<DeadHostsPage />} />
-					<Route path="/hosts/streams" element={<StreamsPage />} />
-					<Route path="/certificates" element={<CertificatesPage />} />
-					<Route path="/access" element={<AccessListsPage />} />
-					<Route path="/users" element={<UsersPage />} />
-					<Route path="/audit-log" element={<AuditLogPage />} />
-					<Route path="/logs" element={<LogsPage />} />
-					<Route path="/settings" element={<SettingsPage />} />
-					<Route path="/security" element={<SecurityPage />} />
-					<Route path="/performance" element={<PerformancePage />} />
-					<Route path="/cloudflare" element={<CloudflarePage />} />
-					<Route path="/assistant" element={<AssistantPage />} />
-					<Route path="/geodns" element={<GeodnsPage />} />
-					<Route path="/checklists" element={<ChecklistsPage />} />
-					<Route path="/profile" element={<ProfilePage />} />
-					<Route path="*" element={<NotFoundPage />} />
-				</Routes>
-			</Suspense>
+			{({ isAdmin, meKnown }) => {
+				const admin = (page: ReactNode) => (
+					<AdminRoute isAdmin={isAdmin} meKnown={meKnown}>
+						{page}
+					</AdminRoute>
+				);
+				return (
+					<Suspense fallback={<PageSpinner />}>
+						<Routes>
+							<Route path="/" element={<DashboardPage />} />
+							<Route path="/monitoring" element={admin(<MonitoringPage />)} />
+							<Route path="/hosts/proxy" element={<ProxyHostsPage />} />
+							<Route path="/hosts/redirection" element={<RedirectionHostsPage />} />
+							<Route path="/hosts/404" element={<DeadHostsPage />} />
+							<Route path="/hosts/streams" element={<StreamsPage />} />
+							<Route path="/certificates" element={<CertificatesPage />} />
+							<Route path="/access" element={<AccessListsPage />} />
+							<Route path="/users" element={admin(<UsersPage />)} />
+							<Route path="/audit-log" element={admin(<AuditLogPage />)} />
+							<Route path="/logs" element={admin(<LogsPage />)} />
+							<Route path="/settings" element={admin(<SettingsPage />)} />
+							<Route path="/security" element={admin(<SecurityPage />)} />
+							<Route path="/performance" element={admin(<PerformancePage />)} />
+							<Route path="/cloudflare" element={admin(<CloudflarePage />)} />
+							<Route path="/assistant" element={admin(<AssistantPage />)} />
+							<Route path="/geodns" element={<GeodnsPage />} />
+							<Route path="/checklists" element={admin(<ChecklistsPage />)} />
+							<Route path="/profile" element={<ProfilePage />} />
+							<Route path="*" element={<NotFoundPage />} />
+						</Routes>
+					</Suspense>
+				);
+			}}
 		</Layout>
 	);
 }

@@ -6,10 +6,9 @@
 //! the CLI never talks to api.cloudflare.com directly.
 
 use crate::{Ctx, output};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, Command};
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
 
 const STATUS_PATH: &str = "/api/cloudflare/status";
 const TOKEN_PATH: &str = "/api/cloudflare/token";
@@ -87,7 +86,8 @@ pub fn register(app: Command) -> Command {
             Command::new("delete")
                 .about("Delete a DNS record")
                 .arg(zone_arg())
-                .arg(Arg::new("id").value_name("RECORD_ID").required(true)),
+                .arg(Arg::new("id").value_name("RECORD_ID").required(true))
+                .arg(crate::core::yes_arg()),
         );
 
     let settings = Command::new("settings")
@@ -183,7 +183,8 @@ pub fn register(app: Command) -> Command {
         .subcommand(
             Command::new("revoke")
                 .about("Revoke an Origin CA certificate")
-                .arg(Arg::new("id").value_name("CERT_ID").required(true)),
+                .arg(Arg::new("id").value_name("CERT_ID").required(true))
+                .arg(crate::core::yes_arg()),
         );
 
     app.subcommand(
@@ -202,7 +203,11 @@ pub fn register(app: Command) -> Command {
                             .help("API token (prompted for when omitted)"),
                     ),
             )
-            .subcommand(Command::new("disconnect").about("Remove the stored Cloudflare API token"))
+            .subcommand(
+                Command::new("disconnect")
+                    .about("Remove the stored Cloudflare API token")
+                    .arg(crate::core::yes_arg()),
+            )
             .subcommand(Command::new("zones").about("List zones on the connected account"))
             .subcommand(dns)
             .subcommand(settings)
@@ -233,15 +238,23 @@ pub fn register(app: Command) -> Command {
 /* ================= helpers ================= */
 
 fn zone(m: &clap::ArgMatches) -> Result<String> {
-    if let Some(z) = m.get_one::<String>("zone") {
-        return Ok(z.clone());
-    }
-    if let Ok(z) = std::env::var("PPM_CF_ZONE") {
-        if !z.trim().is_empty() {
-            return Ok(z);
+    let raw = if let Some(z) = m.get_one::<String>("zone") {
+        z.clone()
+    } else if let Ok(z) = std::env::var("PPM_CF_ZONE") {
+        if z.trim().is_empty() {
+            bail!("--zone is required (or set PPM_CF_ZONE)");
         }
-    }
-    bail!("--zone is required (or set PPM_CF_ZONE)")
+        z
+    } else {
+        bail!("--zone is required (or set PPM_CF_ZONE)");
+    };
+    crate::client::cf_segment("zone id", &raw)
+}
+
+/// Validate/encode a positional Cloudflare id (record / certificate)
+/// or setting key before it is spliced into an API path.
+fn segment(kind: &str, raw: &str) -> Result<String> {
+    crate::client::cf_segment(kind, raw)
 }
 
 fn field(v: &Value, key: &str) -> String {
@@ -322,14 +335,8 @@ fn parse_setting_value(raw: &str) -> Value {
 }
 
 fn prompt_token() -> Result<String> {
-    eprint!("Cloudflare API token: ");
-    std::io::stderr().flush().ok();
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .context("failed to read the token from stdin")?;
-    let token = line.trim().to_string();
+    // No-echo on a TTY: the token must not appear on screen.
+    let token = crate::core::prompt_secret("Cloudflare API token: ")?;
     if token.is_empty() {
         bail!("no token given");
     }
@@ -361,7 +368,11 @@ fn run(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
             let v = client.get(STATUS_PATH)?;
             render_status(ctx, &v)
         }
-        Some(("disconnect", _)) => {
+        Some(("disconnect", sm)) => {
+            crate::core::confirm_destructive(
+                "Disconnect Cloudflare (remove the stored API token)",
+                sm.get_flag("yes"),
+            )?;
             let v = client.delete(TOKEN_PATH)?;
             if ctx.json {
                 output::print_json(&v);
@@ -462,14 +473,18 @@ fn run_dns(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
         }
         Some(("update", sm)) => {
             let zid = zone(sm)?;
-            let id = sm.get_one::<String>("id").expect("required by clap");
+            let id = segment("record id", sm.get_one::<String>("id").expect("required by clap"))?;
             let body = record_body(sm, true)?;
             let v = client.put(&format!("{ZONES_PATH}/{zid}/dns/{id}"), body)?;
             render_record(ctx, &v)
         }
         Some(("delete", sm)) => {
             let zid = zone(sm)?;
-            let id = sm.get_one::<String>("id").expect("required by clap");
+            let id = segment("record id", sm.get_one::<String>("id").expect("required by clap"))?;
+            crate::core::confirm_destructive(
+                &format!("Delete DNS record {id}"),
+                sm.get_flag("yes"),
+            )?;
             let v = client.delete(&format!("{ZONES_PATH}/{zid}/dns/{id}"))?;
             if ctx.json {
                 output::print_json(&v);
@@ -502,7 +517,7 @@ fn run_settings(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
         }
         Some(("set", sm)) => {
             let zid = zone(sm)?;
-            let key = sm.get_one::<String>("key").expect("required by clap");
+            let key = segment("setting key", sm.get_one::<String>("key").expect("required by clap"))?;
             let raw = sm.get_one::<String>("value").expect("required by clap");
             let value = parse_setting_value(raw);
             let v = client.patch(
@@ -638,7 +653,11 @@ fn run_origin_certs(ctx: &Ctx, m: &clap::ArgMatches) -> Result<()> {
             Ok(())
         }
         Some(("revoke", sm)) => {
-            let id = sm.get_one::<String>("id").expect("required by clap");
+            let id = segment("certificate id", sm.get_one::<String>("id").expect("required by clap"))?;
+            crate::core::confirm_destructive(
+                &format!("Revoke Origin CA certificate {id}"),
+                sm.get_flag("yes"),
+            )?;
             let v = client.delete(&format!("/api/cloudflare/origin-certificates/{id}"))?;
             if ctx.json {
                 output::print_json(&v);

@@ -17,9 +17,8 @@
 //! (`ClientBuilder::resolve`) so DNS cannot rebind between the check
 //! and the connect. A proxy-host target is the operator's own
 //! configured public name, so its first hop is not guard-checked;
-//! redirect hops to a *different* host always are (unless the opt-in
-//! is on). Same-host redirects (the common http -> https upgrade)
-//! stay within the already-trusted target.
+//! redirect hops to a different host, port or scheme always are
+//! (unless the opt-in is on) and are re-pinned.
 //!
 //! `POST /api/cache/clear` (admin-only) drops the panel's real
 //! in-memory data caches: the Cloudflare zones list, the
@@ -208,6 +207,22 @@ async fn guard_url(
     Ok(Some((host, addrs[0])))
 }
 
+/// A redirect hop needs a fresh SSRF guard + pin when it leaves
+/// the initial host OR changes port or scheme: same-host
+/// `http://host/` -> `http://host:2375/` (or :81 admin, or an
+/// https downgrade/upgrade to a different service) is a new
+/// target, not the trusted one. Reusing the old client would also
+/// reuse its pin (old port) or resolve unpinned.
+fn redirect_needs_reguard(
+    current: &reqwest::Url,
+    next: &reqwest::Url,
+    initial_host: &str,
+) -> bool {
+    next.host_str().unwrap_or("") != initial_host
+        || next.port_or_known_default() != current.port_or_known_default()
+        || next.scheme() != current.scheme()
+}
+
 fn build_client(
     pin: Option<(String, SocketAddr)>,
     concurrency: usize,
@@ -262,9 +277,9 @@ async fn measure_once(
             {
                 if let Ok(next) = url.join(location) {
                     hops += 1;
-                    let next_host = next.host_str().unwrap_or("").to_string();
-                    if next_host != initial_host {
-                        // New origin: same SSRF rules as a fresh target.
+                    if redirect_needs_reguard(&url, &next, &initial_host) {
+                        // New origin/port/scheme: same SSRF rules
+                        // as a fresh target, re-pinned.
                         match guard_url(&next, allow_private).await {
                             Ok(pin) => match build_client(pin, 1) {
                                 Ok(c) => client = c,
@@ -274,18 +289,6 @@ async fn measure_once(
                                     )
                                 }
                             },
-                            Err(_) => {
-                                return Sample::failed(
-                                    started.elapsed().as_secs_f64() * 1000.0,
-                                )
-                            }
-                        }
-                    } else if next.port_or_known_default() != url.port_or_known_default() {
-                        // Same host, different port: the shared client's
-                        // pinned address carries the old port, so use a
-                        // fresh unpinned client for this hop.
-                        match build_client(None, 1) {
-                            Ok(c) => client = c,
                             Err(_) => {
                                 return Sample::failed(
                                     started.elapsed().as_secs_f64() * 1000.0,
@@ -588,6 +591,20 @@ mod tests {
         // A public IP literal passes with no pin needed.
         let url = reqwest::Url::parse("http://93.184.216.34/").unwrap();
         assert!(guard_url(&url, false).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn redirect_reguard_on_host_port_scheme_change() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        let cur = u("http://example.com/a");
+        assert!(!redirect_needs_reguard(&cur, &u("http://example.com/b"), "example.com"));
+        assert!(redirect_needs_reguard(&cur, &u("http://other.com/b"), "example.com"));
+        assert!(redirect_needs_reguard(&cur, &u("http://example.com:2375/"), "example.com"));
+        assert!(redirect_needs_reguard(&cur, &u("http://example.com:81/"), "example.com"));
+        assert!(redirect_needs_reguard(&cur, &u("https://example.com/"), "example.com"));
+        let cur443 = u("https://example.com/a");
+        assert!(redirect_needs_reguard(&cur443, &u("http://example.com/"), "example.com"));
+        assert!(!redirect_needs_reguard(&cur443, &u("https://example.com:443/b"), "example.com"));
     }
 
     #[test]

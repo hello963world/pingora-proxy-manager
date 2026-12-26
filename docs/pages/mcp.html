@@ -2,11 +2,15 @@
 <p>باینری <code>ppm</code> یک سرور <a href="https://modelcontextprotocol.io">Model Context Protocol</a> داخلی دارد که امکانات پنل — وضعیت، منابع، کلودفلر و عملیات — را به‌صورت «تول» در اختیار کلاینت‌های MCP (مدل‌های زبانی و ابزارهای سازگار) می‌گذارد. سرور روی <code>stdio</code> کار می‌کند، به همان API پنل وصل می‌شود و از همان کانفیگ CLI استفاده می‌کند — بدون پورت شبکهٔ اضافه و بدون سرویس جدا.</p>
 
 <h2>اجرا</h2>
-<pre><code>ppm mcp</code></pre>
+<pre><code>ppm mcp              # مجموعهٔ کامل تول‌ها
+ppm mcp --read-only  # فقط تول‌های خواندنی</code></pre>
 <ul>
 <li>ورودی/خروجی استاندارد، حامل پیام‌هاست؛ پیام‌ها JSON-RPC با قالب یک پیام در هر خط (newline-delimited) هستند.</li>
 <li>خط شروع (<code>ppm MCP server listening on stdio</code>) روی <code>stderr</code> چاپ می‌شود تا جریان <code>stdout</code> خالص بماند.</li>
 <li>آدرس پنل و توکن دقیقاً مثل CLI حل می‌شوند: <code>PPM_URL</code>/<code>PPM_TOKEN</code>، فایل کانفیگ <code>~/.config/ppm/config.json</code> و مقدار پیش‌فرض <code>http://127.0.0.1:81</code>.</li>
+<li>بدون توکن، سرور شروع نمی‌شود؛ مگر اینکه اپراتور ساخت اولین ادمین را با <code>PPM_MCP_ALLOW_SETUP=1</code> صریحاً مجاز کرده باشد (در آن صورت با هشدار شروع می‌شود). تول <code>ppm_setup</code> بدون این متغیر پنهان و رد می‌شود و توکن نشست آن در نتیجه redact می‌شود.</li>
+<li>همهٔ تول‌ها annotation دارند (<code>readOnlyHint</code>/<code>destructiveHint</code>). تول‌های مخرب — حذف‌ها، دانلود کلید خصوصی، اتصال/قطع/پاک‌سازی کش کلودفلر و ساخت/ابطال Origin CA، ساخت/ویرایش/فعال‌سازی/حذف کاربر، <code>ppm_settings_set</code>، <code>ppm_panel_domain_remove</code>، <code>ppm_cache_clear</code>، <code>ppm_ddos_unban</code>، <code>ppm_checklists_apply</code> و <code>ppm_setup</code> — آرگومان صریح <code>"confirm": true</code> می‌خواهند.</li>
+<li><code>ppm mcp --read-only</code> فقط تول‌های خواندنی را فهرست و مجاز می‌کند.</li>
 </ul>
 <div class="callout"><p>سرور MCP خودش لاگین نمی‌کند؛ پیش از اجرا یا با <code>ppm login</code> توکن را در کانفیگ ذخیره کنید یا <code>PPM_TOKEN</code> را در محیط کلاینت ست کنید. تول‌ها با سطح دسترسی همان توکن اجرا می‌شوند — برای اتصال مدل‌ها یک کاربر جدا بسازید و از توکن آن استفاده کنید، نه از توکن ادمین اصلی.</p></div>
 
@@ -34,7 +38,7 @@
 <tr><td><code>initialize</code></td><td>پاسخ شامل <code>protocolVersion</code>، <code>capabilities</code> و <code>serverInfo</code> است</td></tr>
 <tr><td><code>notifications/*</code></td><td>نوتیفیکیشن‌ها (از جمله <code>notifications/initialized</code>) بدون پاسخ پردازش می‌شوند</td></tr>
 <tr><td><code>ping</code></td><td>پاسخ خالی <code>{}</code></td></tr>
-<tr><td><code>tools/list</code></td><td>فهرست کامل تول‌ها با <code>inputSchema</code> هر کدام؛ برای گرفتن این فهرست توکن لازم نیست</td></tr>
+<tr><td><code>tools/list</code></td><td>فهرست تول‌ها با <code>inputSchema</code> و <code>annotations</code> هر کدام (در حالت read-only فقط تول‌های خواندنی؛ <code>ppm_setup</code> فقط با <code>PPM_MCP_ALLOW_SETUP=1</code>)</td></tr>
 <tr><td><code>tools/call</code></td><td>نتیجه در <code>result.content</code> به‌صورت یک آیتم متنی (<code>type: "text"</code>) برمی‌گردد؛ پاسخ موفق API به‌صورت JSON در همان متن است</td></tr>
 <tr><td>خطای تول</td><td>خطای اجرا (از جمله خطای API، نرسیدن به سرور و نام تول ناشناخته) به‌صورت <code>result</code> با <code>isError: true</code> و متن خطا برمی‌گردد، نه خطای ترابرد JSON-RPC</td></tr>
 <tr><td>متد ناشناخته</td><td>خطای JSON-RPC با کد <code>-32601</code> (method not found)</td></tr>
@@ -222,7 +226,7 @@
 <tr><td><code>ppm_setup</code></td><td>ساخت اولین ادمین روی پنل تازه؛ پس از ساخت هر کاربر رد می‌شود</td></tr>
 </tbody>
 </table>
-<div class="callout"><p>تول‌های حذف و تغییر، بدون تأیید تعاملی اجرا می‌شوند و همهٔ ۹۴ تول با هر توکن معتبری در دسترس‌اند. اگر سرور MCP را به یک مدل وصل می‌کنید، برای آن یک کاربر جدا با توکن جدا بسازید و توکن ادمین اصلی را در کانفیگ کلاینت نگذارید.</p></div>
+<div class="callout"><p>تول‌های مخرب آرگومان صریح <code>"confirm": true</code> می‌خواهند و annotation ‏<code>destructiveHint</code> دارند، اما این یک حفاظ است نه مرز دسترسی: هر کلاینتی که بتواند تول را صدا بزند، <code>confirm</code> را هم می‌تواند بفرستد. وقتی مدل فقط باید مشاهده کند از <code>ppm mcp --read-only</code> استفاده کنید، برای MCP یک کاربر جدا با توکن جدا بسازید و توکن ادمین اصلی را در کانفیگ کلاینت نگذارید.</p></div>
 
 <h2>Step-Up و خلأهای پوشش</h2>
 <p>ابزارهایی که عملیات حساس انجام می‌دهند همان گیت تأیید OTP سمت سرور پنل را رعایت می‌کنند: وقتی حساب احراز هویت دومرحله‌ای دارد و step-up نشده است، ابزار خطایی برمی‌گرداند که به اپراتور می‌گوید اول <code dir="ltr">ppm step-up</code> را در ترمینال اجرا کند. نکتهٔ پوشش: ۹۴ ابزار وضعیت هسته، منابع، کلودفلر (از جمله Origin CA)، DDoS، GeoIP، چک‌لیست‌ها، تست عملکرد، عملیات امنیت و بات، پاک‌سازی کش، فرادادهٔ ارائه‌دهنده‌ها و گفتگوهای هوش مصنوعی، وضعیت پروفایل و ساخت اولین ادمین را پوشش می‌دهند. فیلدهای توزیع بار و قواعد جغرافیایی از طریق تول‌های ساخت/ویرایش هاست پراکسی ویرایش می‌شوند. عملیات خارج از این فهرست در پنل، دستیار یا REST API در دسترس‌اند.</p>

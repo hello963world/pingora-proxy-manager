@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
-import { api, ApiError, getToken } from "./api/client";
+import { api, ApiError, getToken, safeReturnTo } from "./api/client";
 import { FullPageSpinner } from "./components/header-controls";
 import { LoginPage, SetupPage } from "./pages/Auth";
 
@@ -62,9 +62,12 @@ export default function App() {
 	const location = useLocation();
 	if (gate === "checking") return <FullPageSpinner />;
 	if (gate === "setup" && location.pathname !== "/setup") return <Navigate to="/setup" replace />;
-	if (gate === "login" && location.pathname !== "/login") return <Navigate to="/login" replace />;
+	if (gate === "login" && location.pathname !== "/login") {
+		const here = safeReturnTo(`${location.pathname}${location.search}${location.hash}`);
+		return <Navigate to={`/login${here ? `?next=${encodeURIComponent(here)}` : ""}`} replace />;
+	}
 	if ((gate === "ready" || gate === "setup") && location.pathname === "/login" && getToken())
-		return <Navigate to="/" replace />;
+		return <Navigate to={safeReturnTo(new URLSearchParams(location.search).get("next")) ?? "/"} replace />;
 
 	if (location.pathname === "/setup" || location.pathname === "/login") {
 		return (

@@ -20,9 +20,15 @@ test server never builds):
 | 18081 | 81 | Admin UI + API (localhost on the server) |
 
 ```bash
-./tests/integration.sh
-BASE=13.62.45.102 ./tests/integration.sh
+ADMIN_PASSWORD='...' ./tests/integration.sh
+# With a setup-token-gated fresh instance:
+ADMIN_PASSWORD='...' PPM_SETUP_TOKEN='...' ./tests/integration.sh
 ```
+
+`ADMIN_PASSWORD` is required from the environment — the script has no
+default password. Run it where the admin port is reachable on
+localhost (on the test server itself, or through an SSH tunnel); do
+not publish the admin port publicly for the suite.
 
 ### Scenarios (13)
 
@@ -43,7 +49,9 @@ BASE=13.62.45.102 ./tests/integration.sh
     certificate itself, renew is 409, download returns the PEM
 12. Access-log endpoints: global log, per-host log (both shapes), 404
     for an unknown host id, 400 for an invalid `source`
-13. Cleanup deletes everything the script created
+13. Cleanup deletes everything the script created and restores
+    `allow_private_upstreams` to its pre-suite value (also via an EXIT
+    trap when the suite aborts)
 
 ### Configuration (env)
 
@@ -53,7 +61,9 @@ BASE=13.62.45.102 ./tests/integration.sh
 | `HTTP_PORT` / `HTTPS_PORT` / `ADMIN_PORT` | `18080` / `18443` / `18081` | Published test ports |
 | `ADMIN_BASE` | `http://$BASE:$ADMIN_PORT` | Full admin base URL override |
 | `TEST_HOST` / `DENY_HOST` | `ppm-test.local` / `ppm-deny.local` | Virtual hosts created by the script |
-| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | throwaway test values | First-admin credentials for a fresh instance |
+| `ADMIN_EMAIL` | `admin@ppm-test.local` | First-admin email for a fresh instance |
+| `ADMIN_PASSWORD` | — (required) | First-admin password; must be set in the environment, no default |
+| `PPM_SETUP_TOKEN` | — | Setup token, when the instance was deployed with one |
 | `UPSTREAM_HOST` / `UPSTREAM_PORT` | `127.0.0.1` / `81` | Proxy target, addressed container-internally (defaults to the admin service itself) |
 | `*_PATH` (`HEALTH_PATH`, `PROXY_HOSTS_PATH`, `CERTIFICATES_PATH`, `LOGS_PATH`, ...) | `/api/...` | API route overrides, one per resource; defaults match the verified contract below |
 
@@ -108,9 +118,10 @@ The script's defaults were reconciled line-by-line with the backend on
 5. **Frontend build output**: `npm run build` in `web/` emits static files
    into `web/dist`, which the image serves from `/app/frontend`
    (`PPM_WEB_DIR`).
-6. **Volume ownership**: the runtime image runs as uid 10001; the host
-   directories `./data` and `./letsencrypt` must be writable by that uid
-   (see the header of `docker-compose.yml` for the fallback).
+6. **Volume ownership**: the runtime image runs as uid 10001 with
+   `/app` root-owned read-only; state lives in the named `ppm-data`
+   volume mounted at `/data` (Docker seeds it with the image
+   directory's ownership, so no host directory preparation is needed).
 
 ## Not covered here
 

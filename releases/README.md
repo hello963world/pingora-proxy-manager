@@ -1,8 +1,9 @@
 # Prebuilt Docker images — v0.1.0
 
 Two architectures: **linux/amd64** and **linux/arm64** (Raspberry Pi 4/5,
-ARM servers). Easiest path: the one-command installer downloads and
-verifies these for you:
+ARM servers). Note: the one-command installer does NOT use these
+tarballs — it clones the repository and builds the current source
+(0.1.1) itself:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hello963world/pingora-proxy-manager/main/install.sh | sh

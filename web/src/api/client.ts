@@ -75,6 +75,39 @@ function requestStepUp(): Promise<boolean> {
 	return stepUpPromise;
 }
 
+/** Only same-origin absolute paths may be a post-login return target. */
+export function safeReturnTo(raw: string | null | undefined): string | null {
+	if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) return null;
+	const path = raw.split(/[?#]/)[0];
+	if (path === "/login" || path === "/setup") return null;
+	return raw;
+}
+
+const RETURN_KEY = "ppm_return_to";
+let redirectingToLogin = false;
+
+/** Read + clear the stored post-login return target, if any. */
+export function consumeReturnTo(): string | null {
+	try {
+		const raw = sessionStorage.getItem(RETURN_KEY);
+		sessionStorage.removeItem(RETURN_KEY);
+		return safeReturnTo(raw);
+	} catch {
+		return null;
+	}
+}
+
+/* A hung connection must not spin forever: 60s default, longer for the
+   known slow operations (AI chat, ACME issuance, perf test, GeoIP
+   download, checklist apply). */
+function timeoutFor(path: string): number {
+	return /^\/(ai\/chat|perf\/test|geoip\/update|checklists\/[^/]+\/apply|proxy-hosts\/\d+\/ssl|certificates\/\d+\/(renew|validate|test-http))/.test(
+		path,
+	)
+		? 180_000
+		: 60_000;
+}
+
 async function requestOnce<T>(path: string, options: RequestInit = {}): Promise<T> {
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
@@ -82,11 +115,13 @@ async function requestOnce<T>(path: string, options: RequestInit = {}): Promise<
 	};
 	const token = getToken();
 	if (token) headers.Authorization = `Bearer ${token}`;
+	const timeoutSignal = AbortSignal.timeout(timeoutFor(path));
+	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 	let res: Response;
 	try {
-		res = await fetch(`${PPM_BASE}/api${path}`, { ...options, headers });
+		res = await fetch(`${PPM_BASE}/api${path}`, { ...options, headers, signal });
 	} catch {
-		throw new ApiError(0, "network");
+		throw new ApiError(0, timeoutSignal.aborted && !options.signal?.aborted ? "timeout" : "network");
 	}
 	const text = await res.text();
 	let data: unknown = null;
@@ -106,7 +141,21 @@ async function requestOnce<T>(path: string, options: RequestInit = {}): Promise<
 			`HTTP ${res.status}`;
 		if (res.status === 401 && !path.startsWith("/auth/login")) {
 			setToken(null);
-			if (location.pathname !== `${PPM_BASE}/login`) location.assign(`${PPM_BASE}/login`);
+			if (location.pathname !== `${PPM_BASE}/login` && !redirectingToLogin) {
+				redirectingToLogin = true;
+				/* Preserve where the user was (minus the secret-path
+				   prefix) so login can return there instead of "/". */
+				const here = safeReturnTo(
+					`${location.pathname.slice(PPM_BASE.length) || "/"}${location.search}${location.hash}`,
+				);
+				try {
+					if (here) sessionStorage.setItem(RETURN_KEY, here);
+					else sessionStorage.removeItem(RETURN_KEY);
+				} catch {
+					/* storage unavailable: ?next= below still carries it */
+				}
+				location.assign(`${PPM_BASE}/login${here ? `?next=${encodeURIComponent(here)}` : ""}`);
+			}
 		}
 		throw new ApiError(res.status, msg, data);
 	}
@@ -463,10 +512,10 @@ export const api = {
 		return r;
 	},
 	setup2fa: () => request<TwoFactorSetup>("/auth/2fa/setup", { method: "POST" }),
-	enable2fa: async (code: string) => {
+	enable2fa: async (code: string, currentPassword: string) => {
 		const r = await request<{ recovery_codes: string[]; token?: string }>("/auth/2fa/enable", {
 			method: "POST",
-			body: JSON.stringify({ code }),
+			body: JSON.stringify({ code, current_password: currentPassword }),
 		});
 		if (r?.token) setToken(r.token);
 		return r;

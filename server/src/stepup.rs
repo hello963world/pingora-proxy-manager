@@ -62,8 +62,14 @@ impl StepUpState {
 }
 
 /// Current session-token version for a user (0 when never revoked).
+/// A corrupt/unreadable settings document fails closed with
+/// `i64::MAX`: treating it as {} would reset every version to 0 and
+/// resurrect tokens that revocation had killed.
 pub fn session_version(store: &Store, user_id: i64) -> i64 {
-    let doc = store.settings_get().unwrap_or_else(|_| json!({}));
+    let doc = match store.settings_get() {
+        Ok(doc) => doc,
+        Err(_) => return i64::MAX,
+    };
     doc.get(SESSION_VERSIONS_KEY)
         .and_then(|v| v.get(user_id.to_string()))
         .and_then(|v| v.as_i64())

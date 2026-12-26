@@ -26,10 +26,7 @@ pub fn domain_name(raw: &str) -> VResult {
         if label.starts_with('-') || label.ends_with('-') {
             return Err(err("domain: label starts/ends with hyphen"));
         }
-        if !label
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Err(err("domain: invalid characters"));
         }
     }
@@ -40,8 +37,79 @@ pub fn domain_names(names: &[String]) -> VResult {
     if names.is_empty() {
         return Err(err("domain_names: at least one required"));
     }
+    if names.len() > 100 {
+        return Err(err("domain_names: at most 100"));
+    }
     for n in names {
         domain_name(n)?;
+    }
+    Ok(())
+}
+
+/// Canonical form of a domain name for storage/comparison: trimmed,
+/// lowercased, one trailing root dot stripped. Callers must still run
+/// `domain_name` on the result (normalization is not validation).
+pub fn normalize_domain(raw: &str) -> String {
+    let name = raw.trim().to_ascii_lowercase();
+    name.strip_suffix('.').unwrap_or(&name).to_string()
+}
+
+pub fn normalize_domains(names: &[String]) -> Vec<String> {
+    names.iter().map(|n| normalize_domain(n)).collect()
+}
+
+/// Canonical form of a forward host: trimmed; IP literals in their
+/// standard text form, DNS names lowercased with the root dot stripped.
+pub fn normalize_forward_host(raw: &str) -> String {
+    let host = raw.trim();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return normalize_mapped(ip).to_string();
+    }
+    normalize_domain(host)
+}
+
+/// A URL path that will be placed on an upstream request line
+/// (location prefix, health-check path): must start with `/`, be
+/// bounded, and carry no whitespace/control characters — a CR/LF here
+/// would be request smuggling against the upstream.
+pub fn http_path(raw: &str) -> VResult {
+    if raw.is_empty() || raw.len() > 2048 {
+        return Err(err("path: empty or too long"));
+    }
+    if !raw.starts_with('/') {
+        return Err(err("path: must start with /"));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(err("path: control/whitespace/backslash not allowed"));
+    }
+    Ok(())
+}
+
+/// A human display name (user, access list, provider): required after
+/// trimming, bounded, no control characters (log/terminal injection).
+pub fn display_name(raw: &str) -> VResult {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err(err("name: required, at most 120 characters"));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(err("name: control characters not allowed"));
+    }
+    Ok(())
+}
+
+/// A basic-auth username: required after trimming, bounded, no
+/// control characters or colon (the `user:pass` separator).
+pub fn username(raw: &str) -> VResult {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(err("username: required, at most 64 characters"));
+    }
+    if name.chars().any(|c| c.is_control() || c == ':') {
+        return Err(err("username: control characters/colon not allowed"));
     }
     Ok(())
 }
@@ -215,9 +283,7 @@ pub fn ip_or_cidr(raw: &str) -> VResult {
         Some((a, p)) => (a, Some(p)),
         None => (s, None),
     };
-    let ip: IpAddr = addr
-        .parse()
-        .map_err(|_| err("address: not a valid IP"))?;
+    let ip: IpAddr = addr.parse().map_err(|_| err("address: not a valid IP"))?;
     if let Some(p) = prefix {
         let bits: u32 = p.parse().map_err(|_| err("cidr: bad prefix"))?;
         let max = match ip {
@@ -288,12 +354,19 @@ fn ip_matches_raw(net: IpAddr, prefix: Option<u32>, ip: IpAddr) -> bool {
 pub fn email(raw: &str) -> VResult {
     let e = raw.trim();
     let parts: Vec<&str> = e.split('@').collect();
-    if parts.len() != 2 || parts[0].is_empty() || !parts[1].contains('.') || e.len() > 254 {
+    if parts.len() != 2 || parts[0].is_empty() || parts[0].len() > 64 || e.len() > 254 {
         return Err(err("email: invalid"));
     }
-    if e.chars().any(|c| c.is_whitespace()) {
-        return Err(err("email: whitespace"));
+    if e.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(err("email: whitespace/control"));
     }
+    let local = parts[0];
+    if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return Err(err("email: invalid local part"));
+    }
+    // The domain half must be a real DNS name (labels, hyphens, dots),
+    // not just "contains a dot" — `a@.com` / `a@b..com` are refused.
+    domain_name(parts[1]).map_err(|_| err("email: invalid domain"))?;
     Ok(())
 }
 
@@ -311,9 +384,7 @@ pub fn password(raw: &str) -> VResult {
     let mut chars = raw.chars();
     if let Some(first) = chars.next() {
         if chars.all(|c| c == first) {
-            return Err(err(
-                "password: must not be a single repeated character",
-            ));
+            return Err(err("password: must not be a single repeated character"));
         }
     }
     Ok(())
@@ -549,9 +620,46 @@ mod tests {
         assert!(password(&"é".repeat(36)).is_err()); // 72 bytes, repeated
         assert!(password(&format!("{}x", "é".repeat(35))).is_ok()); // 71 bytes
         assert!(password(&format!("{}x", "é".repeat(36))).is_err()); // 73 bytes
-        // Error messages name the rule.
+                                                                     // Error messages name the rule.
         assert!(password("123456789").unwrap_err().contains("10"));
         assert!(password(&"x".repeat(73)).unwrap_err().contains("72"));
+    }
+
+    #[test]
+    fn normalization_and_caps() {
+        assert_eq!(normalize_domain("  App.Example.COM. "), "app.example.com");
+        assert_eq!(normalize_domain("*.Example.com"), "*.example.com");
+        assert_eq!(
+            normalize_forward_host(" Backend.Example.COM. "),
+            "backend.example.com"
+        );
+        assert_eq!(normalize_forward_host("::ffff:127.0.0.1"), "127.0.0.1");
+        assert!(http_path("/api/v1").is_ok());
+        assert!(http_path("/ok?x=1").is_ok());
+        for bad in ["api", "", "/a\r\nInjected: 1", "/a b", "/a\\b", "/\u{7f}"] {
+            assert!(http_path(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(display_name("  Alice  ").is_ok());
+        assert!(display_name("").is_err());
+        assert!(display_name(&"x".repeat(121)).is_err());
+        assert!(display_name("a\nb").is_err());
+        assert!(username("bob").is_ok());
+        assert!(username("").is_err());
+        assert!(username(&"x".repeat(65)).is_err());
+        assert!(username("a:b").is_err());
+        assert!(email("a@example.com").is_ok());
+        for bad in [
+            "a@.com",
+            "a@b..com",
+            ".a@example.com",
+            "a.@example.com",
+            "a..b@example.com",
+            "a b@example.com",
+            "a@example",
+        ] {
+            assert!(email(bad).is_err(), "{bad} must be refused");
+        }
+        assert!(email(&format!("{}@example.com", "x".repeat(65))).is_err());
     }
 
     #[test]

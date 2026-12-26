@@ -25,8 +25,12 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow!("missing or invalid required string argument: {key}"))
 }
 
-fn zone_id(args: &Value) -> Result<&str> {
-    req_str(args, "zone_id")
+fn zone_id(args: &Value) -> Result<String> {
+    crate::client::cf_segment("zone_id", req_str(args, "zone_id")?)
+}
+
+fn segment(args: &Value, key: &str) -> Result<String> {
+    crate::client::cf_segment(key, req_str(args, key)?)
 }
 
 /// Copy the listed optional fields from `args` into a request body,
@@ -152,7 +156,11 @@ fn status(client: &Client, _args: &Value) -> Result<Value> {
 fn connect(client: &Client, args: &Value) -> Result<Value> {
     let token = req_str(args, "token")?;
     client.put(TOKEN_PATH, json!({ "token": token }))?;
-    client.get(STATUS_PATH)
+    let mut status = client.get(STATUS_PATH)?;
+    // The submitted token must never be echoed back to the MCP client;
+    // only the masked form (token_masked) may appear.
+    crate::mcp::redact_secrets(&mut status);
+    Ok(status)
 }
 
 fn disconnect(client: &Client, _args: &Value) -> Result<Value> {
@@ -180,7 +188,7 @@ fn dns_create(client: &Client, args: &Value) -> Result<Value> {
 
 fn dns_update(client: &Client, args: &Value) -> Result<Value> {
     let zid = zone_id(args)?;
-    let rid = req_str(args, "record_id")?;
+    let rid = segment(args, "record_id")?;
     let mut body = serde_json::Map::new();
     let copied = copy_optional(
         args,
@@ -198,7 +206,7 @@ fn dns_update(client: &Client, args: &Value) -> Result<Value> {
 
 fn dns_delete(client: &Client, args: &Value) -> Result<Value> {
     let zid = zone_id(args)?;
-    let rid = req_str(args, "record_id")?;
+    let rid = segment(args, "record_id")?;
     client.delete(&format!("{ZONES_PATH}/{zid}/dns/{rid}"))
 }
 
@@ -209,7 +217,7 @@ fn settings_get(client: &Client, args: &Value) -> Result<Value> {
 
 fn settings_set(client: &Client, args: &Value) -> Result<Value> {
     let zid = zone_id(args)?;
-    let key = req_str(args, "key")?;
+    let key = segment(args, "key")?;
     let value = args
         .get("value")
         .filter(|v| !v.is_null())
@@ -281,7 +289,7 @@ fn origin_certs_create(client: &Client, args: &Value) -> Result<Value> {
 }
 
 fn origin_certs_revoke(client: &Client, args: &Value) -> Result<Value> {
-    let id = req_str(args, "certificate_id")?;
+    let id = segment(args, "certificate_id")?;
     client.delete(&format!("/api/cloudflare/origin-certificates/{id}"))
 }
 

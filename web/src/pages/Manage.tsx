@@ -214,16 +214,16 @@ export function UsersPage() {
 	const wrapped = useMemo<Resource<User>>(() => {
 		const out = (b: Partial<User>) => {
 			const o = { ...(b as Record<string, unknown>) };
-			if (typeof o.roles === "string") o.roles = [o.roles];
+			/* Roles stay a full array end to end — never truncated to
+			   the first entry (a user may hold several roles). */
+			o.roles = Array.isArray(o.roles) ? [...new Set(o.roles.map(String))] : o.roles ? [String(o.roles)] : ["user"];
 			if (!o.password) delete o.password;
 			return o as Partial<User>;
 		};
-		const into = (u: User) => ({ ...u, roles: (u.roles?.[0] ?? "user") as unknown as string[] });
 		return {
 			...userRes,
-			list: async () => (await userRes.list()).map(into),
-			create: async (b) => into(await userRes.create(out(b))),
-			update: async (id, b) => into(await userRes.update(id, out(b))),
+			create: async (b) => userRes.create(out(b)),
+			update: async (id, b) => userRes.update(id, out(b)),
 		};
 	}, []);
 	const fields: FieldDef[] = [
@@ -233,12 +233,13 @@ export function UsersPage() {
 		{
 			key: "roles",
 			label: "roles",
-			type: "select",
+			type: "multiselect",
+			required: true,
 			options: [
-				{ value: "admin", label: "admin" },
-				{ value: "user", label: "user" },
+				{ value: "admin", label: t("roleAdmin") },
+				{ value: "user", label: t("user") },
+				{ value: "viewer", label: t("roleViewer") },
 			],
-			half: true,
 		},
 	];
 	const rolePill = (role: string) => {
@@ -278,7 +279,7 @@ export function UsersPage() {
 			columns={columns}
 			fields={fields}
 			searchText={(r) => `${r.name} ${r.email}`}
-			defaults={{ name: "", email: "", roles: "user" as unknown as string[], password: "", enabled: true }}
+			defaults={{ name: "", email: "", roles: ["user"], password: "", enabled: true }}
 		/>
 	);
 }

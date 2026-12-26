@@ -101,6 +101,7 @@ export interface SelectOption {
 }
 
 export function SelectField({
+	id,
 	value,
 	onChange,
 	options,
@@ -114,6 +115,7 @@ export function SelectField({
 	ariaLabel?: string;
 	className?: string;
 	invalid?: boolean;
+	id?: string;
 }) {
 	return (
 		<SelectRoot
@@ -121,7 +123,7 @@ export function SelectField({
 			items={options.map((o) => ({ label: o.label, value: o.value }))}
 			onValueChange={(v) => onChange(String(v ?? ""))}
 		>
-			<SelectTrigger aria-label={ariaLabel} aria-invalid={invalid || undefined} className={className}>
+			<SelectTrigger id={id} aria-label={ariaLabel} aria-invalid={invalid || undefined} className={className}>
 				<SelectValue />
 			</SelectTrigger>
 			<SelectPopup>
@@ -138,6 +140,7 @@ export function SelectField({
 /* ---------- Switch ---------- */
 
 export function Switch({
+	id,
 	checked,
 	onChange,
 	label,
@@ -149,9 +152,11 @@ export function Switch({
 	label?: ReactNode;
 	ariaLabel?: string;
 	disabled?: boolean;
+	id?: string;
 }) {
 	const sw = (
 		<CossSwitch
+			id={id}
 			checked={checked}
 			onCheckedChange={(c) => onChange(c)}
 			disabled={disabled}
@@ -170,6 +175,7 @@ export function Switch({
 /* ---------- Checkbox ---------- */
 
 export function Checkbox({
+	id,
 	checked,
 	onChange,
 	label,
@@ -179,9 +185,11 @@ export function Checkbox({
 	onChange: (checked: boolean) => void;
 	label?: ReactNode;
 	ariaLabel?: string;
+	id?: string;
 }) {
 	const box = (
 		<CossCheckbox
+			id={id}
 			checked={checked}
 			onCheckedChange={(c) => onChange(c === true)}
 			aria-label={ariaLabel ?? (typeof label === "string" ? label : undefined)}
@@ -276,6 +284,7 @@ export function ConfirmDialog({
 	confirmLabel,
 	cancelLabel,
 	icon,
+	busy,
 }: {
 	open: boolean;
 	onCancel: () => void;
@@ -285,12 +294,13 @@ export function ConfirmDialog({
 	confirmLabel: string;
 	cancelLabel: string;
 	icon?: ReactNode;
+	busy?: boolean;
 }) {
 	return (
 		<AlertDialog
 			open={open}
 			onOpenChange={(next) => {
-				if (!next) onCancel();
+				if (!next && !busy) onCancel();
 			}}
 		>
 			<AlertDialogPopup>
@@ -302,8 +312,8 @@ export function ConfirmDialog({
 					<AlertDialogDescription>{body}</AlertDialogDescription>
 				</AlertDialogHeader>
 				<AlertDialogFooter>
-					<AlertDialogClose render={<Button />}>{cancelLabel}</AlertDialogClose>
-					<Button variant="danger" onClick={onConfirm}>
+					<AlertDialogClose render={<Button disabled={busy} />}>{cancelLabel}</AlertDialogClose>
+					<Button variant="danger" loading={busy} disabled={busy} onClick={onConfirm}>
 						{confirmLabel}
 					</Button>
 				</AlertDialogFooter>

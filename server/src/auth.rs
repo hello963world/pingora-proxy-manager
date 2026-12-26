@@ -24,11 +24,60 @@ pub struct Claims {
     pub ver: i64,
 }
 
+/// Bounds concurrent bcrypt work process-wide. Cost-12 bcrypt is
+/// deliberately ~250ms of CPU; without a cap, a login/setup flood (or
+/// one access-list update hashing dozens of items) saturates every
+/// core and starves the data plane. Excess callers queue on a condvar
+/// instead of spawning unbounded CPU work. The cap tracks cores,
+/// clamped so small containers still make progress and large hosts do
+/// not run dozens of hashes at once.
+struct BcryptGate {
+    state: std::sync::Mutex<usize>,
+    freed: std::sync::Condvar,
+    max: usize,
+}
+
+fn bcrypt_gate() -> &'static BcryptGate {
+    static GATE: std::sync::OnceLock<BcryptGate> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        BcryptGate {
+            state: std::sync::Mutex::new(0),
+            freed: std::sync::Condvar::new(),
+            max: cores.clamp(2, 8),
+        }
+    })
+}
+
+struct BcryptPermit;
+impl Drop for BcryptPermit {
+    fn drop(&mut self) {
+        let gate = bcrypt_gate();
+        let mut running = gate.state.lock().unwrap();
+        *running = running.saturating_sub(1);
+        gate.freed.notify_one();
+    }
+}
+
+fn bcrypt_permit() -> BcryptPermit {
+    let gate = bcrypt_gate();
+    let mut running = gate.state.lock().unwrap();
+    while *running >= gate.max {
+        running = gate.freed.wait(running).unwrap();
+    }
+    *running += 1;
+    BcryptPermit
+}
+
 pub fn hash_password(plain: &str) -> Result<String, String> {
+    let _permit = bcrypt_permit();
     bcrypt::hash(plain, BCRYPT_COST).map_err(|e| e.to_string())
 }
 
 pub fn verify_password(plain: &str, hash: &str) -> bool {
+    let _permit = bcrypt_permit();
     bcrypt::verify(plain, hash).unwrap_or(false)
 }
 
@@ -44,6 +93,7 @@ pub const DUMMY_PASSWORD_HASH: &str =
 
 /// Burn one full bcrypt verification; result is always discarded.
 pub fn verify_dummy_password(plain: &str) {
+    let _permit = bcrypt_permit();
     let _ = bcrypt::verify(plain, DUMMY_PASSWORD_HASH);
 }
 
@@ -99,23 +149,35 @@ pub struct ChallengeClaims {
     /// so pre-fix challenges still parse (they expire in 5 minutes).
     #[serde(default)]
     pub jti: String,
+    /// Session-token version at issue time. Password/role/2FA changes
+    /// bump the version (revoke_sessions), which also invalidates any
+    /// outstanding challenge minted before the change. Defaulted so
+    /// pre-fix challenges still parse; they are judged against the
+    /// current version (0 only when nothing was ever revoked).
+    #[serde(default)]
+    pub ver: i64,
 }
 
-fn random_hex(n: usize) -> String {
+/// Random hex from the OS CSPRNG. Failure is an error, never a
+/// predictable all-zero fallback: a zero jti would be guessable and
+/// shared by every challenge minted during the outage.
+fn random_hex(n: usize) -> Result<String, String> {
     use std::io::Read;
     let mut buf = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    let mut f = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("random source unavailable: {e}"))?;
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("random source unavailable: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub fn issue_challenge(secret: &str, user_id: i64) -> Result<String, String> {
+pub fn issue_challenge(secret: &str, user_id: i64, version: i64) -> Result<String, String> {
     let claims = ChallengeClaims {
         sub: user_id,
         purpose: CHALLENGE_PURPOSE.to_string(),
         exp: now_unix() + CHALLENGE_TTL_SECS,
-        jti: random_hex(16),
+        jti: random_hex(16)?,
+        ver: version,
     };
     let key = EncodingKey::from_secret(secret.as_bytes()).map_err(|e| e.to_string())?;
     encode(&Header::default(), &claims, &key).map_err(|e| e.to_string())
@@ -155,16 +217,23 @@ mod tests {
     fn dummy_hash_actually_burns_bcrypt() {
         // Must parse and verify (Ok(false)), not error out instantly:
         // an invalid lookalike hash reopens the M1 timing leak.
-        assert!(matches!(bcrypt::verify("anything", DUMMY_PASSWORD_HASH), Ok(false)));
+        assert!(matches!(
+            bcrypt::verify("anything", DUMMY_PASSWORD_HASH),
+            Ok(false)
+        ));
         assert!(DUMMY_PASSWORD_HASH.starts_with("$2b$12$"));
     }
 
     #[test]
     fn challenge_roundtrip_and_separation() {
         let secret = "test-secret-36-bytes-0123456789abcdef";
-        let ch = issue_challenge(secret, 7).unwrap();
+        let ch = issue_challenge(secret, 7, 3).unwrap();
         let claims = verify_challenge(secret, &ch).unwrap();
         assert_eq!(claims.sub, 7);
+        assert_eq!(claims.ver, 3, "challenge bound to session version");
+        assert_eq!(claims.jti.len(), 32);
+        assert!(claims.jti.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(claims.jti, "0".repeat(32));
         assert_eq!(claims.purpose, CHALLENGE_PURPOSE);
         // A challenge is not a session token and vice versa.
         assert!(verify_token(secret, &ch).is_err());

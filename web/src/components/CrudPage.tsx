@@ -1,6 +1,7 @@
 import { IconEdit, IconPlus, IconPower, IconSearch, IconTrash } from "@tabler/icons-react";
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Frame, FrameFooter, FramePanel } from "@/components/ui/frame";
 import {
 	Pagination,
@@ -11,7 +12,7 @@ import {
 } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { ApiError, type Resource } from "../api/client";
+import { api, ApiError, type Resource } from "../api/client";
 import { useLocale, type Dict } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
 import { EntityForm, type FieldDef } from "./Form";
@@ -74,6 +75,45 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 	const [editing, setEditing] = useState<T | null>(null);
 	const [creating, setCreating] = useState(false);
 	const [deleting, setDeleting] = useState<T | null>(null);
+	const [busyIds, setBusyIds] = useState<ReadonlySet<number>>(new Set());
+	const [deleteBusy, setDeleteBusy] = useState(false);
+	/* Mutations are admin-only server-side; unknown role counts as
+	   non-admin so no admin controls flash before /auth/me resolves. */
+	const [isAdmin, setIsAdmin] = useState(false);
+	const [adminKnown, setAdminKnown] = useState(false);
+	const [searchParams, setSearchParams] = useSearchParams();
+	const editParam = searchParams.get("edit");
+	const handledEditRef = useRef<string | null>(null);
+
+	useEffect(() => {
+		let alive = true;
+		api
+			.me()
+			.then((me) => {
+				if (alive) setIsAdmin(me.roles?.includes("admin") ?? false);
+			})
+			.catch(() => {
+				if (alive) setIsAdmin(false);
+			})
+			.finally(() => {
+				if (alive) setAdminKnown(true);
+			});
+		return () => {
+			alive = false;
+		};
+	}, []);
+
+	const clearEditParam = useCallback(() => {
+		setSearchParams(
+			(prev) => {
+				if (!prev.has("edit")) return prev;
+				const next = new URLSearchParams(prev);
+				next.delete("edit");
+				return next;
+			},
+			{ replace: true },
+		);
+	}, [setSearchParams]);
 
 	const load = useCallback(async () => {
 		setState("loading");
@@ -88,6 +128,21 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 	useEffect(() => {
 		load();
 	}, [load]);
+
+	/* ?edit=<id> deep link (e.g. from GeoDNS): open that row's editor
+	   once rows and role are known; unknown/non-admin or a missing row
+	   just drops the parameter. */
+	useEffect(() => {
+		if (!editParam) {
+			handledEditRef.current = null;
+			return;
+		}
+		if (state !== "ready" || !adminKnown || handledEditRef.current === editParam) return;
+		handledEditRef.current = editParam;
+		const row = isAdmin ? rows.find((r) => r.id === Number(editParam)) : undefined;
+		if (row) setEditing(row);
+		else clearEditParam();
+	}, [editParam, state, adminKnown, isAdmin, rows, clearEditParam]);
 
 	const filtered = useMemo(() => {
 		if (!query.trim() || !searchText) return rows;
@@ -111,6 +166,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 			await res.update(editing.id, values as Partial<T>);
 			toast.push("success", t("saved"));
 			setEditing(null);
+			clearEditParam();
 		} else {
 			await res.create(values as Partial<T>);
 			toast.push("success", t("created"));
@@ -120,12 +176,20 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 	};
 
 	const doToggle = async (row: T) => {
+		if (busyIds.has(row.id)) return;
+		setBusyIds((prev) => new Set(prev).add(row.id));
 		try {
 			await res.toggle(row.id);
 			toast.push("success", t("saved"));
 			await load();
 		} catch (e) {
 			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+		} finally {
+			setBusyIds((prev) => {
+				const next = new Set(prev);
+				next.delete(row.id);
+				return next;
+			});
 		}
 	};
 
@@ -138,12 +202,15 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 	};
 
 	const doDelete = async () => {
-		if (!deleting) return;
+		if (!deleting || deleteBusy) return;
+		setDeleteBusy(true);
 		try {
 			await res.remove(deleting.id);
 			toast.push("success", t("deleted"));
 		} catch (e) {
 			toast.push("error", e instanceof ApiError ? e.message : t("serverError"));
+		} finally {
+			setDeleteBusy(false);
 		}
 		setDeleting(null);
 		await load();
@@ -170,9 +237,11 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 				description={description ? t(description) : undefined}
 				icon={icon}
 				actions={
-					<Button variant="primary" onClick={() => setCreating(true)}>
-						<IconPlus size={18} /> {t("create")}
-					</Button>
+					isAdmin ? (
+						<Button variant="primary" onClick={() => setCreating(true)}>
+							<IconPlus size={18} /> {t("create")}
+						</Button>
+					) : undefined
 				}
 			/>
 			<div className="ppm-page-body">
@@ -254,12 +323,14 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 											))}
 											<TableCell>
 												<div className="ppm-row-actions flex items-center gap-1">
-													{extraActions?.(row, load)}
-													{canToggle && (
+													{isAdmin && extraActions?.(row, load)}
+													{isAdmin && canToggle && (
 														<Button
 															variant="ghost"
 															iconOnly
 															title={t("enabled")}
+															disabled={busyIds.has(row.id)}
+															aria-busy={busyIds.has(row.id) || undefined}
 															onClick={() => doToggle(row)}
 														>
 															<IconPower
@@ -272,22 +343,28 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 															/>
 														</Button>
 													)}
-													<Button
-														variant="ghost"
-														iconOnly
-														title={t("edit")}
-														onClick={() => setEditing(row)}
-													>
-														<IconEdit size={18} />
-													</Button>
-													<Button
-														variant="ghost-danger"
-														iconOnly
-														title={t("delete")}
-														onClick={() => setDeleting(row)}
-													>
-														<IconTrash size={18} />
-													</Button>
+													{isAdmin && (
+														<>
+															<Button
+																variant="ghost"
+																iconOnly
+																title={t("edit")}
+																disabled={busyIds.has(row.id)}
+																onClick={() => setEditing(row)}
+															>
+																<IconEdit size={18} />
+															</Button>
+															<Button
+																variant="ghost-danger"
+																iconOnly
+																title={t("delete")}
+																disabled={busyIds.has(row.id)}
+																onClick={() => setDeleting(row)}
+															>
+																<IconTrash size={18} />
+															</Button>
+														</>
+													)}
 												</div>
 											</TableCell>
 										</TableRow>
@@ -295,7 +372,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 								</TableBody>
 							</Table>
 							<FrameFooter className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
-								<span className="text-[13px] text-muted-foreground tabular-nums">{rows.length}</span>
+								<span className="text-[13px] text-muted-foreground tabular-nums">{filtered.length}</span>
 								{totalPages > 1 && (
 									<Pagination className="mx-0 w-auto justify-end">
 										<PaginationContent>
@@ -303,6 +380,8 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 												<PaginationLink
 													href="#"
 													aria-label={t("previousPage")}
+													aria-disabled={page <= 1 || undefined}
+													tabIndex={page <= 1 ? -1 : undefined}
 													onClick={goTo(page - 1)}
 													className={page <= 1 ? "pointer-events-none opacity-50" : undefined}
 												>
@@ -333,6 +412,8 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 												<PaginationLink
 													href="#"
 													aria-label={t("nextPage")}
+													aria-disabled={page >= totalPages || undefined}
+													tabIndex={page >= totalPages ? -1 : undefined}
 													onClick={goTo(page + 1)}
 													className={
 														page >= totalPages ? "pointer-events-none opacity-50" : undefined
@@ -359,11 +440,14 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 					onClose={() => {
 						setCreating(false);
 						setEditing(null);
+						clearEditParam();
 					}}
 					onSubmit={submit}
 				/>
 			)}
-			{deleting && <ConfirmDelete name={rowLabel(deleting)} onCancel={() => setDeleting(null)} onConfirm={doDelete} />}
+			{deleting && (
+				<ConfirmDelete name={rowLabel(deleting)} busy={deleteBusy} onCancel={() => setDeleting(null)} onConfirm={doDelete} />
+			)}
 		</div>
 	);
 }

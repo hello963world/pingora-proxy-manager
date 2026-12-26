@@ -20,7 +20,7 @@
 use crate::api::{
     allow_private_upstreams, apply_certificate_write, bad, err, not_found, parse_roles,
     plan_certificate_write, prepare, reconcile_pending_after_host_edit, require_admin,
-    sanitize_for_output, ApiResult, AppState, AuthUser,
+    sanitize_for_output, validate_entity_refs, ApiResult, AppState, AuthUser,
 };
 use crate::auth::{hash_password, now_unix};
 use crate::store::{AiConversationRow, AiMessageRow, AiProviderRow, Kind};
@@ -113,7 +113,8 @@ fn provider_json(p: &AiProviderRow) -> Value {
         "id": p.id,
         "name": p.name,
         "kind": p.kind,
-        "base_url": p.base_url,
+        // Never echo credentials embedded in a legacy stored URL.
+        "base_url": sanitize_base_url(&p.base_url),
         "model": p.model,
         "has_key": !p.api_key.is_empty(),
         "api_key_masked": if p.api_key.is_empty() { Value::Null } else { json!(mask_key(&p.api_key)) },
@@ -123,25 +124,140 @@ fn provider_json(p: &AiProviderRow) -> Value {
     })
 }
 
+/// Parse and normalize a provider base URL, SSRF-guarded.
+///
+/// The API key is sent to whatever origin this URL names, so the URL
+/// is held to the same standard as a proxy upstream: full parse (no
+/// prefix-string checks), http/https only, no userinfo (credentials
+/// in the URL would leak through logs/echoes and confuse origin
+/// checks), no query/fragment, no whitespace/control/backslash, and
+/// the host must not be loopback/private/link-local/metadata — as a
+/// literal or via DNS resolution — unless the operator enabled
+/// `allow_private_upstreams` (the same opt-in as proxy upstreams, for
+/// a local Ollama/LM Studio). Returns the normalized URL (lowercase
+/// scheme/host, default port dropped, no trailing slash).
+fn parse_provider_base_url(raw: &str, allow_private: bool) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 2048 {
+        return Err("base_url: empty or too long".to_string());
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err("base_url: whitespace/control/backslash not allowed".to_string());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| "base_url: invalid URL".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("base_url: only http/https".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("base_url: userinfo (user:pass@) is not allowed".to_string());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("base_url: query/fragment not allowed".to_string());
+    }
+    let host = bare_host(&url).ok_or_else(|| "base_url: host is required".to_string())?;
+    let host = host.as_str();
+    // Non-IP hosts must be real DNS names; a bare intranet label
+    // ("ollama") is only meaningful under the private opt-in.
+    if host.parse::<std::net::IpAddr>().is_err() {
+        if host.contains('.') {
+            validate::domain_name(host).map_err(|_| "base_url: invalid host".to_string())?;
+        } else if !allow_private {
+            return Err("base_url: single-label host requires allow_private_upstreams".to_string());
+        }
+    }
+    // Same SSRF guard as forward targets: literal check plus DNS
+    // resolution (any blocked answer refuses the name). Re-checked
+    // again at call time in resolve_provider/providers_test_h, so
+    // flipping allow_private_upstreams off also stops stored
+    // private providers from being used.
+    if let Some(e) = validate::forward_target_error(host, allow_private) {
+        return Err(e.replace("forward_host", "base_url host"));
+    }
+    let mut out = format!("{}://{}", url.scheme(), host_for_url(host));
+    if let Some(port) = url.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    let path = url.path().trim_end_matches('/');
+    out.push_str(path);
+    Ok(out)
+}
+
+/// Bare host from a parsed URL: `Url::host_str` keeps IPv6 brackets
+/// ("[::1]"), which must be stripped before IP parsing/SSRF checks —
+/// otherwise "[::1]" fails IP parse, fails DNS, and slips through.
+fn bare_host(url: &reqwest::Url) -> Option<String> {
+    let host = url.host_str()?;
+    Some(
+        host.strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host)
+            .to_string(),
+    )
+}
+
+fn host_for_url(host: &str) -> String {
+    // Url::host_str strips IPv6 brackets; put them back.
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_ascii_lowercase()
+    }
+}
+
+/// Origin (scheme://host[:port]) of a base URL, for the
+/// key-must-not-follow-a-changed-origin rule. Unparseable = None,
+/// which never equals a parsed origin.
+fn provider_origin(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = bare_host(&url)?;
+    let mut out = format!("{}://{}", url.scheme(), host_for_url(&host));
+    if let Some(port) = url.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    Some(out)
+}
+
+/// Display form of a stored base URL with any userinfo/query/fragment
+/// stripped (legacy rows could carry them; new writes reject them).
+fn sanitize_base_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(url) => {
+            let Some(host) = bare_host(&url) else {
+                return String::new();
+            };
+            let mut out = format!("{}://{}", url.scheme(), host_for_url(&host));
+            if let Some(port) = url.port() {
+                out.push_str(&format!(":{port}"));
+            }
+            out.push_str(url.path().trim_end_matches('/'));
+            out
+        }
+        Err(_) => String::new(),
+    }
+}
+
 fn validate_provider_fields(
     name: &str,
     kind: &str,
     base_url: &str,
     model: &str,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    if name.trim().is_empty() {
-        return Err(bad("provider name is required"));
-    }
+    allow_private: bool,
+) -> Result<String, (StatusCode, Json<Value>)> {
+    validate::display_name(name)
+        .map_err(|_| bad("provider name: required, at most 120 characters"))?;
     if !["openai", "anthropic"].contains(&kind) {
         return Err(bad("kind must be openai or anthropic"));
     }
-    if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
-        return Err(bad("base_url must start with http:// or https://"));
+    if model.trim().is_empty()
+        || model.chars().count() > 200
+        || model.chars().any(|c| c.is_control())
+    {
+        return Err(bad("model: required, at most 200 characters"));
     }
-    if model.trim().is_empty() {
-        return Err(bad("model is required"));
-    }
-    Ok(())
+    parse_provider_base_url(base_url, allow_private).map_err(|e| bad(&e))
 }
 
 pub async fn providers_list_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
@@ -171,7 +287,16 @@ pub async fn providers_create_h(
         .to_string();
     let model = body["model"].as_str().unwrap_or("").trim().to_string();
     let api_key = body["api_key"].as_str().unwrap_or("").trim().to_string();
-    validate_provider_fields(&name, &kind, &base_url, &model)?;
+    if api_key.chars().count() > 512 {
+        return Err(bad("api_key: too long"));
+    }
+    let base_url = validate_provider_fields(
+        &name,
+        &kind,
+        &base_url,
+        &model,
+        allow_private_upstreams(&st),
+    )?;
     let id = st
         .store
         .ai_provider_insert(
@@ -228,6 +353,7 @@ pub async fn providers_update_h(
         .ai_provider_get(id)
         .map_err(|e| bad(&e))?
         .ok_or_else(not_found)?;
+    let old_origin = provider_origin(&row.base_url);
     if let Some(v) = body["name"].as_str() {
         row.name = v.trim().to_string();
     }
@@ -243,6 +369,9 @@ pub async fn providers_update_h(
     let mut key_just_set = false;
     if let Some(v) = body["api_key"].as_str() {
         let v = v.trim();
+        if v.chars().count() > 512 {
+            return Err(bad("api_key: too long"));
+        }
         if !v.is_empty() {
             row.api_key = v.to_string();
             key_just_set = true;
@@ -257,7 +386,23 @@ pub async fn providers_update_h(
     if let Some(v) = body["is_default"].as_bool() {
         row.is_default = v;
     }
-    validate_provider_fields(&row.name, &row.kind, &row.base_url, &row.model)?;
+    row.base_url = validate_provider_fields(
+        &row.name,
+        &row.kind,
+        &row.base_url,
+        &row.model,
+        allow_private_upstreams(&st),
+    )?;
+    // The stored key was entrusted to the old origin. If the origin
+    // changed and no fresh key was supplied in this request, the key
+    // must not silently follow to the new origin (a settings edit
+    // could otherwise exfiltrate it to an attacker endpoint): clear
+    // it and disable the provider until a key is re-entered.
+    if provider_origin(&row.base_url) != old_origin && !key_just_set {
+        row.api_key = String::new();
+        row.enabled = false;
+        row.is_default = false;
+    }
     st.store.ai_provider_update(&row).map_err(|e| bad(&e))?;
     maybe_make_default(&st, id, row.enabled && !row.api_key.is_empty())?;
     st.store.audit(auth.id, "ai_provider_update", "ai", id);
@@ -300,6 +445,10 @@ fn http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
+            // Never follow redirects: a 3xx could bounce the request
+            // (with the API key header) to a private/metadata address
+            // or a different origin than the one validated.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client builds with rustls")
     })
@@ -338,6 +487,11 @@ pub async fn providers_test_h(
             "ok": false,
             "detail": "no api key configured for this provider",
         })));
+    }
+    // Re-validate the stored URL at call time (legacy rows, or
+    // allow_private_upstreams turned off since it was stored).
+    if let Err(e) = parse_provider_base_url(&row.base_url, allow_private_upstreams(&st)) {
+        return Ok(Json(json!({ "ok": false, "detail": e })));
     }
     let base = base_trimmed(&row);
     let (url, req) = if row.kind == "anthropic" {
@@ -399,26 +553,50 @@ fn conversation_json(c: &AiConversationRow) -> Value {
     })
 }
 
+/// Is this argument key secret-bearing? Keys are normalized
+/// (lowercased, non-alphanumerics stripped) before matching, so
+/// `new_password`, `New-Password`, `currentPassword`, `apiKey`,
+/// `cf-api-token` etc. are all caught — the previous exact-match list
+/// missed every compound/camelCase spelling a model might emit.
+fn key_is_secret(key: &str) -> bool {
+    let norm: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    const NEEDLES: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "apikey",
+        "privatekey",
+        "certpem",
+        "keypem",
+        "credential",
+        "authorization",
+        "recoverycode",
+        "totp",
+        "otpcode",
+        "setupcode",
+        "ipwhitelist",
+        "ddoswhitelist",
+        "panelsecretpath",
+    ];
+    NEEDLES.iter().any(|n| norm.contains(n))
+}
+
 /// Redact secret-bearing argument values before they leave the server
 /// (pending-action args are shown in the chat UI for confirmation).
+/// Recursive through objects/arrays at any depth, and through
+/// JSON-encoded strings (a model may nest args as a stringified
+/// object). PEM bodies are redacted wherever they appear.
 fn redact_args(v: &Value) -> Value {
-    const SECRET_KEYS: &[&str] = &[
-        "password",
-        "cert_pem",
-        "key_pem",
-        "api_key",
-        "token",
-        "secret",
-        "cf_api_token",
-        "panel_secret_path",
-        "ip_whitelist",
-        "ddos_whitelist",
-    ];
     match v {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, val) in map {
-                if SECRET_KEYS.contains(&k.as_str()) {
+                if key_is_secret(k) {
                     out.insert(k.clone(), json!("********"));
                 } else {
                     out.insert(k.clone(), redact_args(val));
@@ -427,12 +605,24 @@ fn redact_args(v: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.iter().map(redact_args).collect()),
+        Value::String(text) => {
+            if text.contains("-----BEGIN") {
+                return json!("********");
+            }
+            let trimmed = text.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('[')) && trimmed.len() > 2 {
+                if let Ok(inner) = serde_json::from_str::<Value>(trimmed) {
+                    if inner.is_object() || inner.is_array() {
+                        return json!(redact_args(&inner).to_string());
+                    }
+                }
+            }
+            v.clone()
+        }
         other => other.clone(),
     }
 }
 
-/// Pending (unresolved) write actions recorded on one message, in the
-/// wire shape the chat UI confirms against.
 fn pending_of_message(m: &AiMessageRow) -> Vec<Value> {
     let Some(meta) = &m.meta else {
         return Vec::new();
@@ -863,7 +1053,7 @@ pub fn tools() -> Vec<ToolDef> {
         "Set one panel setting key. Requires user confirmation. The Cloudflare token cannot be set this way.".into(),
         obj_schema(
             json!({
-                "key": { "type": "string", "description": "Setting key, e.g. allow_private_upstreams, session_timeout_minutes, request_log_retention_days" },
+                "key": { "type": "string", "description": "Setting key from the writable allowlist, e.g. session_timeout_minutes, request_log_retention_days, acme_email, default_host, force_ssl_admin" },
                 "value": { "description": "New JSON value for the key" },
             }),
             &["key", "value"],
@@ -1261,6 +1451,7 @@ fn arg_data(args: &Value) -> Result<Value, String> {
 fn entity_create(st: &AppState, auth_id: i64, kind: Kind, body: Value) -> Result<Value, String> {
     let allow_private = allow_private_upstreams(st);
     let mut doc = prepare(kind, body.clone(), None, allow_private)?;
+    validate_entity_refs(st, kind, &doc)?;
     // Same certificate side-effect planning as REST: LE validates
     // the ACME contact and queues issuance; custom validates the
     // PEM pair. A refusal creates nothing.
@@ -1333,6 +1524,7 @@ fn entity_update(
         merged["id"] = json!(id);
         let allow_private = allow_private_upstreams(st);
         let mut doc = prepare(kind, merged.clone(), Some(&existing), allow_private)?;
+        validate_entity_refs(st, kind, &doc)?;
         if kind == Kind::ProxyHosts {
             reconcile_pending_after_host_edit(st, &mut doc);
         }
@@ -1452,17 +1644,36 @@ fn entity_toggle(st: &AppState, auth_id: i64, kind: Kind, id: i64) -> Result<Val
     }
 }
 
+fn enabled_admin_count_ai(st: &AppState) -> Result<usize, String> {
+    Ok(st
+        .store
+        .list_users()?
+        .iter()
+        .filter(|u| u.enabled && u.roles.iter().any(|r| r == "admin"))
+        .count())
+}
+
+/// Revoke sessions + clear step-up, exactly as the REST user handlers
+/// do on role/password/enabled changes: a stale-privilege or
+/// pre-reset JWT must not survive an AI-driven change either.
+fn revoke_user_sessions(st: &AppState, id: i64) -> Result<(), String> {
+    crate::stepup::revoke_sessions(&st.store, id)?;
+    st.step_up.clear(id);
+    Ok(())
+}
+
 fn user_create(st: &AppState, auth_id: i64, data: &Value) -> Result<Value, String> {
-    let email = data["email"].as_str().unwrap_or("");
-    let name = data["name"].as_str().unwrap_or("");
+    let email = crate::store::normalize_email(data["email"].as_str().unwrap_or(""));
+    let name = data["name"].as_str().unwrap_or("").trim();
     let password = data["password"].as_str().unwrap_or("");
-    validate::email(email)?;
+    validate::email(&email)?;
+    validate::display_name(name)?;
     validate::password(password)?;
     let roles = parse_roles(data)?;
     let hash = hash_password(password)?;
     let id = st
         .store
-        .create_user(email, name, &hash, &roles)
+        .create_user(&email, name, &hash, &roles)
         .map_err(|_| "email already exists".to_string())?;
     st.store.audit(auth_id, "create", "users", id);
     let u = st.store.user_by_id(id)?;
@@ -1470,11 +1681,15 @@ fn user_create(st: &AppState, auth_id: i64, data: &Value) -> Result<Value, Strin
 }
 
 fn user_update(st: &AppState, auth_id: i64, id: i64, data: &Value) -> Result<Value, String> {
+    // Guard check + write under the mutation lock so two concurrent
+    // demotions cannot both pass the last-admin check.
+    let _guard = st.store.lock_mutations();
     let existing = st
         .store
         .user_by_id(id)?
         .ok_or_else(|| format!("user #{id} not found"))?;
-    let name = data["name"].as_str().unwrap_or(&existing.name);
+    let name = data["name"].as_str().unwrap_or(&existing.name).trim();
+    validate::display_name(name)?;
     let roles = if data.get("roles").is_some() {
         parse_roles(data)?
     } else {
@@ -1487,10 +1702,67 @@ fn user_update(st: &AppState, auth_id: i64, id: i64, data: &Value) -> Result<Val
         }
         _ => None,
     };
+    let roles_changed = roles != existing.roles;
+    let password_reset = hash.is_some();
+    // Last-admin guard, same as REST (audit M22).
+    if existing.enabled
+        && existing.roles.iter().any(|r| r == "admin")
+        && !roles.iter().any(|r| r == "admin")
+        && enabled_admin_count_ai(st)? <= 1
+    {
+        return Err("cannot demote the last enabled admin".to_string());
+    }
     st.store.update_user(id, name, &roles, hash.as_deref())?;
+    if roles_changed || password_reset {
+        revoke_user_sessions(st, id)?;
+    }
     st.store.audit(auth_id, "update", "users", id);
     let u = st.store.user_by_id(id)?;
     Ok(u.map(|u| u.to_json()).unwrap_or(Value::Null))
+}
+
+fn user_delete(st: &AppState, auth_id: i64, id: i64) -> Result<Value, String> {
+    if id == auth_id {
+        return Err("cannot delete yourself".to_string());
+    }
+    let _guard = st.store.lock_mutations();
+    if let Some(target) = st.store.user_by_id(id)? {
+        if target.enabled
+            && target.roles.iter().any(|r| r == "admin")
+            && enabled_admin_count_ai(st)? <= 1
+        {
+            return Err("cannot delete the last enabled admin".to_string());
+        }
+    }
+    if !st.store.delete_user(id)? {
+        return Err(format!("user #{id} not found"));
+    }
+    // Invalidate any outstanding tokens/step-up for the deleted id
+    // (rowids can be reused by a later account).
+    revoke_user_sessions(st, id)?;
+    st.store.audit(auth_id, "delete", "users", id);
+    Ok(json!({ "deleted": true, "id": id }))
+}
+
+fn user_toggle(st: &AppState, auth_id: i64, id: i64) -> Result<Value, String> {
+    let _guard = st.store.lock_mutations();
+    if let Some(target) = st.store.user_by_id(id)? {
+        if target.enabled
+            && target.roles.iter().any(|r| r == "admin")
+            && enabled_admin_count_ai(st)? <= 1
+        {
+            return Err("cannot disable the last enabled admin".to_string());
+        }
+    }
+    match st.store.toggle_user(id)? {
+        Some(enabled) => {
+            // Revoke on disable AND re-enable, same as REST.
+            revoke_user_sessions(st, id)?;
+            st.store.audit(auth_id, "toggle", "users", id);
+            Ok(json!({ "id": id, "enabled": enabled }))
+        }
+        None => Err(format!("user #{id} not found")),
+    }
 }
 
 /// Settings keys the assistant must never read (value would leak to
@@ -1510,27 +1782,62 @@ fn settings_key_is_sensitive(key: &str) -> bool {
         || key == "decoy_redirect_url"
 }
 
+/// Settings keys the assistant may READ. Allowlist, not denylist:
+/// any key not named here (tokens, whitelists, secret path, decoy,
+/// custom HTML, future/internal keys) never reaches the external
+/// provider. Values are additionally passed through redact_args.
+const SETTINGS_READ_ALLOWLIST: &[&str] = &[
+    "default_host",
+    "force_ssl_admin",
+    "session_timeout_minutes",
+    "session_timeout_hours",
+    "request_log_retention_days",
+    "audit_log_retention_days",
+    "acme_email",
+    "panel_domain",
+    "ddos_enabled",
+    "ddos_rate_per_ip_per_minute",
+    "ddos_burst_per_ip",
+    "ddos_rate_per_host_per_minute",
+    "ddos_max_connections_per_ip",
+    "ddos_ban_minutes",
+    "bot_protection_enabled",
+    "bot_challenge_difficulty",
+];
+
+/// Settings keys the assistant may WRITE (subset of the read
+/// allowlist; security-posture keys stay panel-only behind step-up).
+const SETTINGS_WRITE_ALLOWLIST: &[&str] = &[
+    "default_host",
+    "force_ssl_admin",
+    "session_timeout_minutes",
+    "session_timeout_hours",
+    "request_log_retention_days",
+    "audit_log_retention_days",
+    "acme_email",
+];
+
 fn settings_public(st: &AppState) -> Result<Value, String> {
-    let mut doc = st.store.settings_get()?;
-    if let Some(obj) = doc.as_object_mut() {
-        obj.retain(|k, _| !settings_key_is_sensitive(k));
+    let doc = st.store.settings_get()?;
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = doc.as_object() {
+        for key in SETTINGS_READ_ALLOWLIST {
+            if let Some(v) = obj.get(*key) {
+                out.insert(key.to_string(), redact_args(v));
+            }
+        }
         // Presence without value: the model may know stealth is on,
         // never what the secret path is.
-        if st
-            .store
-            .settings_get()
-            .ok()
-            .and_then(|d| {
-                d.get("panel_secret_path")
-                    .and_then(|v| v.as_str())
-                    .map(|v| !v.is_empty())
-            })
+        if obj
+            .get("panel_secret_path")
+            .and_then(|v| v.as_str())
+            .map(|v| !v.is_empty())
             .unwrap_or(false)
         {
-            obj.insert("panel_secret_path_set".to_string(), json!(true));
+            out.insert("panel_secret_path_set".to_string(), json!(true));
         }
     }
-    Ok(doc)
+    Ok(Value::Object(out))
 }
 
 fn settings_set(st: &AppState, auth_id: i64, args: &Value) -> Result<Value, String> {
@@ -1544,9 +1851,10 @@ fn settings_set(st: &AppState, auth_id: i64, args: &Value) -> Result<Value, Stri
     if settings_key_is_sensitive(&key)
         || key.starts_with("panel_")
         || key == crate::stepup::SESSION_VERSIONS_KEY
+        || !SETTINGS_WRITE_ALLOWLIST.contains(&key.as_str())
     {
         return Err(
-            "that setting is security-sensitive and can only be changed in the panel settings page"
+            "that setting is not writable by the assistant; change it in the panel settings page"
                 .to_string(),
         );
     }
@@ -1556,6 +1864,32 @@ fn settings_set(st: &AppState, auth_id: i64, args: &Value) -> Result<Value, Stri
     // Atomic merge: concurrent settings/panel/token writes cannot
     // be lost, and every other key (token included) survives.
     let mut value = args["value"].clone();
+    // Type/shape validation for the writable keys.
+    match key.as_str() {
+        "default_host" => {
+            if !matches!(value.as_str(), Some("404" | "redirect" | "custom")) && !value.is_null() {
+                return Err("default_host must be 404, redirect or custom".to_string());
+            }
+        }
+        "force_ssl_admin" => {
+            if !value.is_boolean() && !value.is_null() {
+                return Err("force_ssl_admin must be a boolean".to_string());
+            }
+        }
+        "session_timeout_minutes" | "session_timeout_hours" => {
+            let max = if key.ends_with("minutes") {
+                10_080
+            } else {
+                168
+            };
+            match value.as_i64() {
+                Some(n) if (1..=max).contains(&n) => {}
+                _ if value.is_null() => {}
+                _ => return Err(format!("{key} must be an integer in 1..={max}")),
+            }
+        }
+        _ => {}
+    }
     if key == crate::store::REQUEST_LOG_RETENTION_KEY
         || key == crate::store::AUDIT_LOG_RETENTION_KEY
     {
@@ -1579,11 +1913,7 @@ fn settings_set(st: &AppState, auth_id: i64, args: &Value) -> Result<Value, Stri
     }
     st.store.settings_mutate(|doc| {
         let obj = doc.as_object_mut().expect("settings doc is an object");
-        if value.is_null()
-            && (key == crate::store::REQUEST_LOG_RETENTION_KEY
-                || key == crate::store::AUDIT_LOG_RETENTION_KEY
-                || key == crate::acme::ACME_EMAIL_KEY)
-        {
+        if value.is_null() {
             obj.remove(&key);
         } else {
             obj.insert(key.clone(), value.clone());
@@ -2114,29 +2444,14 @@ async fn execute_tool(
             let id = arg_id(args)?;
             return match spec.kind {
                 Some(kind) => entity_delete(st, auth_id, kind, id),
-                None => {
-                    if id == auth_id {
-                        return Err("cannot delete yourself".to_string());
-                    }
-                    if !st.store.delete_user(id)? {
-                        return Err(format!("user #{id} not found"));
-                    }
-                    st.store.audit(auth_id, "delete", "users", id);
-                    Ok(json!({ "deleted": true, "id": id }))
-                }
+                None => user_delete(st, auth_id, id),
             };
         }
         if tool == toggle && spec.toggle {
             let id = arg_id(args)?;
             return match spec.kind {
                 Some(kind) => entity_toggle(st, auth_id, kind, id),
-                None => match st.store.toggle_user(id)? {
-                    Some(enabled) => {
-                        st.store.audit(auth_id, "toggle", "users", id);
-                        Ok(json!({ "id": id, "enabled": enabled }))
-                    }
-                    None => Err(format!("user #{id} not found")),
-                },
+                None => user_toggle(st, auth_id, id),
             };
         }
     }
@@ -2523,13 +2838,17 @@ async fn call_anthropic(
 const MAX_TOOL_ROUNDS: usize = 8;
 const MAX_HISTORY_MESSAGES: usize = 60;
 
-fn random_hex(bytes: usize) -> String {
+/// Random hex from the OS CSPRNG. Failure is an error, never a
+/// predictable all-zero fallback (action ids must be unguessable:
+/// they authorize confirming a pending write).
+fn random_hex(bytes: usize) -> Result<String, String> {
     use std::io::Read;
     let mut buf = vec![0u8; bytes];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    let mut f = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("random source unavailable: {e}"))?;
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("random source unavailable: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn history_to_chat(messages: &[AiMessageRow]) -> Vec<ChatMsg> {
@@ -2653,7 +2972,7 @@ async fn run_loop(
         let mut pending_wire: Vec<Value> = Vec::new();
         for call in &reply.tool_calls {
             if tool_is_write(&call.name) {
-                let action_id = format!("act_{}", random_hex(8));
+                let action_id = format!("act_{}", random_hex(8).map_err(|e| bad(&e))?);
                 let summary = summarize(&call.name, &call.args);
                 pending_meta.push(json!({
                     "action_id": action_id,
@@ -2739,6 +3058,18 @@ async fn run_loop(
 /// the conversation's recorded provider, then the marked default, then
 /// any enabled provider with a key.
 fn resolve_provider(
+    st: &AppState,
+    requested: Option<i64>,
+    conversation: Option<&AiConversationRow>,
+) -> Result<AiProviderRow, (StatusCode, Json<Value>)> {
+    let row = resolve_provider_row(st, requested, conversation)?;
+    // Call-time SSRF re-check of the stored URL before the key is
+    // sent anywhere (legacy rows / opt-in since disabled).
+    parse_provider_base_url(&row.base_url, allow_private_upstreams(st)).map_err(|e| bad(&e))?;
+    Ok(row)
+}
+
+fn resolve_provider_row(
     st: &AppState,
     requested: Option<i64>,
     conversation: Option<&AiConversationRow>,
@@ -3117,6 +3448,175 @@ mod tests {
             json!("\u{2022}\u{2022}\u{2022}\u{2022}9999")
         );
         assert!(!v.to_string().contains("secret-value"));
+    }
+
+    #[test]
+    fn provider_base_url_ssrf_guard() {
+        // Public literal + normalization.
+        assert_eq!(
+            parse_provider_base_url("https://8.8.8.8/v1/", false).unwrap(),
+            "https://8.8.8.8/v1"
+        );
+        assert_eq!(
+            parse_provider_base_url("HTTPS://8.8.8.8:443/v1", false).unwrap(),
+            "https://8.8.8.8/v1"
+        );
+        assert_eq!(
+            parse_provider_base_url("https://[2606:4700:4700::1111]/v1", false).unwrap(),
+            "https://[2606:4700:4700::1111]/v1"
+        );
+        // Private/loopback/metadata refused unless opted in.
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://10.0.0.5/v1",
+            "http://192.168.1.1/v1",
+            "http://169.254.169.254/latest",
+            "http://[::1]/v1",
+            "http://[::ffff:127.0.0.1]/v1",
+            "http://localhost:11434/v1",
+            "http://0.0.0.0/v1",
+        ] {
+            assert!(parse_provider_base_url(url, false).is_err(), "{url}");
+            assert!(parse_provider_base_url(url, true).is_ok(), "{url} opt-in");
+        }
+        // Userinfo/query/fragment/scheme tricks refused even with opt-in.
+        for url in [
+            "https://user:pass@8.8.8.8/v1",
+            "https://8.8.8.8/v1?api_key=x",
+            "https://8.8.8.8/v1#frag",
+            "ftp://8.8.8.8/v1",
+            "https://8.8.8.8\\@evil.example/v1",
+            "not a url",
+            "",
+        ] {
+            assert!(parse_provider_base_url(url, true).is_err(), "{url}");
+        }
+        // Single-label intranet host only under the opt-in.
+        assert!(parse_provider_base_url("http://ollama:11434/v1", false).is_err());
+        assert!(parse_provider_base_url("http://ollama:11434/v1", true).is_ok());
+        // Origin comparison + userinfo stripping for display.
+        assert_eq!(
+            provider_origin("https://8.8.8.8:443/v1"),
+            provider_origin("https://8.8.8.8/other")
+        );
+        assert_ne!(
+            provider_origin("https://8.8.8.8/v1"),
+            provider_origin("https://1.1.1.1/v1")
+        );
+        assert_eq!(
+            sanitize_base_url("https://user:pass@8.8.8.8/v1?x=1"),
+            "https://8.8.8.8/v1"
+        );
+        assert_eq!(sanitize_base_url("garbage"), "");
+    }
+
+    #[test]
+    fn redact_args_normalized_recursive() {
+        let args = json!({
+            "data": {
+                "new_password": "hunter2-hunter2",
+                "currentPassword": "old-secret-1",
+                "nested": [{ "API-Key": "sk-123", "ok": "visible" }],
+                "cf_api_token": "cf-secret",
+                "setup_token": "setup-secret",
+                "recovery_codes": ["aaaa-bbbb"],
+                "cert_pem": "-----BEGIN CERTIFICATE-----x",
+                "note": "-----BEGIN PRIVATE KEY-----y",
+                "stringified": "{\"password\": \"json-secret\", \"name\": \"n\"}",
+                "email": "a@example.com"
+            }
+        });
+        let out = redact_args(&args);
+        let text = out.to_string();
+        for secret in [
+            "hunter2",
+            "old-secret",
+            "sk-123",
+            "cf-secret",
+            "setup-secret",
+            "aaaa-bbbb",
+            "BEGIN CERTIFICATE",
+            "BEGIN PRIVATE",
+            "json-secret",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert!(text.contains("visible"));
+        assert!(text.contains("a@example.com"));
+    }
+
+    #[test]
+    fn ai_user_mutations_match_rest_guards() {
+        let dir = std::env::temp_dir().join(format!("ppm-ai-user-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = AppState {
+            store: Arc::new(crate::store::Store::open(&dir).unwrap()),
+            jwt_secret: "test-secret-36-bytes-0123456789abcdef".to_string(),
+            login_limiter: crate::api::LoginLimiter::new(),
+            totp_limiter: crate::api::TotpLimiter::new(),
+            step_up: crate::stepup::StepUpState::new(),
+        };
+        let admin = user_create(
+            &st,
+            0,
+            &json!({"email": "Admin@X.com", "name": " A ",
+                    "password": "password-10", "roles": ["admin"]}),
+        )
+        .unwrap();
+        let admin_id = admin["id"].as_i64().unwrap();
+        assert_eq!(admin["email"], "admin@x.com");
+        assert_eq!(admin["name"], "A");
+        // Last admin: demote/delete/disable all refused via AI too.
+        assert!(user_update(&st, admin_id, admin_id, &json!({"roles": ["user"]})).is_err());
+        assert!(user_delete(&st, 999, admin_id).is_err());
+        assert!(user_toggle(&st, admin_id, admin_id).is_err());
+        // Second admin: demotion works and revokes sessions.
+        let second = user_create(
+            &st,
+            admin_id,
+            &json!({"email": "b@x.com", "name": "B",
+                    "password": "password-10", "roles": ["admin"]}),
+        )
+        .unwrap();
+        let second_id = second["id"].as_i64().unwrap();
+        let v0 = crate::stepup::session_version(&st.store, second_id);
+        user_update(&st, admin_id, second_id, &json!({"roles": ["user"]})).unwrap();
+        assert!(crate::stepup::session_version(&st.store, second_id) > v0);
+        // Password reset via AI also revokes.
+        let v1 = crate::stepup::session_version(&st.store, second_id);
+        user_update(
+            &st,
+            admin_id,
+            second_id,
+            &json!({"password": "new-password-10"}),
+        )
+        .unwrap();
+        assert!(crate::stepup::session_version(&st.store, second_id) > v1);
+        // Toggle revokes as well.
+        let v2 = crate::stepup::session_version(&st.store, second_id);
+        user_toggle(&st, admin_id, second_id).unwrap();
+        assert!(crate::stepup::session_version(&st.store, second_id) > v2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_allowlists_are_closed() {
+        for key in [
+            "cf_api_token",
+            "panel_secret_path",
+            "ip_whitelist",
+            "allow_private_upstreams",
+            "default_custom_html",
+            "__session_versions",
+            "some_future_key",
+        ] {
+            assert!(!SETTINGS_READ_ALLOWLIST.contains(&key), "{key} readable");
+            assert!(!SETTINGS_WRITE_ALLOWLIST.contains(&key), "{key} writable");
+        }
+        assert!(SETTINGS_WRITE_ALLOWLIST
+            .iter()
+            .all(|k| SETTINGS_READ_ALLOWLIST.contains(k)));
     }
 
     #[test]

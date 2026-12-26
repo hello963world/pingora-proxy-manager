@@ -1,6 +1,6 @@
 //! Access-list decision logic, shared by the data plane and unit tests.
 
-use crate::auth::verify_password;
+use crate::auth::{verify_dummy_password, verify_password};
 use crate::model::AccessList;
 use crate::validate::{ip_matches, normalize_mapped};
 use std::net::IpAddr;
@@ -46,10 +46,22 @@ pub fn auth_allowed(list: &AccessList, credentials: Option<(&str, &str)>) -> boo
         return true;
     }
     match credentials {
-        Some((user, pass)) => list
-            .auth_items
-            .iter()
-            .any(|i| i.username == user && verify_password(pass, &i.password)),
+        Some((user, pass)) => {
+            // Unknown username must cost the same bcrypt verify as a
+            // wrong password, or timing enumerates valid usernames.
+            let mut matched_user = false;
+            let mut ok = false;
+            for item in &list.auth_items {
+                if item.username == user {
+                    matched_user = true;
+                    ok |= verify_password(pass, &item.password);
+                }
+            }
+            if !matched_user {
+                verify_dummy_password(pass);
+            }
+            ok
+        }
         None => false,
     }
 }
@@ -188,6 +200,8 @@ mod tests {
         assert!(!decide(&l, ip("1.2.3.4"), None));
         assert!(!decide(&l, ip("1.2.3.4"), Some(("u", "wrong"))));
         assert!(decide(&l, ip("1.2.3.4"), Some(("u", "p@ssword-9"))));
+        // Unknown user: dummy verify path, still denied.
+        assert!(!decide(&l, ip("1.2.3.4"), Some(("nosuch", "p@ssword-9"))));
     }
 
     #[test]

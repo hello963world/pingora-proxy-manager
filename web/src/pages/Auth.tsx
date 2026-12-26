@@ -1,17 +1,28 @@
 import { IconCheck, IconCopy, IconDice } from "@tabler/icons-react";
 import { Fragment, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { Card, CardPanel } from "@/components/ui/card";
 import { Checkbox as CossCheckbox } from "@/components/ui/checkbox";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { Switch as CossSwitch } from "@/components/ui/switch";
-import { api, ApiError, assetUrl, getToken, resource, setToken, subscribeStepUp } from "../api/client";
+import {
+	api,
+	ApiError,
+	assetUrl,
+	consumeReturnTo,
+	getToken,
+	resource,
+	safeReturnTo,
+	setToken,
+	subscribeStepUp,
+} from "../api/client";
 import type { PanelDomain, ProxyHost } from "../api/types";
 /* Decorative hero canvas: deferred so login text/form paint first. */
 const AsciiCloud = lazy(() => import("../components/AsciiCloud").then((m) => ({ default: m.AsciiCloud })));
 import { Alert, Button, Input } from "../components/primitives-core";
 import { GitHubButton, LangSwitch, ThemeSwitch } from "../components/header-controls";
 import { useLocale } from "../context/LocaleContext";
+import { qrSvgDataUri } from "../lib/qr-svg";
 import { sfx } from "../lib/sfx";
 import { useTheme } from "../hooks/use-theme";
 
@@ -85,6 +96,7 @@ function AuthShell({ title, children }: { title: string; children: React.ReactNo
 export function LoginPage() {
 	const { t } = useLocale();
 	const navigate = useNavigate();
+	const [searchParams] = useSearchParams();
 	const [email, setEmail] = useState("");
 	const [password, setPassword] = useState("");
 	const [error, setError] = useState("");
@@ -94,7 +106,7 @@ export function LoginPage() {
 	const [code, setCode] = useState("");
 	const finish = (token: string) => {
 		setToken(token);
-		navigate("/", { replace: true });
+		navigate(safeReturnTo(searchParams.get("next")) ?? consumeReturnTo() ?? "/", { replace: true });
 	};
 	const submit = async (e: React.FormEvent) => {
 		e.preventDefault();
@@ -229,6 +241,7 @@ const StepUpModal = lazy(() =>
 );
 
 const WIZARD_KEY = "ppm_setup_wizard";
+const WIZARD_SECRET_KEY = "ppm_setup_secret_path";
 const proxyHostRes = resource<ProxyHost>("proxy-hosts");
 
 interface WizardPersist {
@@ -239,7 +252,6 @@ interface WizardPersist {
 	panelDomain: string;
 	twoFaDone: boolean;
 	secretOn: boolean;
-	secretPath: string;
 	botOn: boolean;
 	whitelist: string;
 	hostDomain: string;
@@ -255,7 +267,6 @@ const WIZARD_DEFAULTS: WizardPersist = {
 	panelDomain: "",
 	twoFaDone: false,
 	secretOn: false,
-	secretPath: "",
 	botOn: false,
 	whitelist: "",
 	hostDomain: "",
@@ -263,12 +274,26 @@ const WIZARD_DEFAULTS: WizardPersist = {
 	forwardPort: "",
 };
 
-/** Progress survives a refresh; password and tokens are never persisted. */
+/**
+ * Progress survives a refresh; password and tokens are never persisted.
+ * The secret panel path lives only in sessionStorage (cleared with the
+ * tab), never localStorage; a legacy localStorage copy is migrated to
+ * sessionStorage once and then dropped by the persist effect.
+ */
 function loadWizardPersist(): WizardPersist {
 	try {
 		const raw = localStorage.getItem(WIZARD_KEY);
 		if (!raw) return { ...WIZARD_DEFAULTS };
-		const parsed = JSON.parse(raw) as Partial<WizardPersist>;
+		const parsed = JSON.parse(raw) as Partial<WizardPersist> & { secretPath?: string };
+		if (parsed.secretPath) {
+			try {
+				if (!sessionStorage.getItem(WIZARD_SECRET_KEY))
+					sessionStorage.setItem(WIZARD_SECRET_KEY, parsed.secretPath);
+			} catch {
+				/* session storage unavailable */
+			}
+		}
+		delete parsed.secretPath;
 		const merged = { ...WIZARD_DEFAULTS, ...parsed };
 		merged.step = Math.min(5, Math.max(1, Math.floor(merged.step) || 1));
 		return merged;
@@ -511,12 +536,26 @@ export function SetupPage() {
 	const [twoFaSetup, setTwoFaSetup] = useState<{ secret: string; qr_svg: string } | null>(null);
 	const [twoFaError, setTwoFaError] = useState("");
 	const [twoFaCode, setTwoFaCode] = useState("");
+	/* Step 3 enable needs current_password. The just-created admin's
+	   password is kept in memory only (never in the persist effect
+	   below) so the fresh flow need not ask again; after a refresh it
+	   is gone and the step-3 field collects it into twoFaPassword.
+	   Both are cleared once 2FA is enabled, skipped, or finished. */
+	const [adminPassword, setAdminPassword] = useState("");
+	const [twoFaPassword, setTwoFaPassword] = useState("");
 	const [twoFaDone, setTwoFaDone] = useState(initial.twoFaDone);
 	const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
 	const [recoverySaved, setRecoverySaved] = useState(false);
+	const [twoFaAlreadyEnabled, setTwoFaAlreadyEnabled] = useState(false);
 	const [skipAck, setSkipAck] = useState(false);
 	const [secretOn, setSecretOn] = useState(initial.secretOn);
-	const [secretPath, setSecretPath] = useState(initial.secretPath);
+	const [secretPath, setSecretPath] = useState(() => {
+		try {
+			return sessionStorage.getItem(WIZARD_SECRET_KEY) ?? "";
+		} catch {
+			return "";
+		}
+	});
 	const [botOn, setBotOn] = useState(initial.botOn);
 	const [whitelist, setWhitelist] = useState(initial.whitelist);
 	const [checklist, setChecklist] = useState<Record<"pass" | "warn" | "fail" | "info", number> | null>(null);
@@ -556,7 +595,6 @@ export function SetupPage() {
 			panelDomain,
 			twoFaDone,
 			secretOn,
-			secretPath,
 			botOn,
 			whitelist,
 			hostDomain,
@@ -568,7 +606,17 @@ export function SetupPage() {
 		} catch {
 			/* storage unavailable: wizard still works in-memory */
 		}
-	}, [step, name, email, acmeEmail, panelDomain, twoFaDone, secretOn, secretPath, botOn, whitelist, hostDomain, forwardHost, forwardPort]);
+	}, [step, name, email, acmeEmail, panelDomain, twoFaDone, secretOn, botOn, whitelist, hostDomain, forwardHost, forwardPort]);
+
+	/* Secret path: sessionStorage only, never localStorage. */
+	useEffect(() => {
+		try {
+			if (secretPath) sessionStorage.setItem(WIZARD_SECRET_KEY, secretPath);
+			else sessionStorage.removeItem(WIZARD_SECRET_KEY);
+		} catch {
+			/* storage unavailable: wizard still works in-memory */
+		}
+	}, [secretPath]);
 
 	/* Setup-token requirement + stale-progress correction, once. */
 	useEffect(() => {
@@ -597,6 +645,8 @@ export function SetupPage() {
 
 	const finish = async () => {
 		if (finishedRef.current) return;
+		setAdminPassword("");
+		setTwoFaPassword("");
 		setBusy(true);
 		setError("");
 		try {
@@ -606,11 +656,13 @@ export function SetupPage() {
 				await api.updateSettings({ panel_secret_path: secretPath });
 				finishedRef.current = true;
 				localStorage.removeItem(WIZARD_KEY);
+				sessionStorage.removeItem(WIZARD_SECRET_KEY);
 				location.href = `/${secretPath}/`;
 				return;
 			}
 			finishedRef.current = true;
 			localStorage.removeItem(WIZARD_KEY);
+			sessionStorage.removeItem(WIZARD_SECRET_KEY);
 			navigate("/", { replace: true });
 		} catch (err) {
 			sfx.play("error");
@@ -647,6 +699,7 @@ export function SetupPage() {
 				if (!login.token) throw new ApiError(0, t("serverError"));
 				setToken(login.token);
 			}
+			setAdminPassword(password);
 			setPassword("");
 			setConfirm("");
 			setSetupToken("");
@@ -751,12 +804,25 @@ export function SetupPage() {
 		if (twoFaRequestedRef.current) return;
 		twoFaRequestedRef.current = true;
 		setTwoFaError("");
+		/* Resume after a refresh between enabling 2FA and saving the
+		   recovery codes: setup would 409 (already enabled) and the
+		   codes are gone, so offer regeneration with a TOTP code. */
 		api
-			.setup2fa()
-			.then((out) => setTwoFaSetup(out))
+			.me()
+			.then((me) => {
+				if (me.totp_enabled) {
+					setTwoFaAlreadyEnabled(true);
+					return null;
+				}
+				return api.setup2fa();
+			})
+			.then((out) => {
+				if (out) setTwoFaSetup(out);
+			})
 			.catch((err) => {
 				twoFaRequestedRef.current = false;
-				setTwoFaError(err instanceof ApiError ? err.message : t("serverError"));
+				if (err instanceof ApiError && err.status === 409) setTwoFaAlreadyEnabled(true);
+				else setTwoFaError(err instanceof ApiError ? err.message : t("serverError"));
 			});
 	}, [t]);
 
@@ -766,23 +832,36 @@ export function SetupPage() {
 
 	const submitTwoFa = async (e: React.FormEvent) => {
 		e.preventDefault();
-		if (!twoFaCode.trim()) {
-			setFieldErrors({ twoFaCode: t("validationRequired") });
-			return;
-		}
+		const currentPassword = adminPassword || twoFaPassword;
+		const errs: Record<string, string> = {};
+		if (!twoFaCode.trim()) errs.twoFaCode = t("validationRequired");
+		if (!twoFaAlreadyEnabled && !currentPassword) errs.twoFaPassword = t("validationRequired");
+		setFieldErrors(errs);
+		if (Object.keys(errs).length) return;
 		setBusy(true);
 		setError("");
-		setFieldErrors({});
 		try {
-			const out = await api.enable2fa(twoFaCode.trim());
+			const out = twoFaAlreadyEnabled
+				? await api.regenerateRecoveryCodes(twoFaCode.trim())
+				: await api.enable2fa(twoFaCode.trim(), currentPassword);
 			setRecoveryCodes(out.recovery_codes);
-			setTwoFaDone(true);
+			/* twoFaDone is only persisted once the codes are confirmed
+			   saved (Next below); a refresh before that lands back here
+			   and regenerates instead of silently losing the codes. */
 			setTwoFaCode("");
+			setAdminPassword("");
+			setTwoFaPassword("");
 			sfx.play("success");
 		} catch (err) {
 			sfx.play("error");
 			if (err instanceof ApiError && err.message === "invalid_code") {
 				setFieldErrors({ twoFaCode: t("invalidCode") });
+			} else if (err instanceof ApiError && err.message === "current_password_incorrect") {
+				/* Drop the remembered password so the field appears for
+				   a manual retry instead of resubmitting the same one. */
+				setAdminPassword("");
+				setTwoFaPassword("");
+				setFieldErrors({ twoFaPassword: t("passwordWrongCurrent") });
 			} else {
 				setError(err instanceof ApiError ? err.message : t("serverError"));
 			}
@@ -1079,7 +1158,16 @@ export function SetupPage() {
 								<CossCheckbox checked={recoverySaved} onCheckedChange={(c) => setRecoverySaved(c === true)} className="mt-[3px] shrink-0" />
 								<span>{t("wizRecoverySaved")}</span>
 							</label>
-							<Button type="button" variant="primary" className="mt-[6px] w-full" disabled={!recoverySaved || busy} onClick={() => goStep(4)}>
+							<Button
+								type="button"
+								variant="primary"
+								className="mt-[6px] w-full"
+								disabled={!recoverySaved || busy}
+								onClick={() => {
+									setTwoFaDone(true);
+									goStep(4);
+								}}
+							>
 								{t("wizNext")}
 							</Button>
 							<WizardSecondary onBack={() => goStep(2)} disabled={busy} />
@@ -1097,7 +1185,31 @@ export function SetupPage() {
 						</div>
 					) : (
 						<>
-							{twoFaError ? (
+							{twoFaAlreadyEnabled ? (
+								<form onSubmit={submitTwoFa} noValidate className="flex flex-col gap-[12px]">
+									<p className="flex items-center gap-[9px] text-[13.5px] font-medium text-success-text">
+										<IconCheck size={18} stroke={2} className="shrink-0" />
+										{t("wiz2faDone")}
+									</p>
+									<p className="text-[12px] leading-[1.5] text-muted-foreground">{t("recoveryDesc")}</p>
+									<Field invalid={Boolean(fieldErrors.twoFaCode)}>
+										<FieldLabel>{t("setup2faStep3")}</FieldLabel>
+										<Input
+											dir="ltr"
+											inputMode="numeric"
+											autoComplete="one-time-code"
+											className="font-mono tabular-nums"
+											value={twoFaCode}
+											invalid={Boolean(fieldErrors.twoFaCode)}
+											onChange={(e) => setTwoFaCode(e.target.value)}
+										/>
+										{fieldErrors.twoFaCode && <FieldError match>{fieldErrors.twoFaCode}</FieldError>}
+									</Field>
+									<Button type="submit" variant="primary" className="mt-[6px] w-full" loading={busy} disabled={busy}>
+										{busy ? t("loading") : t("recoveryRegen")}
+									</Button>
+								</form>
+							) : twoFaError ? (
 								<div className="flex flex-col gap-[12px]">
 									<Alert>
 										{t("serverError")}: {twoFaError}
@@ -1113,10 +1225,9 @@ export function SetupPage() {
 									<div>
 										<p className="text-[13.5px]">{t("setup2faStep1")}</p>
 										<div className="mt-[9px] flex justify-center">
-											<div
-												className="size-[192px] shrink-0 rounded-xl bg-white p-[9px] [&_svg]:block [&_svg]:h-full [&_svg]:w-full"
-												dangerouslySetInnerHTML={{ __html: twoFaSetup.qr_svg }}
-											/>
+											<div className="size-[192px] shrink-0 rounded-xl bg-white p-[9px]">
+												<img src={qrSvgDataUri(twoFaSetup.qr_svg)} alt="" className="block h-full w-full" />
+											</div>
 										</div>
 									</div>
 									<div>
@@ -1145,6 +1256,24 @@ export function SetupPage() {
 										/>
 										{fieldErrors.twoFaCode && <FieldError match>{fieldErrors.twoFaCode}</FieldError>}
 									</Field>
+									{!adminPassword && (
+										<Field invalid={Boolean(fieldErrors.twoFaPassword)}>
+											<FieldLabel>
+												{t("currentPassword")}
+												<RequiredMark />
+											</FieldLabel>
+											<Input
+												dir="ltr"
+												type="password"
+												autoComplete="current-password"
+												value={twoFaPassword}
+												invalid={Boolean(fieldErrors.twoFaPassword)}
+												onChange={(e) => setTwoFaPassword(e.target.value)}
+												required
+											/>
+											{fieldErrors.twoFaPassword && <FieldError match>{fieldErrors.twoFaPassword}</FieldError>}
+										</Field>
+									)}
 									<Button type="submit" variant="primary" className="mt-[6px] w-full" loading={busy} disabled={busy}>
 										{busy ? t("loading") : t("verifyAndEnable")}
 									</Button>
@@ -1157,7 +1286,11 @@ export function SetupPage() {
 							<WizardSecondary
 								onBack={() => goStep(2)}
 								skipLabel={t("wizSkip")}
-								onSkip={() => goStep(4)}
+								onSkip={() => {
+									setAdminPassword("");
+									setTwoFaPassword("");
+									goStep(4);
+								}}
 								skipDisabled={!skipAck}
 								disabled={busy}
 							/>

@@ -1,7 +1,10 @@
 //! TOTP two-factor authentication (Google Authenticator compatible):
 //! RFC 4226 HOTP + RFC 6238 TOTP with HMAC-SHA1, 30-second step, 6 digits.
-//! Also owns recovery codes: 10 lowercase hex chars shown as xxxxx-xxxxx,
-//! stored only as SHA-256 hex of the normalized (dashless, lowercase) code.
+//! Also owns recovery codes: 16 lowercase hex chars (64 bits) shown as
+//! xxxx-xxxx-xxxx-xxxx, stored only as a salted, iterated SHA-256 hash
+//! (`v2$salt$iterations$hash`) of the normalized code. Legacy codes
+//! (10 hex chars, plain SHA-256 hex at rest) remain verifiable so an
+//! upgrade never locks out an existing enrollment.
 //! Secrets and codes are never logged anywhere in this crate.
 
 use data_encoding::BASE32_NOPAD;
@@ -145,7 +148,10 @@ pub fn qr_svg(otpauth: &str) -> Result<String, String> {
     // The renderer emits an XML declaration, then `<svg ...>` followed
     // by the module paths; slip the background rect in immediately after
     // the svg opening tag (a rect before <svg> would be invalid).
-    match svg.find("<svg").and_then(|start| svg[start..].find('>').map(|e| start + e)) {
+    match svg
+        .find("<svg")
+        .and_then(|start| svg[start..].find('>').map(|e| start + e))
+    {
         Some(idx) => {
             let (head, tail) = svg.split_at(idx + 1);
             Ok(format!(
@@ -167,39 +173,117 @@ pub fn normalize_recovery_code(code: &str) -> String {
         .to_lowercase()
 }
 
-/// SHA-256 hex of the normalized code — the only form ever stored.
-/// Recovery codes carry 40 bits of entropy from the CSPRNG, so a fast
-/// hash is the correct storage (same reasoning as session tokens).
-pub fn hash_recovery_code(code: &str) -> String {
-    let normalized = normalize_recovery_code(code);
-    let digest = Sha256::digest(normalized.as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+/// Iterations for the v2 recovery-code hash. With 64-bit codes the
+/// salt alone defeats precomputation; iteration additionally slows
+/// offline guessing against a leaked database by ~4 orders of
+/// magnitude while staying well under login latency (8 stored codes
+/// are checked per attempt).
+pub const RECOVERY_HASH_ITERATIONS: u32 = 50_000;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn display_recovery_code(raw_hex10: &str) -> String {
-    format!("{}-{}", &raw_hex10[..5], &raw_hex10[5..])
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn iterated_hash(salt: &[u8], normalized: &str, iterations: u32) -> String {
+    let mut digest = {
+        let mut h = Sha256::new();
+        h.update(salt);
+        h.update(normalized.as_bytes());
+        h.finalize()
+    };
+    for _ in 1..iterations.max(1) {
+        digest = Sha256::digest(digest);
+    }
+    hex(&digest)
+}
+
+/// Salted, iterated hash of a recovery code — the only form stored
+/// for newly minted codes: `v2$<salt hex>$<iterations>$<hash hex>`.
+/// A fresh 16-byte salt per code. Random-source failure is an error,
+/// never a predictable fallback salt.
+pub fn hash_recovery_code(code: &str) -> Result<String, String> {
+    let salt = random_bytes(16)?;
+    let normalized = normalize_recovery_code(code);
+    Ok(format!(
+        "v2${}${}${}",
+        hex(&salt),
+        RECOVERY_HASH_ITERATIONS,
+        iterated_hash(&salt, &normalized, RECOVERY_HASH_ITERATIONS)
+    ))
+}
+
+/// Legacy storage form (plain SHA-256 hex), kept only so codes minted
+/// before the v2 format remain verifiable until regenerated.
+fn legacy_hash_recovery_code(code: &str) -> String {
+    let normalized = normalize_recovery_code(code);
+    hex(&Sha256::digest(normalized.as_bytes()))
+}
+
+fn recovery_code_matches(stored: &str, code: &str) -> bool {
+    if let Some(rest) = stored.strip_prefix("v2$") {
+        let mut parts = rest.split('$');
+        let (Some(salt_hex), Some(iter_s), Some(hash)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if parts.next().is_some() {
+            return false;
+        }
+        let (Some(salt), Ok(iterations)) = (unhex(salt_hex), iter_s.parse::<u32>()) else {
+            return false;
+        };
+        // Bound work from a tampered stored value.
+        if salt.is_empty() || salt.len() > 64 || iterations == 0 || iterations > 1_000_000 {
+            return false;
+        }
+        let candidate = iterated_hash(&salt, &normalize_recovery_code(code), iterations);
+        ct_eq(hash, &candidate)
+    } else {
+        ct_eq(stored, &legacy_hash_recovery_code(code))
+    }
+}
+
+fn display_recovery_code(raw_hex16: &str) -> String {
+    format!(
+        "{}-{}-{}-{}",
+        &raw_hex16[..4],
+        &raw_hex16[4..8],
+        &raw_hex16[8..12],
+        &raw_hex16[12..]
+    )
 }
 
 /// Generate `RECOVERY_CODE_COUNT` fresh plaintext recovery codes,
-/// formatted xxxxx-xxxxx (10 lowercase hex chars from the CSPRNG).
+/// formatted xxxx-xxxx-xxxx-xxxx (16 lowercase hex chars = 64 bits
+/// from the CSPRNG; the legacy 40-bit codes are no longer minted).
 pub fn generate_recovery_codes() -> Result<Vec<String>, String> {
-    let bytes = random_bytes(RECOVERY_CODE_COUNT * 5)?;
-    let (chunks, _) = bytes.as_chunks::<5>();
+    let bytes = random_bytes(RECOVERY_CODE_COUNT * 8)?;
+    let (chunks, _) = bytes.as_chunks::<8>();
     let mut out = Vec::with_capacity(RECOVERY_CODE_COUNT);
     for chunk in chunks {
-        let hex: String = chunk.iter().map(|b| format!("{b:02x}")).collect();
-        out.push(display_recovery_code(&hex));
+        out.push(display_recovery_code(&hex(chunk)));
     }
     Ok(out)
 }
 
-/// Index of the stored hash matching `code`, if any (constant-time-ish
-/// per comparison). The caller removes that entry — codes are single-use.
+/// Index of the stored hash matching `code`, if any. Every entry is
+/// checked (no early exit on a match) so timing does not reveal the
+/// position. The caller must remove that entry atomically — codes
+/// are single-use (see Store::user_consume_recovery_code).
 pub fn recovery_code_index(stored_hashes: &[String], code: &str) -> Option<usize> {
-    let candidate = hash_recovery_code(code);
     let mut found = None;
     for (i, h) in stored_hashes.iter().enumerate() {
-        if ct_eq(h, &candidate) {
+        if recovery_code_matches(h, code) {
             found = Some(i);
         }
     }
@@ -261,9 +345,15 @@ mod tests {
         let code_next = format_code(totp(RFC_SECRET, now + TOTP_STEP_SECS, 6), 6);
         let code_far = format_code(totp(RFC_SECRET, now + 3 * TOTP_STEP_SECS, 6), 6);
         assert!(verify(&secret_b32, &code_now, now));
-        assert!(verify(&secret_b32, &code_prev, now), "previous step accepted");
+        assert!(
+            verify(&secret_b32, &code_prev, now),
+            "previous step accepted"
+        );
         assert!(verify(&secret_b32, &code_next, now), "next step accepted");
-        assert!(!verify(&secret_b32, &code_far, now), "outside window rejected");
+        assert!(
+            !verify(&secret_b32, &code_far, now),
+            "outside window rejected"
+        );
         // Format gate: exactly 6 digits.
         assert!(!verify(&secret_b32, "12345", now));
         assert!(!verify(&secret_b32, "1234567", now));
@@ -296,18 +386,41 @@ mod tests {
         let codes = generate_recovery_codes().unwrap();
         assert_eq!(codes.len(), RECOVERY_CODE_COUNT);
         for c in &codes {
-            assert_eq!(c.len(), 11, "xxxxx-xxxxx is 11 chars: {c}");
-            assert_eq!(&c[5..6], "-");
+            assert_eq!(c.len(), 19, "xxxx-xxxx-xxxx-xxxx is 19 chars: {c}");
+            assert_eq!(c.matches('-').count(), 3);
             assert!(c
                 .chars()
                 .all(|ch| ch == '-' || ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()));
         }
-        let hashes: Vec<String> = codes.iter().map(|c| hash_recovery_code(c)).collect();
+        let hashes: Vec<String> = codes
+            .iter()
+            .map(|c| hash_recovery_code(c).unwrap())
+            .collect();
+        // v2 storage: salted (same code hashes differently twice),
+        // iterated, and never the plaintext or a plain SHA-256.
+        assert!(hashes.iter().all(|h| h.starts_with("v2$")));
+        assert_ne!(
+            hash_recovery_code(&codes[0]).unwrap(),
+            hash_recovery_code(&codes[0]).unwrap()
+        );
+        assert!(!hashes.contains(&codes[0]));
+        assert!(!hashes.contains(&legacy_hash_recovery_code(&codes[0])));
         // Entry is case/dash-insensitive on input.
         let typed = codes[3].to_uppercase();
         assert_eq!(recovery_code_index(&hashes, &typed), Some(3));
-        assert_eq!(recovery_code_index(&hashes, "00000-00000"), None);
-        // The stored hash is never the plaintext.
-        assert!(!hashes.contains(&codes[0]));
+        assert_eq!(recovery_code_index(&hashes, "0000-0000-0000-0000"), None);
+        // Legacy 10-hex codes with plain SHA-256 storage still verify.
+        let legacy = vec![legacy_hash_recovery_code("abcde-12345")];
+        assert_eq!(recovery_code_index(&legacy, "ABCDE12345"), Some(0));
+        assert_eq!(recovery_code_index(&legacy, "abcde-12346"), None);
+        // Tampered v2 values never match and cannot force huge work.
+        for bad in [
+            "v2$zz$50000$abcd",
+            "v2$00$999999999$abcd",
+            "v2$00$0$abcd",
+            "v2$onlyonepart",
+        ] {
+            assert_eq!(recovery_code_index(&[bad.to_string()], &codes[0]), None);
+        }
     }
 }

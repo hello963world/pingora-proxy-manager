@@ -681,7 +681,7 @@ async fn download_asn(data_dir: &Path) -> Result<(), String> {
     for url in asn_candidate_urls(crate::auth::now_unix()) {
         match client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                let gz = resp.bytes().await.map_err(|e| e.to_string())?;
+                let gz = crate::geoip::read_capped_body(resp, MAX_ASN_DB_BYTES).await?;
                 let mut decoder = flate2::read::GzDecoder::new(&gz[..]);
                 let mut mmdb = Vec::new();
                 decoder
@@ -742,7 +742,10 @@ async fn fetch_bot_ranges(data_dir: &Path) -> Result<(), String> {
             if !resp.status().is_success() {
                 return Err(format!("{url}: HTTP {}", resp.status()));
             }
-            resp.text().await.map_err(|e| format!("{url}: {e}"))
+            let bytes = crate::geoip::read_capped_body(resp, 4 * 1024 * 1024)
+                .await
+                .map_err(|e| format!("{url}: {e}"))?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
         }
     };
     // Each source independently: one failing source keeps its
@@ -1234,6 +1237,9 @@ pub struct GateInput<'a> {
     pub accept_language: Option<&'a str>,
     pub panel_managed: bool,
     pub host_bot_protection: bool,
+    /// Routed hostname: challenge + pass cookie are bound to it, so
+    /// solving on one protected host mints nothing for another.
+    pub host: &'a str,
 }
 
 pub enum GateAction {
@@ -1273,7 +1279,27 @@ pub fn effective_client_ip(
     peer
 }
 
-fn pass_cookie_valid(crypto: &Crypto, cookie_header: Option<&str>, ip: IpAddr) -> bool {
+fn normalize_bot_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Keyed puzzle-answer hash: HMAC under the server secret (context
+/// separated, host+salt bound). The plain salted SHA-256 it replaces
+/// let anyone holding the token brute-force the tiny answer space
+/// offline; without the secret the hash is not checkable.
+fn puzzle_hash(crypto: &Crypto, host: &str, salt: &str, answer: &str) -> String {
+    crypto.hmac(
+        "bot-puzzle",
+        &[host.as_bytes(), salt.as_bytes(), answer.as_bytes()],
+    )
+}
+
+fn pass_cookie_valid(
+    crypto: &Crypto,
+    cookie_header: Option<&str>,
+    ip: IpAddr,
+    host: &str,
+) -> bool {
     let Some(header) = cookie_header else {
         return false;
     };
@@ -1282,8 +1308,10 @@ fn pass_cookie_valid(crypto: &Crypto, cookie_header: Option<&str>, ip: IpAddr) -
         if let Some(value) = part.strip_prefix(&format!("{BOT_COOKIE}=")) {
             if let Some(payload) = verify_payload(crypto, "bot-pass", value.trim()) {
                 let ip_ok = payload["ip"].as_str() == Some(ip.to_string().as_str());
+                let host_ok =
+                    payload["host"].as_str() == Some(normalize_bot_host(host).as_str());
                 let exp_ok = payload["exp"].as_i64().map(|e| e > now_unix()).unwrap_or(false);
-                return ip_ok && exp_ok;
+                return ip_ok && host_ok && exp_ok;
             }
             return false;
         }
@@ -1326,7 +1354,7 @@ pub fn gate(input: &GateInput) -> GateAction {
         // Fail open rather than lock everyone out (boot logs it).
         return GateAction::Pass;
     };
-    if pass_cookie_valid(&crypto, input.cookie_header, ip) {
+    if pass_cookie_valid(&crypto, input.cookie_header, ip, input.host) {
         return GateAction::Pass;
     }
     if bot_ranges().is_good_bot(ip, input.user_agent) {
@@ -1356,13 +1384,15 @@ pub fn gate(input: &GateInput) -> GateAction {
     };
     let salt = format!("{:016x}", random_u64());
     let ret = safe_return_path(input.uri);
+    let host = normalize_bot_host(input.host);
     let payload = json!({
         "ip": ip.to_string(),
+        "host": host,
         "exp": now_unix() + CHALLENGE_TTL_SECS,
         "bits": difficulty.bits(),
         "ret": ret,
         "salt": salt,
-        "ph": puzzle.as_ref().map(|p| sha256_hex(format!("{salt}:{}", p.answer).as_bytes())),
+        "ph": puzzle.as_ref().map(|p| puzzle_hash(&crypto, &host, &salt, &p.answer.to_string())),
     });
     let token = sign_payload(&crypto, "bot-challenge", &payload);
     GateAction::Challenge(render_challenge_page(
@@ -1395,7 +1425,8 @@ pub struct VerifyOutcome {
 /// Success mints the IP-bound pass cookie and consumes the token
 /// (single-use; replays are refused). Failures are rate limited
 /// per IP; crossing the limit audits once.
-pub fn verify_challenge(ip: IpAddr, body: &Value, https: bool) -> VerifyOutcome {
+pub fn verify_challenge(ip: IpAddr, host: &str, body: &Value, https: bool) -> VerifyOutcome {
+    let host = normalize_bot_host(host);
     let fail = |status: u16, msg: &str| VerifyOutcome {
         status,
         body: json!({ "ok": false, "error": msg }),
@@ -1418,6 +1449,7 @@ pub fn verify_challenge(ip: IpAddr, body: &Value, https: bool) -> VerifyOutcome 
         return record_verify_failure(ip, fail(403, "invalid challenge"));
     };
     if payload["ip"].as_str() != Some(ip.to_string().as_str())
+        || payload["host"].as_str() != Some(host.as_str())
         || payload["exp"].as_i64().map(|e| e <= now).unwrap_or(true)
     {
         return record_verify_failure(ip, fail(403, "challenge expired"));
@@ -1438,7 +1470,7 @@ pub fn verify_challenge(ip: IpAddr, body: &Value, https: bool) -> VerifyOutcome 
                     .map(|s| s.trim().to_string())
             })
             .unwrap_or_default();
-        if sha256_hex(format!("{salt}:{answer}").as_bytes()) != ph {
+        if puzzle_hash(&crypto, &host, salt, &answer) != ph {
             return record_verify_failure(ip, fail(403, "puzzle answer incorrect"));
         }
     }
@@ -1452,6 +1484,7 @@ pub fn verify_challenge(ip: IpAddr, body: &Value, https: bool) -> VerifyOutcome 
     record_event("passed");
     let pass_payload = json!({
         "ip": ip.to_string(),
+        "host": host,
         "exp": now + PASS_TTL_SECS,
     });
     let cookie_value = sign_payload(&crypto, "bot-pass", &pass_payload);
@@ -1924,22 +1957,46 @@ mod tests {
     #[test]
     fn pass_cookie_ip_bound_and_expiring() {
         let crypto = test_crypto();
-        let payload = json!({"ip": "1.2.3.4", "exp": now_unix() + 3600});
+        let payload =
+            json!({"ip": "1.2.3.4", "host": "a.example.com", "exp": now_unix() + 3600});
         let value = sign_payload(&crypto, "bot-pass", &payload);
         let header = format!("other=x; {BOT_COOKIE}={value}; theme=dark");
-        assert!(pass_cookie_valid(&crypto, Some(&header), ip("1.2.3.4")));
-        assert!(!pass_cookie_valid(&crypto, Some(&header), ip("5.6.7.8")));
+        assert!(pass_cookie_valid(
+            &crypto,
+            Some(&header),
+            ip("1.2.3.4"),
+            "a.example.com"
+        ));
+        assert!(!pass_cookie_valid(
+            &crypto,
+            Some(&header),
+            ip("5.6.7.8"),
+            "a.example.com"
+        ));
+        // Host-bound: a pass minted for one host is worthless on another.
+        assert!(!pass_cookie_valid(
+            &crypto,
+            Some(&header),
+            ip("1.2.3.4"),
+            "b.example.com"
+        ));
         let expired = sign_payload(
             &crypto,
             "bot-pass",
-            &json!({"ip": "1.2.3.4", "exp": now_unix() - 10}),
+            &json!({"ip": "1.2.3.4", "host": "a.example.com", "exp": now_unix() - 10}),
         );
         assert!(!pass_cookie_valid(
             &crypto,
             Some(&format!("{BOT_COOKIE}={expired}")),
-            ip("1.2.3.4")
+            ip("1.2.3.4"),
+            "a.example.com"
         ));
-        assert!(!pass_cookie_valid(&crypto, None, ip("1.2.3.4")));
+        assert!(!pass_cookie_valid(
+            &crypto,
+            None,
+            ip("1.2.3.4"),
+            "a.example.com"
+        ));
     }
 
     #[test]
@@ -1981,8 +2038,22 @@ mod tests {
             let p = make_puzzle();
             assert!(!p.expression.is_empty());
             let salt = "abcd1234";
-            let hash = sha256_hex(format!("{salt}:{}", p.answer).as_bytes());
-            assert_ne!(hash, sha256_hex(format!("{salt}:{}", p.answer + 1).as_bytes()));
+            let crypto = test_crypto();
+            let hash = puzzle_hash(&crypto, "a.example.com", salt, &p.answer.to_string());
+            // Keyed + host-bound: wrong answer, wrong host, and the
+            // old plain salted SHA-256 all differ.
+            assert_ne!(
+                hash,
+                puzzle_hash(&crypto, "a.example.com", salt, &(p.answer + 1).to_string())
+            );
+            assert_ne!(
+                hash,
+                puzzle_hash(&crypto, "b.example.com", salt, &p.answer.to_string())
+            );
+            assert_ne!(
+                hash,
+                sha256_hex(format!("{salt}:{}", p.answer).as_bytes())
+            );
             let svg = puzzle_svg(&p.expression);
             assert!(svg.starts_with("<svg"));
             assert!(svg.contains("<text"));

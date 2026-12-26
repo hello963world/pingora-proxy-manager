@@ -61,6 +61,15 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// On stop, in-flight connections get this long to finish on their own.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const PUMP_BUF: usize = 16 * 1024;
+/// Connection caps: per stream and across all streams. Excess
+/// connections are accepted-then-closed immediately, never queued
+/// unboundedly behind a slow upstream.
+pub const MAX_CONNECTIONS_PER_STREAM: usize = 256;
+pub const MAX_CONNECTIONS_GLOBAL: usize = 1024;
+static GLOBAL_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+/// A write that cannot complete in this long (peer not reading)
+/// tears the connection down instead of pinning buffers forever.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The parts of a stream that decide its listener. Two specs that differ
 /// in any field cannot share a running listener — the stream restarts.
@@ -174,6 +183,10 @@ pub enum ListenerStatus {
 struct ConnTracker {
     count: AtomicUsize,
     drained: Notify,
+    /// Live connection task handles, so stop can actually close
+    /// in-flight connections (aborting the listener task alone
+    /// leaves spawned connection tasks running).
+    handles: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 struct ConnGuard(Arc<ConnTracker>);
@@ -183,11 +196,59 @@ impl ConnTracker {
         Arc::new(ConnTracker {
             count: AtomicUsize::new(0),
             drained: Notify::new(),
+            handles: std::sync::Mutex::new(Vec::new()),
         })
     }
-    fn track(self: &Arc<Self>) -> ConnGuard {
-        self.count.fetch_add(1, Ordering::SeqCst);
-        ConnGuard(self.clone())
+    /// Acquire a connection slot under the per-stream and global
+    /// caps; None = over cap, caller closes the socket at once.
+    fn try_track(self: &Arc<Self>) -> Option<ConnGuard> {
+        self.try_track_capped(MAX_CONNECTIONS_PER_STREAM, MAX_CONNECTIONS_GLOBAL)
+    }
+    fn try_track_capped(
+        self: &Arc<Self>,
+        per_stream_cap: usize,
+        global_cap: usize,
+    ) -> Option<ConnGuard> {
+        loop {
+            let cur = self.count.load(Ordering::SeqCst);
+            if cur >= per_stream_cap {
+                return None;
+            }
+            if self
+                .count
+                .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        loop {
+            let cur = GLOBAL_CONNECTIONS.load(Ordering::SeqCst);
+            if cur >= global_cap {
+                self.count.fetch_sub(1, Ordering::SeqCst);
+                return None;
+            }
+            if GLOBAL_CONNECTIONS
+                .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        Some(ConnGuard(self.clone()))
+    }
+    fn register(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut handles = self.handles.lock().unwrap();
+        handles.retain(|h| !h.is_finished());
+        handles.push(handle);
+    }
+    /// Abort every live connection task; dropping their sockets
+    /// closes both directions.
+    fn abort_all(&self) {
+        let handles: Vec<_> = std::mem::take(&mut *self.handles.lock().unwrap());
+        for handle in handles {
+            handle.abort();
+        }
     }
     fn live(&self) -> usize {
         self.count.load(Ordering::SeqCst)
@@ -196,6 +257,7 @@ impl ConnTracker {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
+        GLOBAL_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
         if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.0.drained.notify_waiters();
         }
@@ -224,15 +286,16 @@ where
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 total += n as u64;
-                if write.write_all(&buf[..n]).await.is_err() {
-                    break;
+                match tokio::time::timeout(WRITE_TIMEOUT, write.write_all(&buf[..n])).await {
+                    Ok(Ok(())) => {}
+                    _ => break, // write error or write timeout
                 }
             }
             Ok(Err(_)) => break,
             Err(_) => break, // idle timeout
         }
     }
-    let _ = write.shutdown().await;
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, write.shutdown()).await;
     total
 }
 
@@ -255,10 +318,9 @@ async fn handle_conn(
     spec: StreamSpec,
     mut client: TcpStream,
     peer: SocketAddr,
-    tracker: Arc<ConnTracker>,
+    _guard: ConnGuard,
     allow_private: Arc<AtomicBool>,
 ) {
-    let _guard = tracker.track();
     let started = Instant::now();
     let target = format!("{}:{}", spec.forward_host, spec.forward_port);
     // Resolve ONCE, check the resolved addresses, connect to that
@@ -341,17 +403,24 @@ async fn listener_main(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((client, peer)) => {
+                        let Some(guard) = tracker.try_track() else {
+                            log::warn!(
+                                "stream {id}: connection cap reached, refusing {peer}"
+                            );
+                            drop(client);
+                            continue;
+                        };
                         let spec = spec.clone();
-                        let tracker = tracker.clone();
                         let allow_private = allow_private.clone();
-                        tokio::spawn(handle_conn(
+                        let handle = tokio::spawn(handle_conn(
                             id,
                             spec,
                             client,
                             peer,
-                            tracker,
+                            guard,
                             allow_private,
                         ));
+                        tracker.register(handle);
                     }
                     Err(e) => {
                         log::warn!("stream {id}: accept on :{} failed: {e}", spec.incoming_port);
@@ -372,9 +441,19 @@ async fn listener_main(
     }
     if tracker.live() > 0 {
         log::warn!(
-            "stream {id}: stop grace expired with {} connection(s) still open",
+            "stream {id}: stop grace expired with {} connection(s) still open; closing them",
             tracker.live()
         );
+        // Actually close in-flight connections: aborting only this
+        // listener task would leave spawned connection tasks (and
+        // their sockets) alive indefinitely.
+        tracker.abort_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while tracker.live() > 0 && Instant::now() < deadline {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(50), tracker.drained.notified())
+                    .await;
+        }
     }
     log::info!("stream {id}: listener on :{} stopped", spec.incoming_port);
 }
@@ -636,6 +715,40 @@ mod tests {
         assert_eq!(d.restart, vec![(2, spec(6002))]);
         // Identical sets: empty diff.
         assert_eq!(diff(&want, &want), Diff::default());
+    }
+
+    #[test]
+    fn connection_caps_per_stream_and_global() {
+        let tracker = ConnTracker::new();
+        let g1 = tracker.try_track_capped(2, usize::MAX).unwrap();
+        let _g2 = tracker.try_track_capped(2, usize::MAX).unwrap();
+        assert!(tracker.try_track_capped(2, usize::MAX).is_none());
+        drop(g1);
+        assert!(tracker.try_track_capped(2, usize::MAX).is_some());
+        // Global cap: 0 means no slot even on an idle stream.
+        let fresh = ConnTracker::new();
+        assert!(fresh.try_track_capped(10, 0).is_none());
+        assert_eq!(fresh.live(), 0, "failed acquire must not leak a slot");
+    }
+
+    #[tokio::test]
+    async fn abort_all_closes_connection_tasks() {
+        let tracker = ConnTracker::new();
+        let guard = tracker.try_track().unwrap();
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        tracker.register(handle);
+        assert_eq!(tracker.live(), 1);
+        tracker.abort_all();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tracker.live() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("aborted connection task must release its slot");
     }
 
     #[test]

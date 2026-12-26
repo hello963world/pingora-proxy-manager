@@ -211,6 +211,28 @@ fn candidate_urls(now: i64) -> Vec<String> {
         .collect()
 }
 
+/// Read a response body with a hard cap, streaming chunk by chunk:
+/// a hostile/broken origin cannot exhaust memory with an unbounded
+/// (or lying-Content-Length) body. Shared with stealth.rs downloads.
+pub(crate) async fn read_capped_body(
+    mut resp: reqwest::Response,
+    cap: u64,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > cap {
+            return Err(format!("download exceeds size cap ({len} > {cap} bytes)"));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() as u64 + chunk.len() as u64 > cap {
+            return Err(format!("download exceeds size cap ({cap} bytes)"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Download the newest available DB-IP country-lite file, gunzip,
 /// validate, and atomically install it. On any failure the previous
 /// database stays exactly as it was.
@@ -224,7 +246,12 @@ async fn download_and_install(data_dir: &Path) -> Result<(), String> {
     for url in candidate_urls(now_unix()) {
         match client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                let gz = resp.bytes().await.map_err(|e| e.to_string())?;
+                // Compressed body capped too (streaming), not just
+                // the decompressed output.
+                let gz = match read_capped_body(resp, MAX_DB_BYTES).await {
+                    Ok(gz) => gz,
+                    Err(e) => return Err(e),
+                };
                 let mut decoder = flate2::read::GzDecoder::new(&gz[..]);
                 let mut mmdb = Vec::new();
                 decoder

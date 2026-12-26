@@ -129,10 +129,12 @@ export function ConfirmDelete({
 	onCancel,
 	onConfirm,
 	name,
+	busy,
 }: {
 	onCancel: () => void;
 	onConfirm: () => void;
 	name?: string;
+	busy?: boolean;
 }) {
 	const { t } = useLocale();
 	return (
@@ -145,6 +147,7 @@ export function ConfirmDelete({
 			body={name ? t("confirmDeleteNamed").replace("{name}", name) : t("confirmDelete")}
 			confirmLabel={t("delete")}
 			cancelLabel={t("cancel")}
+			busy={busy}
 		/>
 	);
 }

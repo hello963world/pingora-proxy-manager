@@ -1,0 +1,26 @@
+# Build context hygiene: the image needs only server/ sources and the
+# prebuilt web/dist. Everything else — VCS data, credentials, local
+# state, release tarballs, test fixtures — stays out of the context so
+# it can never be copied into an image layer by accident.
+.git
+.github
+.env
+*.pem
+*.key
+data/
+letsencrypt/
+releases/
+deploy/
+tests/
+test-site/
+docs/
+cli/
+web/node_modules/
+web/src/
+server/target/
+target/
+*.tar
+*.tar.gz
+*.log
+.tmp/
+__pycache__/

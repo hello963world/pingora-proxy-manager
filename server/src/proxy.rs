@@ -33,15 +33,75 @@ pub fn load_snapshot(path: &std::path::Path) -> Option<Snapshot> {
     serde_json::from_str(&body).ok()
 }
 
-fn request_host(session: &Session) -> String {
-    if let Some(h) = session.req_header().uri.host() {
-        return h.to_lowercase();
-    }
+/// Normalize an authority/Host value to a bare lowercase hostname:
+/// strips brackets/port and a trailing root dot.
+fn normalize_host(raw: &str) -> String {
+    let raw = raw.trim();
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        raw.split(':').next().unwrap_or(raw)
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn host_header(session: &Session) -> Option<String> {
     session
         .get_header(http::header::HOST)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(':').next().unwrap_or(s).to_lowercase())
-        .unwrap_or_default()
+        .map(normalize_host)
+        .filter(|h| !h.is_empty())
+}
+
+fn request_host(session: &Session) -> String {
+    if let Some(h) = session.req_header().uri.host() {
+        return normalize_host(h);
+    }
+    host_header(session).unwrap_or_default()
+}
+
+/// Absolute-form authority must agree with the Host header and with
+/// this listener's scheme; a mismatch is a smuggling/routing
+/// confusion attempt (route by one name, upstream sees another).
+fn absolute_form_mismatch(session: &Session, tls: bool) -> bool {
+    let uri = &session.req_header().uri;
+    let Some(authority_host) = uri.host() else {
+        return false;
+    };
+    if let Some(scheme) = uri.scheme_str() {
+        let expected = if tls { "https" } else { "http" };
+        if !scheme.eq_ignore_ascii_case(expected) {
+            return true;
+        }
+    }
+    match host_header(session) {
+        Some(h) => h != normalize_host(authority_host),
+        None => false,
+    }
+}
+
+/// SNI captured at handshake-complete (see DynamicCertStore).
+pub struct SniHost(pub String);
+
+fn sni_host(session: &Session) -> Option<String> {
+    session
+        .as_downstream()
+        .digest()?
+        .ssl_digest
+        .as_ref()?
+        .extension
+        .get::<SniHost>()
+        .map(|s| normalize_host(&s.0))
+        .filter(|h| !h.is_empty())
+}
+
+fn path_and_query(session: &Session) -> String {
+    session
+        .req_header()
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string())
 }
 
 fn client_ip(session: &Session) -> Option<IpAddr> {
@@ -172,7 +232,12 @@ fn basic_credentials(session: &Session) -> Option<(String, String)> {
         .get_header(http::header::AUTHORIZATION)?
         .to_str()
         .ok()?;
-    let b64 = value.strip_prefix("Basic ")?;
+    // Auth scheme is case-insensitive (RFC 9110): "basic"/"BASIC"
+    // are the same credentials, not a different scheme.
+    let (scheme, b64) = value.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
     let raw = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
         .ok()?;
@@ -207,15 +272,30 @@ fn acme_challenge_answer(
     Some(store.get(token))
 }
 
+pub(crate) const HSTS_VALUE: &str = "max-age=31536000; includeSubDomains";
+
 async fn respond_text(
     session: &mut Session,
     status: StatusCode,
     content_type: &str,
     body: &str,
 ) -> Result<bool> {
-    let mut resp = ResponseHeader::build(status, Some(2))?;
+    respond_text_hsts(session, status, content_type, body, false).await
+}
+
+async fn respond_text_hsts(
+    session: &mut Session,
+    status: StatusCode,
+    content_type: &str,
+    body: &str,
+    hsts: bool,
+) -> Result<bool> {
+    let mut resp = ResponseHeader::build(status, Some(3))?;
     resp.insert_header("Content-Type", content_type)?;
     resp.insert_header("Content-Length", body.len().to_string())?;
+    if hsts {
+        resp.insert_header("Strict-Transport-Security", HSTS_VALUE)?;
+    }
     session.write_response_header(Box::new(resp), false).await?;
     session
         .write_response_body(Some(bytes::Bytes::copy_from_slice(body.as_bytes())), true)
@@ -248,9 +328,24 @@ async fn respond_branded(
     error_pages_enabled: bool,
     extra_headers: &[(&'static str, String)],
 ) -> Result<bool> {
+    respond_branded_hsts(session, status, error_pages_enabled, extra_headers, false).await
+}
+
+async fn respond_branded_hsts(
+    session: &mut Session,
+    status: u16,
+    error_pages_enabled: bool,
+    extra_headers: &[(&'static str, String)],
+    hsts: bool,
+) -> Result<bool> {
     let host = request_host(session);
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     if !errpage::brand_decision(error_pages_enabled, &host) {
+        if hsts {
+            let mut headers: Vec<(&'static str, String)> = extra_headers.to_vec();
+            headers.push(("Strict-Transport-Security", HSTS_VALUE.to_string()));
+            return respond(session, code, &headers).await;
+        }
         return respond(session, code, extra_headers).await;
     }
     let body = errpage::render(
@@ -263,6 +358,9 @@ async fn respond_branded(
     resp.insert_header("Content-Type", "text/html; charset=utf-8")?;
     resp.insert_header("Content-Length", body.len().to_string())?;
     resp.insert_header("Cache-Control", "no-store")?;
+    if hsts {
+        resp.insert_header("Strict-Transport-Security", HSTS_VALUE)?;
+    }
     for (k, v) in extra_headers {
         resp.insert_header(*k, v.clone())?;
     }
@@ -274,11 +372,19 @@ async fn respond_branded(
 }
 
 async fn redirect_to_https(session: &mut Session, host: &str) -> Result<bool> {
-    let uri = session.req_header().uri.to_string();
+    // 308 (method/body preserved, unlike 301) and path+query only:
+    // an absolute-form request URI must never be spliced after the
+    // host (`https://hosthttp://evil/...`).
+    let pq = path_and_query(session);
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
     respond(
         session,
-        StatusCode::MOVED_PERMANENTLY,
-        &[("Location", format!("https://{host}{uri}"))],
+        StatusCode::PERMANENT_REDIRECT,
+        &[("Location", format!("https://{authority}{pq}"))],
     )
     .await
 }
@@ -341,6 +447,7 @@ pub struct Ctx {
     request_has_authorization: bool,
     request_has_cookie: bool,
     request_has_range: bool,
+    request_has_query: bool,
     /// Client Accept suggests an HTML navigation (text/html or */*).
     request_accepts_html: bool,
     /// Live streaming encoder once response_filter decided to
@@ -390,6 +497,45 @@ const SPOOFABLE_HEADERS: &[&str] = &[
     "fastly-client-ip",
     "x-azure-clientip",
     "x-envoy-external-address",
+    // Identity headers injected by auth proxies (oauth2-proxy,
+    // Authelia, Traefik forwardAuth, Pomerium, cloud IAPs): an
+    // upstream trusting these must only ever see values from a real
+    // auth proxy in front of it, never from the client through us.
+    "x-forwarded-client-ip",
+    "x-forwarded-user",
+    "x-forwarded-email",
+    "x-forwarded-groups",
+    "x-forwarded-access-token",
+    "x-forwarded-preferred-username",
+    "x-auth-request-user",
+    "x-auth-request-email",
+    "x-auth-request-groups",
+    "x-auth-request-access-token",
+    "x-auth-request-preferred-username",
+    "x-remote-user",
+    "x-remote-addr",
+    "x-remote-host",
+    "remote-user",
+    "remote-groups",
+    "remote-email",
+    "remote-name",
+    "x-webauth-user",
+    "x-auth-user",
+    "x-auth-email",
+    "cf-access-authenticated-user-email",
+    "x-ms-client-principal",
+    "x-ms-client-principal-id",
+    "x-ms-client-principal-name",
+    "x-arr-clientcert",
+];
+
+/// Header-name prefixes that are always auth-proxy identity
+/// assertions, whatever the exact suffix.
+const SPOOFABLE_PREFIXES: &[&str] = &[
+    "x-auth-request-",
+    "x-pomerium-",
+    "x-amzn-oidc-",
+    "x-goog-authenticated-user-",
 ];
 
 fn sanitize_upstream_headers(
@@ -407,6 +553,15 @@ fn sanitize_upstream_headers(
     // downstream connection.
     for h in SPOOFABLE_HEADERS {
         let _ = req.remove_header(*h);
+    }
+    let prefixed: Vec<String> = req
+        .headers
+        .keys()
+        .map(|k| k.as_str().to_ascii_lowercase())
+        .filter(|k| SPOOFABLE_PREFIXES.iter().any(|p| k.starts_with(p)))
+        .collect();
+    for h in prefixed {
+        let _ = req.remove_header(h.as_str());
     }
     req.insert_header("X-Forwarded-Proto", proto)?;
     req.insert_header("X-Forwarded-Host", host.to_string())?;
@@ -455,6 +610,7 @@ async fn serve_branding_static(
     host_id: i64,
     path: &str,
     behind_access_list: bool,
+    hsts: bool,
 ) -> Result<bool> {
     let method = session.req_header().method.clone();
     if method != http::Method::GET && method != http::Method::HEAD {
@@ -495,6 +651,9 @@ async fn serve_branding_static(
             let mut resp = ResponseHeader::build(StatusCode::NOT_MODIFIED, Some(2))?;
             resp.insert_header("ETag", etag)?;
             resp.insert_header("Cache-Control", cache)?;
+            if hsts {
+                resp.insert_header("Strict-Transport-Security", HSTS_VALUE)?;
+            }
             session.write_response_header(Box::new(resp), true).await?;
             return Ok(true);
         }
@@ -505,6 +664,9 @@ async fn serve_branding_static(
     resp.insert_header("ETag", etag)?;
     resp.insert_header("Cache-Control", cache)?;
     resp.insert_header("X-Content-Type-Options", "nosniff")?;
+    if hsts {
+        resp.insert_header("Strict-Transport-Security", HSTS_VALUE)?;
+    }
     session.write_response_header(Box::new(resp), false).await?;
     session
         .write_response_body(
@@ -1266,6 +1428,19 @@ fn probe_one(cfg: &ProbeConfig, member: &Upstream) -> bool {
     }
 }
 
+/// Segment-boundary location match: `/api` matches `/api` and
+/// `/api/...` but never `/apixyz`; `/` (and empty) match all.
+fn location_matches(location: &str, path: &str) -> bool {
+    if location.is_empty() || location == "/" {
+        return true;
+    }
+    let loc = location.trim_end_matches('/');
+    path == loc
+        || path
+            .strip_prefix(loc)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 impl ManagerProxy {
     /// Longest-prefix location match for `path`, if any. A matching
     /// location is the most specific routing rule and wins over geo
@@ -1273,7 +1448,7 @@ impl ManagerProxy {
     fn location_upstream(host_entry: &ProxyHost, path: &str) -> Option<(String, String, u16)> {
         let mut best: Option<&crate::model::Location> = None;
         for loc in &host_entry.locations {
-            if path.starts_with(&loc.path)
+            if location_matches(&loc.path, path)
                 && best.map(|b| loc.path.len() > b.path.len()).unwrap_or(true)
             {
                 best = Some(loc);
@@ -1319,6 +1494,7 @@ impl ProxyHttp for ManagerProxy {
             request_has_authorization: false,
             request_has_cookie: false,
             request_has_range: false,
+            request_has_query: false,
             request_accepts_html: false,
             encoder: None,
             branding_enabled: false,
@@ -1339,6 +1515,24 @@ impl ProxyHttp for ManagerProxy {
         let uri = session.req_header().uri.to_string();
         let path = session.req_header().uri.path().to_string();
         let snap = self.snapshot.read().unwrap().clone();
+        if absolute_form_mismatch(session, self.tls) {
+            return respond(session, StatusCode::BAD_REQUEST, &[]).await;
+        }
+        // SNI/Host mismatch: the certificate was selected for the
+        // SNI name; routing by a different Host would serve another
+        // vhost under this connection's TLS identity. 421 per RFC.
+        if self.tls {
+            if let Some(sni) = sni_host(session) {
+                if sni != host {
+                    return respond(
+                        session,
+                        StatusCode::from_u16(421).unwrap(),
+                        &[],
+                    )
+                    .await;
+                }
+            }
+        }
 
         // ACME HTTP-01 challenges come before everything else on plain
         // HTTP (ACME.md §5): the CA arrives over HTTP, a redirect would
@@ -1372,7 +1566,12 @@ impl ProxyHttp for ManagerProxy {
                 return redirect_to_https(session, &host).await;
             }
             let target = if redir.preserve_path {
-                format!("{}://{}{}", redir.forward_scheme, redir.forward_domain, uri)
+                format!(
+                    "{}://{}{}",
+                    redir.forward_scheme,
+                    redir.forward_domain,
+                    path_and_query(session)
+                )
             } else {
                 format!("{}://{}/", redir.forward_scheme, redir.forward_domain)
             };
@@ -1405,12 +1604,15 @@ impl ProxyHttp for ManagerProxy {
                             .any(|d| crate::model::domain_matches(d, &host))
                 }) {
                     let enabled_pages = disabled.error_pages;
-                    return respond_branded(session, 503, enabled_pages, &[]).await;
+                    let hsts = self.tls && disabled.hsts_enabled;
+                    return respond_branded_hsts(session, 503, enabled_pages, &[], hsts).await;
                 }
                 return respond_branded(session, 404, true, &[]).await;
             }
         };
         ctx.error_pages = entry.error_pages;
+        ctx.hsts = entry.hsts_enabled;
+        let hsts = self.tls && entry.hsts_enabled;
         let panel_managed = snap.is_panel_host(entry.id);
         let stealth_cfg = crate::stealth::current_config();
 
@@ -1423,18 +1625,18 @@ impl ProxyHttp for ManagerProxy {
             && !stealth_cfg.secret_path.is_empty()
             && crate::stealth::strip_secret_prefix(&path, &stealth_cfg.secret_path).is_none()
         {
-            return respond(
-                session,
-                StatusCode::FOUND,
-                &[("Location", stealth_cfg.decoy_redirect_url.clone())],
-            )
-            .await;
+            let mut headers = vec![("Location", stealth_cfg.decoy_redirect_url.clone())];
+            if hsts {
+                headers.push(("Strict-Transport-Security", HSTS_VALUE.to_string()));
+            }
+            return respond(session, StatusCode::FOUND, &headers).await;
         }
 
         // Bot-challenge verification endpoint (Wave L): intercepted
         // before upstream routing on protected hosts; on the panel
         // host it lives under the secret prefix when one is set.
         if stealth_cfg.bot_enabled
+            && (panel_managed || entry.bot_protection)
             && crate::stealth::is_verify_path(&path, &stealth_cfg.secret_path, panel_managed)
         {
             if session.req_header().method != http::Method::POST {
@@ -1455,7 +1657,7 @@ impl ProxyHttp for ManagerProxy {
                 header_str(session, "x-forwarded-for").as_deref(),
                 header_str(session, "cf-connecting-ip").as_deref(),
             );
-            let outcome = crate::stealth::verify_challenge(ip, &parsed, self.tls);
+            let outcome = crate::stealth::verify_challenge(ip, &host, &parsed, self.tls);
             let status =
                 StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let text = outcome.body.to_string();
@@ -1463,6 +1665,9 @@ impl ProxyHttp for ManagerProxy {
             resp.insert_header("Content-Type", "application/json")?;
             resp.insert_header("Content-Length", text.len().to_string())?;
             resp.insert_header("Cache-Control", "no-store")?;
+            if hsts {
+                resp.insert_header("Strict-Transport-Security", HSTS_VALUE)?;
+            }
             if let Some(cookie) = &outcome.set_cookie {
                 resp.insert_header("Set-Cookie", cookie.clone())?;
             }
@@ -1491,20 +1696,22 @@ impl ProxyHttp for ManagerProxy {
                         }
                     }
                     crate::ddos::Decision::RateLimited { retry_after_secs } => {
-                        return respond_branded(
+                        return respond_branded_hsts(
                             session,
                             429,
                             entry.error_pages,
                             &[("Retry-After", retry_after_secs.to_string())],
+                            hsts,
                         )
                         .await;
                     }
                     crate::ddos::Decision::Banned { retry_after_secs } => {
-                        return respond_branded(
+                        return respond_branded_hsts(
                             session,
                             403,
                             entry.error_pages,
                             &[("Retry-After", retry_after_secs.to_string())],
+                            hsts,
                         )
                         .await;
                     }
@@ -1517,7 +1724,7 @@ impl ProxyHttp for ManagerProxy {
         // probes never reach a scan-banning upstream on either
         // scheme. Opt-in per host only.
         if entry.exploit_block_strict && is_strict_exploit_uri(&uri) {
-            return respond(session, StatusCode::FORBIDDEN, &[]).await;
+            return respond_branded_hsts(session, 403, entry.error_pages, &[], hsts).await;
         }
 
         // Plain-HTTP instance: only an explicit Force SSL upgrades
@@ -1561,15 +1768,17 @@ impl ProxyHttp for ManagerProxy {
                 accept_language: lang.as_deref(),
                 panel_managed,
                 host_bot_protection: entry.bot_protection,
+                host: &host,
             });
             match action {
                 crate::stealth::GateAction::Pass => {}
                 crate::stealth::GateAction::ForbiddenJson => {
-                    return respond_text(
+                    return respond_text_hsts(
                         session,
                         StatusCode::FORBIDDEN,
                         "application/json",
                         "{\"error\":\"bot_challenge_required\"}",
+                        hsts,
                     )
                     .await;
                 }
@@ -1578,6 +1787,9 @@ impl ProxyHttp for ManagerProxy {
                     resp.insert_header("Content-Type", "text/html; charset=utf-8")?;
                     resp.insert_header("Content-Length", page.len().to_string())?;
                     resp.insert_header("Cache-Control", "no-store")?;
+                    if hsts {
+                        resp.insert_header("Strict-Transport-Security", HSTS_VALUE)?;
+                    }
                     session.write_response_header(Box::new(resp), false).await?;
                     session
                         .write_response_body(Some(bytes::Bytes::from(page)), true)
@@ -1588,7 +1800,7 @@ impl ProxyHttp for ManagerProxy {
         }
 
         if entry.block_exploits && is_exploit_uri(&uri) {
-            return respond(session, StatusCode::FORBIDDEN, &[]).await;
+            return respond_branded_hsts(session, 403, entry.error_pages, &[], hsts).await;
         }
 
         if !entry.websocket_support {
@@ -1598,13 +1810,23 @@ impl ProxyHttp for ManagerProxy {
                 .map(|v| v.eq_ignore_ascii_case("websocket"))
                 .unwrap_or(false);
             if is_ws {
-                return respond_branded(session, 400, entry.error_pages, &[]).await;
+                return respond_branded_hsts(session, 400, entry.error_pages, &[], hsts).await;
             }
         }
 
-        // Access list: IP rules + HTTP Basic Auth.
+        // Access list: IP rules + HTTP Basic Auth. A dangling
+        // access_list_id (list deleted / snapshot inconsistent)
+        // fails CLOSED: the operator attached a restriction, so
+        // serving unrestricted would silently drop it.
         if let Some(list_id) = entry.access_list_id {
-            if let Some(list) = snap.access_list(list_id) {
+            let Some(list) = snap.access_list(list_id) else {
+                log::error!(
+                    "proxy host {} references missing access list {list_id}; refusing",
+                    entry.id
+                );
+                return respond_branded_hsts(session, 503, entry.error_pages, &[], hsts).await;
+            };
+            {
                 let ip = client_ip(session).unwrap_or(IpAddr::from([0, 0, 0, 0]));
                 let creds = basic_credentials(session);
                 let cred_ref = creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
@@ -1617,18 +1839,19 @@ impl ProxyHttp for ManagerProxy {
                     // so the browser prompt still works.
                     let ip_ok = list.clients.is_empty() || access::ip_allowed(list, ip);
                     if !ip_ok && !list.satisfy_any {
-                        return respond_branded(session, 403, entry.error_pages, &[]).await;
+                        return respond_branded_hsts(session, 403, entry.error_pages, &[], hsts).await;
                     }
                     if !list.auth_items.is_empty() {
-                        return respond_branded(
+                        return respond_branded_hsts(
                             session,
                             401,
                             entry.error_pages,
                             &[("WWW-Authenticate", "Basic realm=\"restricted\"".to_string())],
+                            hsts,
                         )
                         .await;
                     }
-                    return respond_branded(session, 403, entry.error_pages, &[]).await;
+                    return respond_branded_hsts(session, 403, entry.error_pages, &[], hsts).await;
                 }
                 ctx.strip_auth = !list.pass_auth;
             }
@@ -1644,6 +1867,7 @@ impl ProxyHttp for ManagerProxy {
                 entry.id,
                 &path,
                 entry.access_list_id.is_some(),
+                hsts,
             )
             .await?
         {
@@ -1663,6 +1887,7 @@ impl ProxyHttp for ManagerProxy {
         ctx.request_has_authorization = session.get_header(http::header::AUTHORIZATION).is_some();
         ctx.request_has_cookie = session.get_header(http::header::COOKIE).is_some();
         ctx.request_has_range = session.get_header(http::header::RANGE).is_some();
+        ctx.request_has_query = session.req_header().uri.query().is_some();
         ctx.request_accepts_html = match header_str(session, "accept") {
             None => true,
             Some(accept) => accept.split(',').any(|part| {
@@ -1826,6 +2051,8 @@ impl ProxyHttp for ManagerProxy {
             && ctx.request_accepts_html
             && branding::may_be_html_path(&ctx.request_path);
         if (ctx.compression_enabled
+            && !ctx.request_has_authorization
+            && !ctx.request_has_cookie
             && compress::negotiate(ctx.accept_encoding.as_deref()).is_some())
             || branding_identity
         {
@@ -1852,10 +2079,8 @@ impl ProxyHttp for ManagerProxy {
             member.mark_success();
         }
         if self.tls && ctx.hsts {
-            upstream_response.insert_header(
-                "Strict-Transport-Security",
-                "max-age=31536000; includeSubDomains",
-            )?;
+            upstream_response
+                .insert_header("Strict-Transport-Security", HSTS_VALUE)?;
         }
         fn header(resp: &ResponseHeader, name: &str) -> Option<String> {
             resp.headers
@@ -1869,15 +2094,24 @@ impl ProxyHttp for ManagerProxy {
         // Cache-Control and the response is not an API/auth answer
         // (compress::cache_control_to_inject enforces all of it).
         if ctx.cache_headers_enabled {
+            let other_cache_headers = ["expires", "pragma", "surrogate-control", "vary"]
+                .iter()
+                .any(|h| upstream_response.headers.contains_key(*h));
+            let cache_path = if ctx.request_has_query {
+                format!("{}?x", ctx.request_path)
+            } else {
+                ctx.request_path.clone()
+            };
             if let Some(value) = compress::cache_control_to_inject(
                 &ctx.request_method,
-                &ctx.request_path,
+                &cache_path,
                 status,
                 content_type.as_deref(),
                 header(upstream_response, "cache-control").as_deref(),
                 upstream_response.headers.contains_key("set-cookie"),
                 ctx.request_has_authorization,
                 ctx.request_has_cookie,
+                other_cache_headers,
             ) {
                 upstream_response.insert_header("Cache-Control", value)?;
             }
@@ -1895,6 +2129,9 @@ impl ProxyHttp for ManagerProxy {
                 cache_control.as_deref(),
                 content_length,
                 ctx.request_has_range,
+                ctx.request_has_authorization,
+                ctx.request_has_cookie,
+                upstream_response.headers.contains_key("set-cookie"),
             );
         let negotiated = if compressible {
             compress::negotiate(ctx.accept_encoding.as_deref())
@@ -2171,7 +2408,10 @@ impl ProxyHttp for ManagerProxy {
             };
         };
         ctx.final_status = Some(status);
-        if let Err(write_err) = respond_branded(session, status, ctx.error_pages, &[]).await {
+        if let Err(write_err) =
+            respond_branded_hsts(session, status, ctx.error_pages, &[], self.tls && ctx.hsts)
+                .await
+        {
             log::error!("failed to send branded error page downstream: {write_err}");
         }
         FailToProxy {
@@ -2212,7 +2452,7 @@ impl ProxyHttp for ManagerProxy {
             host,
             ip,
             method,
-            uri,
+            crate::reqlog::redact_path(&uri),
             status,
             self.tls
         );
@@ -2384,6 +2624,17 @@ impl TlsAccept for DynamicCertStore {
             }
         }
     }
+
+    async fn handshake_complete_callback(
+        &self,
+        ssl: &SslRef,
+    ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        ssl.servername(pingora::tls::ssl::NameType::HOST_NAME)
+            .map(|name| {
+                std::sync::Arc::new(SniHost(name.to_string()))
+                    as std::sync::Arc<dyn std::any::Any + Send + Sync>
+            })
+    }
 }
 
 #[cfg(test)]
@@ -2455,6 +2706,15 @@ mod tests {
         );
         assert_eq!(
             first("/api/v1"),
+            ("http".to_string(), "10.0.0.3".to_string(), 9000)
+        );
+        // Segment boundary: /api must not capture /apixyz.
+        assert_eq!(
+            first("/apixyz"),
+            ("http".to_string(), "127.0.0.1".to_string(), 3000)
+        );
+        assert_eq!(
+            first("/api"),
             ("http".to_string(), "10.0.0.3".to_string(), 9000)
         );
         // No location match: legacy single forward target.
@@ -3000,6 +3260,15 @@ mod tests {
             "X-Host",
             "X-Cluster-Client-Ip",
             "Fastly-Client-Ip",
+            "X-Forwarded-Client-IP",
+            "X-Auth-Request-User",
+            "X-Auth-Request-Groups",
+            "X-Remote-User",
+            "X-Remote-Addr",
+            "X-Forwarded-User",
+            "Remote-Email",
+            "X-Pomerium-Claim-Email",
+            "X-Amzn-Oidc-Identity",
         ] {
             req.insert_header(h, "evil.example.com").unwrap();
         }
@@ -3024,11 +3293,32 @@ mod tests {
             "x-host",
             "x-cluster-client-ip",
             "fastly-client-ip",
+            "x-forwarded-client-ip",
+            "x-auth-request-user",
+            "x-auth-request-groups",
+            "x-remote-user",
+            "x-remote-addr",
+            "x-forwarded-user",
+            "remote-email",
+            "x-pomerium-claim-email",
+            "x-amzn-oidc-identity",
         ] {
             assert_eq!(get(h), None, "{h} must be stripped");
         }
         assert_eq!(get("x-forwarded-scheme"), Some("https".to_string()));
         assert_eq!(get("x-forwarded-ssl"), Some("on".to_string()));
+    }
+
+    #[test]
+    fn location_boundary_and_host_normalization() {
+        assert!(location_matches("/api", "/api"));
+        assert!(location_matches("/api", "/api/"));
+        assert!(location_matches("/api/", "/api/x"));
+        assert!(!location_matches("/api", "/apixyz"));
+        assert!(!location_matches("/api/", "/apiary"));
+        assert!(location_matches("/", "/anything"));
+        assert_eq!(normalize_host("Example.COM.:443"), "example.com");
+        assert_eq!(normalize_host("[::1]:443"), "::1");
     }
 
     #[test]

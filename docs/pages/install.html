@@ -33,7 +33,7 @@ docker run -d --name pingora-proxy-manager --restart unless-stopped \
 <p>فایل <code dir="ltr">docker-compose.yml</code> ریپو قرارداد پشتیبانی‌شده است: ولوم نام‌دار <code dir="ltr">ppm-data</code> برای <code dir="ltr">/data</code> (بدون آماده‌سازی پوشه یا دسترسی روی هاست)، پورت‌های ۸۰/۴۴۳ عمومی و ۸۱ بسته به localhost، چرخش لاگ و عبور <code dir="ltr">PPM_ACME_EMAIL</code> از محیط.</p>
 <pre><code>git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
-cd web &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; cd ..
+cd web &amp;&amp; npm ci &amp;&amp; npm run build &amp;&amp; cd ..
 docker build -t pingora-proxy-manager:0.1.1 .
 PPM_ACME_EMAIL=you@example.com docker compose up -d</code></pre>
 <div class="callout">

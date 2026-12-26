@@ -367,27 +367,20 @@ impl Snapshot {
     }
 
     pub fn proxy_host_for(&self, host: &str) -> Option<&ProxyHost> {
-        let host = host.to_lowercase();
-        self.proxy_hosts
-            .iter()
-            .filter(|h| h.enabled)
-            .find(|h| h.domain_names.iter().any(|d| domain_matches(d, &host)))
+        pick_host(&self.proxy_hosts, host, |h| h.enabled, |h| &h.domain_names)
     }
 
     pub fn redirection_host_for(&self, host: &str) -> Option<&RedirectionHost> {
-        let host = host.to_lowercase();
-        self.redirection_hosts
-            .iter()
-            .filter(|h| h.enabled)
-            .find(|h| h.domain_names.iter().any(|d| domain_matches(d, &host)))
+        pick_host(
+            &self.redirection_hosts,
+            host,
+            |h| h.enabled,
+            |h| &h.domain_names,
+        )
     }
 
     pub fn dead_host_for(&self, host: &str) -> Option<&DeadHost> {
-        let host = host.to_lowercase();
-        self.dead_hosts
-            .iter()
-            .filter(|h| h.enabled)
-            .find(|h| h.domain_names.iter().any(|d| domain_matches(d, &host)))
+        pick_host(&self.dead_hosts, host, |h| h.enabled, |h| &h.domain_names)
     }
 
     pub fn access_list(&self, id: i64) -> Option<&AccessList> {
@@ -408,6 +401,32 @@ impl Snapshot {
         }
         None
     }
+}
+
+/// Exact-domain hosts beat wildcard hosts regardless of list order:
+/// `*.example.com` listed first must not shadow an explicit
+/// `app.example.com` host (different upstream/access/cert).
+fn pick_host<'a, T>(
+    hosts: &'a [T],
+    host: &str,
+    enabled: impl Fn(&T) -> bool,
+    domains: impl Fn(&T) -> &Vec<String>,
+) -> Option<&'a T> {
+    let host = host.to_lowercase();
+    let enabled_hosts: Vec<&T> = hosts.iter().filter(|h| enabled(h)).collect();
+    enabled_hosts
+        .iter()
+        .copied()
+        .find(|h| {
+            domains(h)
+                .iter()
+                .any(|d| !d.starts_with("*.") && domain_matches(d, &host))
+        })
+        .or_else(|| {
+            enabled_hosts
+                .into_iter()
+                .find(|h| domains(h).iter().any(|d| domain_matches(d, &host)))
+        })
 }
 
 /// Exact match, or single-label wildcard ("*.example.com").
@@ -500,6 +519,51 @@ mod tests {
         assert_eq!(h.health_check.path, "/");
         assert_eq!(h.health_check.interval_seconds, 30);
         assert_eq!(h.geo_rules[0].countries, vec!["IR".to_string()]);
+    }
+
+    #[test]
+    fn exact_host_beats_earlier_wildcard() {
+        let host = |id: i64, domain: &str| ProxyHost {
+            id,
+            domain_names: vec![domain.into()],
+            forward_scheme: "http".into(),
+            forward_host: "127.0.0.1".into(),
+            forward_port: 3000,
+            certificate_id: None,
+            ssl_forced: false,
+            pending_certificate_id: None,
+            pending_ssl_forced: None,
+            pending_ssl_error: None,
+            exploit_block_strict: false,
+            branding_enabled: false,
+            branding_title_from: String::new(),
+            branding_title_to: String::new(),
+            http2_support: false,
+            hsts_enabled: false,
+            block_exploits: false,
+            websocket_support: false,
+            access_list_id: None,
+            locations: Vec::new(),
+            error_pages: true,
+            upstreams: Vec::new(),
+            lb_algorithm: "round_robin".into(),
+            health_check: HealthCheck::default(),
+            geo_rules: Vec::new(),
+            ddos_protection: true,
+            ddos_rate_per_minute: None,
+            bot_protection: false,
+            compression_enabled: true,
+            cache_headers_enabled: true,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let snap = Snapshot {
+            proxy_hosts: vec![host(1, "*.example.com"), host(2, "app.example.com")],
+            ..Default::default()
+        };
+        assert_eq!(snap.proxy_host_for("app.example.com").unwrap().id, 2);
+        assert_eq!(snap.proxy_host_for("other.example.com").unwrap().id, 1);
     }
 
     #[test]

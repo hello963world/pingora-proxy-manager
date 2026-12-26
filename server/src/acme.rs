@@ -620,6 +620,21 @@ fn publish(store: &Store, cert: &Certificate, issued: &Issued) -> Result<Publish
                 .collect()
         })
         .unwrap_or_default();
+    // SAN coverage for every requested domain, verified BEFORE the
+    // swap: a CA/order mixup issuing for other names must never
+    // replace a working pair (activation checks host domains too,
+    // but by then the files would already be live for SNI).
+    let uncovered: Vec<&str> = cert
+        .domain_names
+        .iter()
+        .map(|d| d.as_str())
+        .filter(|d| !crate::certs::san_covers(&sans, d))
+        .collect();
+    if cert.domain_names.is_empty() || !uncovered.is_empty() {
+        return Err(format!(
+            "issued certificate SANs {sans:?} do not cover requested domains {uncovered:?}; not publishing"
+        ));
+    }
     // Atomic pair swap with backup/rollback (api.rs). A failure
     // here leaves the previous pair intact and the request may
     // safely retry — nothing was published yet.
@@ -768,8 +783,12 @@ pub fn activate_pending_hosts(store: &Store, cert_id: i64, sans: &[String]) -> A
 
 /// Terminally cancel every pending one-click intent on a
 /// certificate whose issuance definitively failed: pending fields
-/// cleared, the failure recorded on the host for the panel, Force
-/// SSL dropped when no other certificate is attached.
+/// cleared and the failure recorded on the host for the panel.
+/// The attached certificate and Force SSL are NEVER touched: a
+/// failed renewal/re-issuance must not detach a still-valid cert
+/// or silently downgrade the host to plain HTTP (the data plane
+/// already gates the redirect on the cert being usable, so
+/// preserving both is safe even if the old cert later expires).
 pub fn fail_pending_hosts(store: &Store, cert_id: i64, detail: &str) {
     let _guard = store.lock_mutations();
     let Ok(hosts) = store.list(Kind::ProxyHosts) else {
@@ -791,12 +810,6 @@ pub fn fail_pending_hosts(store: &Store, cert_id: i64, detail: &str) {
                 "pending_ssl_error".to_string(),
                 json!(format!("SSL issuance failed: {detail}")),
             );
-        }
-        if host["certificate_id"].is_null() || host["certificate_id"].as_i64() == Some(cert_id) {
-            if host["certificate_id"].as_i64() == Some(cert_id) {
-                host["certificate_id"] = Value::Null;
-            }
-            host["ssl_forced"] = json!(false);
         }
         host["updated_at"] = json!(now_unix());
         let enabled = host["enabled"].as_bool().unwrap_or(true);
@@ -1906,6 +1919,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
+    fn publish_rejects_san_not_covering_requested_domains() {
+        let dir = temp_data_dir("publish-san");
+        let store = Store::open(&dir).unwrap();
+        // Record asks for b.example.com; fixture A covers a.example.com.
+        let cert_id = insert_cert(
+            &store,
+            cert_doc(&["b.example.com"], "letsencrypt", None, true, 0),
+        );
+        let cert: Certificate =
+            serde_json::from_value(store.get(Kind::Certificates, cert_id).unwrap().unwrap())
+                .unwrap();
+        let issued = Issued {
+            cert_pem: crate::fixtures::CERT_A.to_string(),
+            key_pem: crate::fixtures::KEY_A.to_string(),
+        };
+        let err = publish(&store, &cert, &issued).err().unwrap();
+        assert!(err.contains("do not cover"), "{err}");
+        assert!(!dir.join(format!("certs/{cert_id}.crt")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_failure_keeps_attached_cert_and_force_ssl() {
+        let dir = temp_data_dir("fail-pending-attached");
+        let store = Store::open(&dir).unwrap();
+        let cert_id = insert_cert(
+            &store,
+            cert_doc(&["a.example.com"], "letsencrypt", None, true, 0),
+        );
+        // Renewal of the attached, still-valid cert failed terminally.
+        let host_doc = json!({
+            "id": 0, "domain_names": ["a.example.com"],
+            "forward_scheme": "http", "forward_host": "127.0.0.1",
+            "forward_port": 8080, "certificate_id": cert_id,
+            "ssl_forced": true, "enabled": true,
+            "pending_certificate_id": cert_id, "pending_ssl_forced": true
+        });
+        let host_id = store
+            .insert_with_id(Kind::ProxyHosts, &host_doc, true)
+            .unwrap();
+        fail_pending_hosts(&store, cert_id, "CA rejected the order");
+        let host = store.get(Kind::ProxyHosts, host_id).unwrap().unwrap();
+        assert_eq!(host["certificate_id"], json!(cert_id));
+        assert_eq!(host["ssl_forced"], json!(true));
+        assert!(host.get("pending_certificate_id").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn publish_activates_pending_one_click_hosts() {
         let dir = temp_data_dir("publish-pending");
         let store = Store::open(&dir).unwrap();
@@ -2004,7 +2066,9 @@ mod tests {
         fail_pending_hosts(&store, cert_id, "CA rejected the order");
         let host = store.get(Kind::ProxyHosts, host_id).unwrap().unwrap();
         assert!(host.get("pending_certificate_id").is_none());
-        assert_eq!(host["ssl_forced"], json!(false));
+        // Force SSL intent preserved (inert without a usable cert,
+        // and a retry must not silently lose it).
+        assert_eq!(host["ssl_forced"], json!(true));
         assert!(host["pending_ssl_error"]
             .as_str()
             .unwrap()

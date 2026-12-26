@@ -606,6 +606,59 @@ fn raw_settings_doc(conn: &Connection) -> Value {
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
+/// Fail-closed settings read for write paths: a present-but-corrupt
+/// (unparseable or non-object) settings document is an error, never
+/// silently treated as `{}` — treating it as empty and then writing
+/// would destroy the stored Cloudflare token, session-revocation
+/// versions and every other key in one save. Absent row = empty doc.
+fn raw_settings_doc_checked(conn: &Connection) -> Result<Value, String> {
+    let raw: Option<String> =
+        match conn.query_row("SELECT value FROM settings WHERE key = 'main'", [], |r| {
+            r.get(0)
+        }) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.to_string()),
+        };
+    match raw {
+        None => Ok(serde_json::json!({})),
+        Some(s) => {
+            let doc: Value = serde_json::from_str(&s).map_err(|e| {
+                format!(
+                    "settings document is corrupt (invalid JSON: {e}); refusing to overwrite it"
+                )
+            })?;
+            if !doc.is_object() {
+                return Err(
+                    "settings document is corrupt (not a JSON object); refusing to overwrite it"
+                        .to_string(),
+                );
+            }
+            Ok(doc)
+        }
+    }
+}
+
+/// Parse a stored entity document, failing closed on corruption:
+/// invalid JSON or a non-object document is an error naming the row,
+/// so no read-modify-write path (toggle, CAS update, snapshot) can
+/// silently replace the real document with a fabricated one.
+fn parse_stored_doc(kind: Kind, id: i64, raw: &str) -> Result<Value, String> {
+    let doc: Value = serde_json::from_str(raw).map_err(|e| {
+        format!(
+            "{} #{id}: stored document is corrupt (invalid JSON: {e}); refusing to use or overwrite it",
+            kind.name()
+        )
+    })?;
+    if !doc.is_object() {
+        return Err(format!(
+            "{} #{id}: stored document is corrupt (not a JSON object); refusing to use or overwrite it",
+            kind.name()
+        ));
+    }
+    Ok(doc)
+}
+
 /// True when any encrypted value (or the key-check proof) already
 /// exists, in which case a missing key must never be regenerated.
 fn database_has_encrypted_data(conn: &Connection) -> Result<bool, String> {
@@ -653,12 +706,12 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
     }
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-    // Settings: Cloudflare token + key-check proof.
+    // Settings: Cloudflare token + key-check proof. A corrupt
+    // settings document aborts the boot loudly instead of being
+    // coerced to {} (which would silently drop the token and the
+    // session-revocation versions on the write below).
     {
-        let mut doc = raw_settings_doc(&tx);
-        if !doc.is_object() {
-            doc = serde_json::json!({});
-        }
+        let mut doc = raw_settings_doc_checked(&tx)?;
         let obj = doc.as_object_mut().expect("checked object above");
         let token = obj
             .get(SETTINGS_CF_TOKEN_KEY)
@@ -1173,32 +1226,41 @@ impl Store {
 
     // ---- generic entity CRUD (JSON docs) ----
 
+    /// All documents of a kind. A corrupt (unparseable / non-object)
+    /// stored document is an error, not a `null` placeholder: callers
+    /// that round-trip list output into writes must never be handed a
+    /// fabricated empty document to overwrite the real one with.
     pub fn list(&self, kind: Kind) -> Result<Vec<Value>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare(&format!("SELECT doc FROM {} ORDER BY id", kind.table()))
+            .prepare(&format!("SELECT id, doc FROM {} ORDER BY id", kind.table()))
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for row in rows {
-            let doc = row.map_err(|e| e.to_string())?;
-            out.push(serde_json::from_str(&doc).unwrap_or(Value::Null));
+            let (id, doc) = row.map_err(|e| e.to_string())?;
+            out.push(parse_stored_doc(kind, id, &doc)?);
         }
         Ok(out)
     }
 
     pub fn get(&self, kind: Kind, id: i64) -> Result<Option<Value>, String> {
         let conn = self.conn.lock().unwrap();
-        let doc: Option<String> = conn
-            .query_row(
-                &format!("SELECT doc FROM {} WHERE id = ?1", kind.table()),
-                params![id],
-                |r| r.get(0),
-            )
-            .ok();
-        Ok(doc.map(|d| serde_json::from_str(&d).unwrap_or(Value::Null)))
+        let doc: Option<String> = match conn.query_row(
+            &format!("SELECT doc FROM {} WHERE id = ?1", kind.table()),
+            params![id],
+            |r| r.get(0),
+        ) {
+            Ok(d) => Some(d),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        match doc {
+            None => Ok(None),
+            Some(d) => Ok(Some(parse_stored_doc(kind, id, &d)?)),
+        }
     }
 
     /// Insert a doc whose "id" field is ignored; returns the new id with
@@ -1303,7 +1365,9 @@ impl Store {
             )
             .ok();
         let Some(raw) = raw else { return Ok(false) };
-        let current: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        // Corrupt stored doc: error, never a CAS "success" that
+        // overwrites it with the caller's document.
+        let current: Value = parse_stored_doc(kind, id, &raw)?;
         if &current != expected {
             return Ok(false);
         }
@@ -1353,7 +1417,9 @@ impl Store {
             )
             .ok();
         let Some(raw) = raw else { return Ok(None) };
-        let mut doc: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        // Corrupt stored doc: refuse — toggling must not replace the
+        // real document with `{enabled, updated_at}`.
+        let mut doc: Value = parse_stored_doc(kind, id, &raw)?;
         let new_state = !doc["enabled"].as_bool().unwrap_or(true);
         doc["enabled"] = Value::from(new_state);
         doc["updated_at"] = Value::from(now_unix());
@@ -1722,6 +1788,45 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
+    }
+
+    /// Atomically consume one recovery code: read, match and removal
+    /// happen under a single connection-lock hold, and the UPDATE is
+    /// additionally CAS-guarded on the exact stored value read, so
+    /// two concurrent logins presenting the same code cannot both
+    /// succeed (the previous read-snapshot-then-write flow could).
+    /// Returns Ok(true) exactly once per code. A corrupt stored
+    /// recovery-code list is an error, never "no codes".
+    pub fn user_consume_recovery_code(&self, id: i64, code: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let stored: Option<String> = match conn.query_row(
+            "SELECT recovery_codes FROM users WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        let mut hashes: Vec<String> = serde_json::from_str(&stored).map_err(|e| {
+            format!("user #{id}: stored recovery codes are corrupt ({e}); refusing to use them")
+        })?;
+        let Some(idx) = crate::totp::recovery_code_index(&hashes, code) else {
+            return Ok(false);
+        };
+        hashes.remove(idx);
+        let next = serde_json::to_string(&hashes).unwrap();
+        let n = conn
+            .execute(
+                "UPDATE users SET recovery_codes = ?1, updated_at = ?2 \
+                 WHERE id = ?3 AND recovery_codes = ?4",
+                params![next, now_unix(), id, stored],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n == 1)
     }
 
     // ---- audit + settings ----
@@ -2143,15 +2248,10 @@ impl Store {
     }
 
     fn settings_get_locked(&self, conn: &Connection) -> Result<Value, String> {
-        let v: Option<String> = conn
-            .query_row("SELECT value FROM settings WHERE key = 'main'", [], |r| {
-                r.get(0)
-            })
-            .ok();
-        let mut doc = match v {
-            None => return Ok(serde_json::json!({})),
-            Some(s) => serde_json::from_str(&s).unwrap_or(Value::Null),
-        };
+        // Corrupt settings fail closed (error), never {} / null:
+        // every caller that merges and writes back would otherwise
+        // destroy the stored token/session versions in one save.
+        let mut doc = raw_settings_doc_checked(conn)?;
         if let Some(obj) = doc.as_object_mut() {
             let tag = obj
                 .remove(SETTINGS_CF_TOKEN_HMAC_KEY)
@@ -2199,10 +2299,9 @@ impl Store {
         F: FnOnce(&mut Value) -> Result<(), String>,
     {
         let conn = self.conn.lock().unwrap();
+        // settings_get_locked already fails closed on a corrupt doc;
+        // never coerce a non-object to {} here (destructive overwrite).
         let mut doc = self.settings_get_locked(&conn)?;
-        if !doc.is_object() {
-            doc = serde_json::json!({});
-        }
         f(&mut doc)?;
         self.settings_put_locked(&conn, &doc)?;
         self.settings_get_locked(&conn)
@@ -2236,7 +2335,8 @@ impl Store {
                 return Err("settings cf_api_token must be a string".to_string());
             }
         }
-        let existing = raw_settings_doc(conn);
+        // Refuse to overwrite a corrupt existing document.
+        let existing = raw_settings_doc_checked(conn)?;
         if let Some(check) = existing
             .get(SETTINGS_KEY_CHECK_KEY)
             .and_then(|v| v.as_str())
@@ -3276,6 +3376,24 @@ impl Store {
             .collect()
     }
 
+    fn docs_as_checked<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: Kind,
+    ) -> Result<Vec<T>, String> {
+        let mut out = Vec::new();
+        for doc in self.list(kind)? {
+            let id = doc["id"].as_i64().unwrap_or(-1);
+            out.push(serde_json::from_value(doc).map_err(|e| {
+                format!(
+                    "{} #{id}: stored document does not match its schema ({e}); \
+                     refusing to overwrite the snapshot",
+                    kind.name()
+                )
+            })?);
+        }
+        Ok(out)
+    }
+
     pub fn build_snapshot(&self) -> Snapshot {
         // Consistent cut: no compound mutation may interleave with
         // the per-kind reads below (reentrant when already held).
@@ -3323,6 +3441,18 @@ impl Store {
     pub fn write_snapshot(&self) -> Result<(), String> {
         let _mutation = self.lock_mutations();
         let _snapshot = self.snapshot_lock.lock().unwrap();
+        // Fail closed on corrupt stored state: build_snapshot drops
+        // documents it cannot parse, so writing its output over the
+        // last good snapshot would silently unpublish hosts. Validate
+        // settings + every entity document (JSON and typed shape)
+        // first; on corruption the previous snapshot stays in place
+        // and the caller sees the error.
+        self.settings_get()?;
+        self.docs_as_checked::<crate::model::ProxyHost>(Kind::ProxyHosts)?;
+        self.docs_as_checked::<crate::model::RedirectionHost>(Kind::RedirectionHosts)?;
+        self.docs_as_checked::<crate::model::DeadHost>(Kind::DeadHosts)?;
+        self.docs_as_checked::<crate::model::Certificate>(Kind::Certificates)?;
+        self.docs_as_checked::<crate::model::AccessList>(Kind::AccessLists)?;
         let snap = self.build_snapshot();
         let body = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
         let tmp = self
@@ -3485,6 +3615,104 @@ mod tests {
         let pending = store.ai_messages_pending(conv).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, ids[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_docs_and_settings_fail_closed() {
+        let (store, dir) = temp_store("corrupt");
+        let id = store
+            .insert_with_id(
+                Kind::ProxyHosts,
+                &serde_json::json!({"domain_names": ["a.example.com"], "enabled": true}),
+                true,
+            )
+            .unwrap();
+        // Corrupt the stored document behind the store's back.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE proxy_hosts SET doc = 'not json' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        }
+        assert!(store.get(Kind::ProxyHosts, id).is_err(), "get must error");
+        assert!(store.list(Kind::ProxyHosts).is_err(), "list must error");
+        assert!(
+            store.toggle(Kind::ProxyHosts, id).is_err(),
+            "toggle must refuse, not overwrite the corrupt doc"
+        );
+        assert!(
+            store
+                .update_cas(
+                    Kind::ProxyHosts,
+                    id,
+                    &serde_json::json!({}),
+                    &serde_json::json!({"enabled": false}),
+                    false,
+                )
+                .is_err(),
+            "CAS must refuse on a corrupt doc"
+        );
+        // The corrupt bytes are still there, untouched.
+        {
+            let conn = store.conn.lock().unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT doc FROM proxy_hosts WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw, "not json");
+            // Corrupt settings likewise: get/mutate/put all refuse.
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('main', '[1,2]') \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(store.settings_get().is_err());
+        assert!(store.settings_mutate(|_| Ok(())).is_err());
+        assert!(store.settings_put(&serde_json::json!({"x": 1})).is_err());
+        assert!(store.write_snapshot().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_code_consume_is_single_use() {
+        let (store, dir) = temp_store("recovery-consume");
+        let uid = store
+            .create_user("a@b.com", "A", "hash", &["admin".to_string()])
+            .unwrap();
+        let codes = crate::totp::generate_recovery_codes().unwrap();
+        let hashes: Vec<String> = codes
+            .iter()
+            .map(|c| crate::totp::hash_recovery_code(c).unwrap())
+            .collect();
+        store
+            .user_set_recovery_codes(uid, &serde_json::to_string(&hashes).unwrap())
+            .unwrap();
+        assert!(store.user_consume_recovery_code(uid, &codes[0]).unwrap());
+        assert!(
+            !store.user_consume_recovery_code(uid, &codes[0]).unwrap(),
+            "same code twice must fail"
+        );
+        assert!(store.user_consume_recovery_code(uid, &codes[1]).unwrap());
+        assert!(!store
+            .user_consume_recovery_code(uid, "0000-0000-0000-0000")
+            .unwrap());
+        assert_eq!(
+            store
+                .user_by_id(uid)
+                .unwrap()
+                .unwrap()
+                .recovery_code_hashes()
+                .len(),
+            codes.len() - 2
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -4,11 +4,53 @@
 
 use serde_json::Value;
 
-/// Print a value as indented JSON (the `--json` output path).
+/// Credential values are redacted from `--json` output: login/setup
+/// store the session token in the config file, so scripts never need
+/// it on stdout, where it would land in logs and shell history.
+/// `token_masked` (already masked) and certificate/key PEM fields
+/// (the explicit purpose of `certificates download`) are kept.
+pub fn redact_json(v: &Value) -> Value {
+    let mut v = v.clone();
+    redact_in_place(&mut v);
+    v
+}
+
+fn redact_in_place(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "token"
+                        | "setup_token"
+                        | "cf_api_token"
+                        | "api_token"
+                        | "password"
+                        | "challenge"
+                ) && val.is_string()
+                {
+                    *val = Value::String("[redacted]".to_string());
+                } else {
+                    redact_in_place(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_in_place(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Print a value as indented JSON (the `--json` output path), with
+/// credential values redacted (see `redact_json`).
 pub fn print_json(v: &Value) {
+    let v = redact_json(v);
     println!(
         "{}",
-        serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
     );
 }
 
@@ -176,4 +218,25 @@ pub fn bps(x: f64) -> String {
 pub fn ts_hms(ts: i64) -> String {
     let t = ts.rem_euclid(86400);
     format!("{:02}:{:02}:{:02}", t / 3600, (t / 60) % 60, t % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_redaction_covers_tokens_not_masked_or_keys() {
+        let v = redact_json(&json!({
+            "token": "session-secret",
+            "token_masked": "****1234",
+            "nested": [{"password": "hunter2", "challenge": "abc"}],
+            "certificate_key": "-----BEGIN PRIVATE KEY-----"
+        }));
+        assert_eq!(v["token"], json!("[redacted]"));
+        assert_eq!(v["token_masked"], json!("****1234"));
+        assert_eq!(v["nested"][0]["password"], json!("[redacted]"));
+        assert_eq!(v["nested"][0]["challenge"], json!("[redacted]"));
+        assert_eq!(v["certificate_key"], json!("-----BEGIN PRIVATE KEY-----"));
+    }
 }

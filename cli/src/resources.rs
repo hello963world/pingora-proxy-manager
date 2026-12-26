@@ -297,7 +297,8 @@ fn get_detail(ctx: &Ctx, path: &str, id: i64, fields: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn delete_cmd(ctx: &Ctx, path: &str, id: i64, singular: &str) -> Result<()> {
+fn delete_cmd(ctx: &Ctx, path: &str, id: i64, singular: &str, yes: bool) -> Result<()> {
+    crate::core::confirm_destructive(&format!("Delete {singular} {id}"), yes)?;
     let resp = ctx.client.delete(&format!("{path}/{id}"))?;
     if ctx.json {
         output::print_json(&resp);
@@ -366,7 +367,8 @@ fn resource_cmd(spec: &Spec) -> Command {
         .subcommand(
             Command::new("delete")
                 .about("Delete an entry")
-                .arg(id_arg()),
+                .arg(id_arg())
+                .arg(crate::core::yes_arg()),
         );
     if spec.toggle {
         cmd.subcommand(
@@ -430,7 +432,7 @@ fn spec_dispatch(ctx: &Ctx, spec: &Spec, m: &ArgMatches) -> Result<()> {
             }
             Ok(())
         }
-        Some(("delete", sm)) => delete_cmd(ctx, spec.path, sub_id(sm), spec.singular),
+        Some(("delete", sm)) => delete_cmd(ctx, spec.path, sub_id(sm), spec.singular, sm.get_flag("yes")),
         Some(("toggle", sm)) => {
             if spec.toggle {
                 toggle_cmd(ctx, spec.path, sub_id(sm))
@@ -1124,7 +1126,12 @@ fn cert_cmd() -> Command {
         .subcommand(Command::new("get").about("Show one certificate").arg(id_arg()))
         .subcommand(create.arg(data_arg()))
         .subcommand(update.arg(data_arg()))
-        .subcommand(Command::new("delete").about("Delete a certificate").arg(id_arg()))
+        .subcommand(
+            Command::new("delete")
+                .about("Delete a certificate")
+                .arg(id_arg())
+                .arg(crate::core::yes_arg()),
+        )
         .subcommand(action("renew", "Queue an ACME renewal (letsencrypt only)"))
         .subcommand(action("validate", "Inspect the stored certificate file"))
         .subcommand(action("test-http", "Probe every domain of the certificate over plain HTTP"))
@@ -1138,6 +1145,12 @@ fn cert_cmd() -> Command {
                         .long("out")
                         .value_name("FILE")
                         .help("Write the certificate to FILE and the key to FILE.key (default: print to stdout)"),
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .action(ArgAction::SetTrue)
+                        .help("Overwrite FILE / FILE.key if they already exist"),
                 ),
         )
 }
@@ -1195,20 +1208,65 @@ fn cert_action(ctx: &Ctx, sm: &ArgMatches, action: &str) -> Result<()> {
     Ok(())
 }
 
+/// Write a downloaded certificate/key file. Without `force` the file
+/// must not already exist (`create_new`), so a download can never
+/// silently clobber an existing key; the private key is always
+/// written mode 0600 (and tightened to 0600 when force-overwriting).
+fn write_download_file(path: &str, contents: &str, private: bool, force: bool) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if force {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(if private { 0o600 } else { 0o644 });
+    }
+    let mut f = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!("{path} already exists; pass --force to overwrite it")
+        } else {
+            anyhow::Error::new(e).context(format!("cannot write {path}"))
+        }
+    })?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot restrict permissions on {path}"))?;
+    }
+    f.write_all(contents.as_bytes())
+        .with_context(|| format!("cannot write {path}"))?;
+    Ok(())
+}
+
 fn cert_download(ctx: &Ctx, sm: &ArgMatches) -> Result<()> {
     let id = sub_id(sm);
+    let force = sm.get_flag("force");
+    // Refuse to clobber before even fetching the key material.
+    if let Some(out) = get_str(sm, "out") {
+        if !force {
+            for candidate in [out.clone(), format!("{out}.key")] {
+                if std::path::Path::new(&candidate).exists() {
+                    bail!("{candidate} already exists; pass --force to overwrite it");
+                }
+            }
+        }
+    }
     let resp = ctx.client.get(&format!("{CERT_PATH}/{id}/download"))?;
     let cert = resp["certificate"].as_str().unwrap_or("");
     let key = resp["certificate_key"].as_str();
     match get_str(sm, "out") {
         Some(out) => {
-            std::fs::write(out, cert)
-                .with_context(|| format!("cannot write certificate to {out}"))?;
+            write_download_file(out, cert, false, force)?;
             let key_file = match key {
                 Some(k) if !k.is_empty() => {
                     let kf = format!("{out}.key");
-                    std::fs::write(&kf, k)
-                        .with_context(|| format!("cannot write private key to {kf}"))?;
+                    write_download_file(&kf, k, true, force)?;
                     Some(kf)
                 }
                 _ => None,
@@ -1253,7 +1311,7 @@ fn cert_dispatch(ctx: &Ctx, m: &ArgMatches) -> Result<()> {
         Some(("get", sm)) => get_detail(ctx, CERT_PATH, sub_id(sm), CERT_DETAIL),
         Some(("create", sm)) => cert_create(ctx, sm),
         Some(("update", sm)) => cert_update(ctx, sm),
-        Some(("delete", sm)) => delete_cmd(ctx, CERT_PATH, sub_id(sm), "certificate"),
+        Some(("delete", sm)) => delete_cmd(ctx, CERT_PATH, sub_id(sm), "certificate", sm.get_flag("yes")),
         Some(("toggle", _)) => bail!("toggle is not supported for certificates"),
         Some(("renew", sm)) => cert_action(ctx, sm, "renew"),
         Some(("validate", sm)) => cert_action(ctx, sm, "validate"),
@@ -1553,5 +1611,37 @@ pub fn dispatch(ctx: &Ctx, name: &str, m: &ArgMatches) -> Option<Result<()>> {
         }),
         "logs" => Some(logs_dispatch(ctx, m)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::write_download_file;
+
+    #[test]
+    fn key_file_is_0600_and_refuses_overwrite_without_force() {
+        let dir = std::env::temp_dir().join(format!("ppm-dl-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("cert.pem.key");
+        let key = key.to_str().unwrap();
+        write_download_file(key, "KEY1", true, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Second write without --force must refuse and keep the old key.
+        assert!(write_download_file(key, "KEY2", true, false).is_err());
+        assert_eq!(std::fs::read_to_string(key).unwrap(), "KEY1");
+        write_download_file(key, "KEY2", true, true).unwrap();
+        assert_eq!(std::fs::read_to_string(key).unwrap(), "KEY2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

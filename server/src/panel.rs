@@ -123,9 +123,15 @@ pub fn normalize_domain(raw: &str) -> Result<String, SetupError> {
 }
 
 /// What to do with a proxy host that already contains the panel domain:
-/// adopt it when it forwards to the admin port (81, any host), refuse
-/// when it forwards anywhere else, create a fresh host when no existing
-/// host contains the domain.
+/// adopt it when it forwards to the admin port (81) — adoption then
+/// NORMALIZES it to the exact managed shape (see
+/// `normalize_managed_host_doc`), because the snapshot marks this
+/// host id as panel-managed and the data plane grants it the
+/// loopback-upstream exemption: an adopted host keeping extra
+/// domains, locations, an upstream pool, geo rules or an access
+/// list would route other names/paths through that exemption.
+/// Refuse when it forwards anywhere else, create a fresh host when
+/// no existing host contains the domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptDecision {
     Adopt,
@@ -139,6 +145,23 @@ pub fn adoption_decision(existing_forward_port: Option<u16>) -> AdoptDecision {
         Some(81) => AdoptDecision::Adopt,
         Some(_) => AdoptDecision::Conflict,
     }
+}
+
+/// Force a host document into the exact panel-managed shape:
+/// single panel domain, http://127.0.0.1:81, no locations /
+/// upstream pool / geo rules / access list, enabled. Certificate
+/// and Force-SSL fields are left to the attach flow.
+pub fn normalize_managed_host_doc(doc: &mut Value, domain: &str) {
+    doc["domain_names"] = json!([domain]);
+    doc["forward_scheme"] = json!("http");
+    doc["forward_host"] = json!("127.0.0.1");
+    doc["forward_port"] = json!(81);
+    doc["locations"] = json!([]);
+    doc["upstreams"] = json!([]);
+    doc["geo_rules"] = json!([]);
+    doc["access_list_id"] = Value::Null;
+    doc["enabled"] = json!(true);
+    doc["updated_at"] = json!(now_unix());
 }
 
 /// Status derivation for GET /api/panel-domain (see the API contract):
@@ -300,10 +323,28 @@ pub fn setup_panel_domain(store: &Store, raw_domain: &str) -> Result<PanelSettin
     }
     let renewal_skipped = valid_due && crate::acme::configured_email(store).is_err();
 
+    // Adopted host's pre-normalization doc, restored on rollback.
+    let adopted_original: Option<(i64, Value)> =
+        if adoption_decision(existing_port) == AdoptDecision::Adopt {
+            // Adoption without normalization is not an option: if
+            // the doc cannot be loaded, refuse rather than mark an
+            // unexamined host panel-managed.
+            let h = existing.expect("adopt implies existing host");
+            let doc = store
+                .get(Kind::ProxyHosts, h.id)?
+                .ok_or_else(|| SetupError::Store("adopted host vanished".to_string()))?;
+            Some((h.id, doc))
+        } else {
+            None
+        };
     // From here, failures roll back to the captured state.
     let mut created_host: Option<i64> = None;
     let mut created_cert: Option<i64> = None;
     let rollback = |store: &Store, created_host: Option<i64>, created_cert: Option<i64>| {
+        if let Some((hid, doc)) = &adopted_original {
+            let enabled = doc["enabled"].as_bool().unwrap_or(true);
+            let _ = store.update(Kind::ProxyHosts, *hid, doc, enabled);
+        }
         if let Some(hid) = created_host {
             let _ = store.delete(Kind::ProxyHosts, hid);
         }
@@ -419,6 +460,13 @@ pub fn setup_panel_domain(store: &Store, raw_domain: &str) -> Result<PanelSettin
     // existing previous pair untouched.
     let domain_changed = current.domain.as_deref() != Some(domain.as_str());
     let apply = (|| -> Result<(), String> {
+        if let Some((hid, original)) = &adopted_original {
+            let mut doc = original.clone();
+            normalize_managed_host_doc(&mut doc, &domain);
+            if doc != *original {
+                store.update(Kind::ProxyHosts, *hid, &doc, true)?;
+            }
+        }
         if domain_changed && current.domain.is_some() {
             store_previous_panel_settings(store, Some(&current))?;
         }
@@ -742,9 +790,33 @@ mod tests {
     fn setup_adopts_existing_port81_host() {
         let (store, dir) = temp_store("adopt");
         let existing = insert_host(&store, "ppm.example.com", "172.17.0.1", 81);
+        // Give the adopted host every shape that must not survive
+        // adoption: extra domain, location, pool, geo rule, access
+        // list, https scheme, disabled.
+        let mut doc = store.get(Kind::ProxyHosts, existing).unwrap().unwrap();
+        doc["domain_names"] = json!(["ppm.example.com", "other.example.com"]);
+        doc["forward_scheme"] = json!("https");
+        doc["locations"] = json!([{
+            "path": "/x", "forward_scheme": "http",
+            "forward_host": "10.0.0.9", "forward_port": 9000
+        }]);
+        doc["upstreams"] = json!([{"host": "10.0.0.9", "port": 9000, "weight": 1}]);
+        doc["geo_rules"] = json!([{"countries": ["IR"], "host": "10.0.0.9", "port": 9000}]);
+        doc["access_list_id"] = json!(42);
+        store.update(Kind::ProxyHosts, existing, &doc, false).unwrap();
         let ps = setup_panel_domain(&store, "ppm.example.com").unwrap();
         assert_eq!(ps.proxy_host_id, Some(existing));
         assert_eq!(store.count(Kind::ProxyHosts).unwrap(), 1);
+        let host = store.get(Kind::ProxyHosts, existing).unwrap().unwrap();
+        assert_eq!(host["domain_names"], json!(["ppm.example.com"]));
+        assert_eq!(host["forward_scheme"], json!("http"));
+        assert_eq!(host["forward_host"], json!("127.0.0.1"));
+        assert_eq!(host["forward_port"], json!(81));
+        assert_eq!(host["locations"], json!([]));
+        assert_eq!(host["upstreams"], json!([]));
+        assert_eq!(host["geo_rules"], json!([]));
+        assert_eq!(host["access_list_id"], Value::Null);
+        assert_eq!(host["enabled"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

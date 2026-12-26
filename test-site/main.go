@@ -56,9 +56,23 @@ func handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(indexHTML)
 }
 
+// Credential-bearing headers are never echoed back: the echo endpoint
+// exists to verify proxy header handling, not to reflect secrets into
+// responses (and any log that captures them).
+var redactedHeaders = map[string]bool{
+	"Authorization":       true,
+	"Proxy-Authorization": true,
+	"Cookie":              true,
+	"X-Api-Key":           true,
+}
+
 func handleEcho(w http.ResponseWriter, r *http.Request) {
 	headers := make(map[string]string, len(r.Header))
 	for name, values := range r.Header {
+		if redactedHeaders[http.CanonicalHeaderKey(name)] {
+			headers[name] = "[redacted]"
+			continue
+		}
 		headers[name] = strings.Join(values, ", ")
 	}
 	out := map[string]any{
@@ -201,7 +215,13 @@ func handleBytes(w http.ResponseWriter, r *http.Request) {
 func handleCookies(w http.ResponseWriter, r *http.Request) {
 	received := map[string]string{}
 	for _, c := range r.Cookies() {
-		received[c.Name] = c.Value
+		// Only this site's own counter cookies are echoed in clear;
+		// anything else (session cookies etc.) is redacted.
+		if c.Name == "ppm_test_count" || c.Name == "ppm_test_site" {
+			received[c.Name] = c.Value
+		} else {
+			received[c.Name] = "[redacted]"
+		}
 	}
 	count := 0
 	if v, err := strconv.Atoi(received["ppm_test_count"]); err == nil {
@@ -271,14 +291,22 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	wsEchoLoop(conn, buf.Reader)
 }
 
+// maxWSMessage caps a reassembled fragmented message at the same
+// 1 MiB as a single frame, so fragmentation cannot bypass the frame
+// size limit and grow memory without bound.
+const maxWSMessage = 1 << 20
+
 func wsEchoLoop(conn net.Conn, rd *bufio.Reader) {
 	var frag []byte
 	var fragOp byte
 	for {
+		// Idle connections are dropped instead of held forever.
+		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 		op, payload, fin, err := wsReadFrame(rd)
 		if err != nil {
 			return
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		switch op {
 		case 0x8: // close
 			_ = wsWriteFrame(conn, 0x8, payload)
@@ -289,6 +317,12 @@ func wsEchoLoop(conn net.Conn, rd *bufio.Reader) {
 			}
 		case 0xA: // pong: ignore
 		case 0x0: // continuation
+			if frag == nil {
+				return // continuation without a fragmented start
+			}
+			if len(frag)+len(payload) > maxWSMessage {
+				return // reassembled message over the cap
+			}
 			frag = append(frag, payload...)
 			if fin {
 				if wsWriteFrame(conn, fragOp, frag) != nil {
@@ -296,7 +330,10 @@ func wsEchoLoop(conn net.Conn, rd *bufio.Reader) {
 				}
 				frag = nil
 			}
-		default: // text (0x1) / binary (0x2)
+		case 0x1, 0x2: // text / binary
+			if frag != nil {
+				return // new message while a fragmented one is open
+			}
 			if fin {
 				if wsWriteFrame(conn, op, payload) != nil {
 					return
@@ -304,6 +341,8 @@ func wsEchoLoop(conn net.Conn, rd *bufio.Reader) {
 			} else {
 				fragOp, frag = op, append([]byte{}, payload...)
 			}
+		default:
+			return // reserved opcode
 		}
 	}
 }
@@ -331,8 +370,19 @@ func wsReadFrame(rd *bufio.Reader) (op byte, payload []byte, fin bool, err error
 		}
 		length = binary.BigEndian.Uint64(ext)
 	}
-	if length > 1<<20 {
+	if length > maxWSMessage {
 		err = fmt.Errorf("frame too large: %d", length)
+		return
+	}
+	// RFC 6455: client frames must be masked, and control frames
+	// (close/ping/pong) carry at most 125 bytes and are never
+	// fragmented.
+	if !masked {
+		err = fmt.Errorf("unmasked client frame")
+		return
+	}
+	if op >= 0x8 && (length > 125 || !fin) {
+		err = fmt.Errorf("invalid control frame")
 		return
 	}
 	var mask [4]byte
@@ -387,8 +437,20 @@ func main() {
 	mux.HandleFunc("/ws", withCommonHeaders(handleWS))
 
 	addr := ":8080"
+	// Explicit timeouts: slow-loris header trickle, stalled bodies and
+	// idle keep-alives must not pin connections forever. WriteTimeout
+	// stays above the /delay cap (10s) and /bytes transfer time.
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 	log.Printf("ppm-test-site listening on %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("server error: %v", err)
 	}
 }

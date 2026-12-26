@@ -52,10 +52,16 @@ export function GeodnsPage() {
 	const [geoStatus, setGeoStatus] = useState<GeoIpStatus | null>(null);
 	const [state, setState] = useState<"loading" | "error" | "ready">("loading");
 	const [updating, setUpdating] = useState(false);
+	const [isAdmin, setIsAdmin] = useState(false);
 
 	const load = useCallback(async () => {
 		setState("loading");
-		const [hostsResult, statusResult] = await Promise.allSettled([proxyRes.list(), api.geoipStatus()]);
+		const [hostsResult, statusResult, meResult] = await Promise.allSettled([
+			proxyRes.list(),
+			api.geoipStatus(),
+			api.me(),
+		]);
+		setIsAdmin(meResult.status === "fulfilled" && (meResult.value.roles?.includes("admin") ?? false));
 		if (hostsResult.status === "rejected") {
 			setState("error");
 			return;
@@ -102,40 +108,10 @@ export function GeodnsPage() {
 		}
 	};
 
-	/* Deep-link into the existing proxy-host editor. The CRUD page has
-	   no query-param editor state, so after navigation we locate the
-	   host row (filtering by its first domain when it is not on the
-	   first page) and open its edit dialog, where the GeoDNS rule
-	   editor already lives. The URL still carries ?edit=<id>. */
+	/* Deep-link into the existing proxy-host editor: CrudPage honors
+	   ?edit=<id> itself once its rows and role are known. */
 	const openHostEditor = (host: ProxyHost) => {
-		const domain = host.domain_names?.[0] ?? "";
 		navigate(`/hosts/proxy?edit=${host.id}`);
-		if (!domain) return;
-		let attempts = 0;
-		let filtered = false;
-		const timer = window.setInterval(() => {
-			attempts += 1;
-			const rows = Array.from(document.querySelectorAll("tbody tr"));
-			const row = rows.find((candidate) =>
-				Array.from(candidate.querySelectorAll("td")).some((cell) => cell.textContent?.trim() === domain),
-			);
-			const editButton = row?.querySelector<HTMLButtonElement>(`button[title="${t("edit")}"]`);
-			if (editButton) {
-				window.clearInterval(timer);
-				editButton.click();
-				return;
-			}
-			if (!filtered && attempts >= 8) {
-				filtered = true;
-				const search = document.querySelector<HTMLInputElement>(`input[placeholder="${t("search")}"]`);
-				const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-				if (search && setter) {
-					setter.call(search, domain);
-					search.dispatchEvent(new Event("input", { bubbles: true }));
-				}
-			}
-			if (attempts >= 40) window.clearInterval(timer);
-		}, 100);
 	};
 
 	const updatedAt =
@@ -192,10 +168,12 @@ export function GeodnsPage() {
 										{geoStatus?.loaded ? t("geoDbLoaded") : t("geoDbNotLoaded")}
 									</FrameDescription>
 								</div>
-								<Button size="sm" disabled={updating} onClick={() => void updateDatabase()}>
-									<IconRefresh size={15} className={updating ? "animate-spin" : undefined} />
-									{t("geoDbUpdate")}
-								</Button>
+								{isAdmin && (
+									<Button size="sm" disabled={updating} onClick={() => void updateDatabase()}>
+										<IconRefresh size={15} className={updating ? "animate-spin" : undefined} />
+										{t("geoDbUpdate")}
+									</Button>
+								)}
 							</FrameHeader>
 							<FramePanel>
 								<div className="flex flex-wrap items-center gap-x-[18px] gap-y-[6px] text-[13px]">
@@ -309,10 +287,12 @@ export function GeodnsPage() {
 														</span>
 													</TableCell>
 													<TableCell className="leading-normal whitespace-nowrap">
-														<Button size="sm" onClick={() => openHostEditor(host)}>
-															{rules.length === 0 ? <IconPlus size={15} /> : <IconEdit size={15} />}
-															{rules.length === 0 ? t("geoDnsAddRule") : t("geoDnsEditHost")}
-														</Button>
+														{isAdmin && (
+															<Button size="sm" onClick={() => openHostEditor(host)}>
+																{rules.length === 0 ? <IconPlus size={15} /> : <IconEdit size={15} />}
+																{rules.length === 0 ? t("geoDnsAddRule") : t("geoDnsEditHost")}
+															</Button>
+														)}
 													</TableCell>
 												</TableRow>
 											);

@@ -5,7 +5,7 @@
 | مسیر | پاسخ |
 |---|---|
 | `GET /` | صفحهٔ نمایشی HTML (embed شده در باینری) |
-| `GET /echo` | JSON هدرهای دریافتی — برای راستی‌آزمایی `X-Forwarded-For/Proto/Host` که PPM پاس می‌کند |
+| `GET /echo` | JSON هدرهای دریافتی — برای راستی‌آزمایی `X-Forwarded-For/Proto/Host` که PPM پاس می‌کند؛ هدرهای `Authorization`/`Cookie` و مشابه آن‌ها redact می‌شوند |
 | `GET /health` | `{"status":"ok"}` |
 
 همهٔ پاسخ‌ها هدر `X-Test-Site: ppm-demo` دارند و هر درخواست روی stdout لاگ می‌شود.

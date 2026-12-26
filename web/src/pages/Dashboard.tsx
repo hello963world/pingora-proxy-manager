@@ -768,7 +768,7 @@ function SecurityPanel({ data, intl }: { data: SecurityChecks; intl: string }) {
 	);
 }
 
-function certificatePill(host: ProxyHost, certificates: Certificate[] | null, intl: string) {
+function CertificatePill({ host, certificates, intl }: { host: ProxyHost; certificates: Certificate[] | null; intl: string }) {
 	const { t } = useLocale();
 	if (!host.certificate_id) return null;
 	const certificate = certificates?.find((item) => item.id === host.certificate_id);
@@ -865,7 +865,7 @@ function HostsPanel({
 									{formatNumber(geoCount, intl)}
 								</span>
 							) : null}
-							{certificatePill(host, certificates, intl)}
+							<CertificatePill host={host} certificates={certificates} intl={intl} />
 						</div>
 					</li>
 				);
@@ -1039,17 +1039,21 @@ function DdosPanel({ data, intl }: { data: DdosStatus; intl: string }) {
 
 function QuickActionsPanel({ isAdmin }: { isAdmin: boolean }) {
 	const { t } = useLocale();
-	const actions = [
-		{ to: "/hosts/proxy", label: t("dashNewProxyHost"), icon: <IconPlus size={19} stroke={1.5} /> },
-		{ to: "/performance", label: t("performance"), icon: <IconGauge size={19} stroke={1.5} /> },
-		isAdmin
-			? { to: "/security", label: t("securityChecks"), icon: <IconShieldLock size={19} stroke={1.5} /> }
-			: { to: "/monitoring", label: t("monitoring"), icon: <IconActivity size={19} stroke={1.5} /> },
-		{ to: "/cloudflare", label: t("cloudflare"), icon: <IconCloud size={19} stroke={1.5} /> },
-		isAdmin
-			? { to: "/assistant", label: t("assistant"), icon: <IconSparkles size={19} stroke={1.5} /> }
-			: { to: "/logs", label: t("logs"), icon: <IconListDetails size={19} stroke={1.5} /> },
-	];
+	const actions = isAdmin
+		? [
+				{ to: "/hosts/proxy", label: t("dashNewProxyHost"), icon: <IconPlus size={19} stroke={1.5} /> },
+				{ to: "/performance", label: t("performance"), icon: <IconGauge size={19} stroke={1.5} /> },
+				{ to: "/security", label: t("securityChecks"), icon: <IconShieldLock size={19} stroke={1.5} /> },
+				{ to: "/cloudflare", label: t("cloudflare"), icon: <IconCloud size={19} stroke={1.5} /> },
+				{ to: "/assistant", label: t("assistant"), icon: <IconSparkles size={19} stroke={1.5} /> },
+			]
+		: [
+				{ to: "/hosts/proxy", label: t("proxyHosts"), icon: <IconRoute size={19} stroke={1.5} /> },
+				{ to: "/certificates", label: t("certificates"), icon: <IconCertificate size={19} stroke={1.5} /> },
+				{ to: "/access", label: t("accessLists"), icon: <IconShieldCheck size={19} stroke={1.5} /> },
+				{ to: "/geodns", label: t("geoDns"), icon: <IconGlobe size={19} stroke={1.5} /> },
+				{ to: "/profile", label: t("profile"), icon: <IconListDetails size={19} stroke={1.5} /> },
+			];
 
 	return (
 		<div className="grid flex-1 grid-cols-2 gap-[9px]">
@@ -1245,7 +1249,7 @@ export function DashboardPage() {
 		};
 	}, [loadAdmin, loadSystem]);
 
-	const adminView = isAdmin !== false;
+	const adminView = isAdmin === true;
 	const hostList = hosts.data ?? [];
 	const lbHosts = hostList.filter((host) => (host.upstreams?.length ?? 0) > 1).length;
 	const geoHosts = hostList.filter((host) => (host.geo_rules?.length ?? 0) > 0).length;

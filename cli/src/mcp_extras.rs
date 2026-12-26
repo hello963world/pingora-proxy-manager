@@ -186,6 +186,12 @@ fn profile_2fa_status(c: &Client, _args: &Value) -> Result<Value> {
 }
 
 fn setup(c: &Client, args: &Value) -> Result<Value> {
+    if !crate::mcp::setup_allowed() {
+        bail!(
+            "ppm_setup is disabled: set PPM_MCP_ALLOW_SETUP=1 in the MCP server \
+             environment to allow first-admin setup over MCP"
+        );
+    }
     let mut body = json!({
         "name": req_str(args, "name")?,
         "email": req_str(args, "email")?,
@@ -194,7 +200,11 @@ fn setup(c: &Client, args: &Value) -> Result<Value> {
     if let Some(t) = opt_str(args, "setup_token") {
         body["setup_token"] = json!(t);
     }
-    c.post_no_auth("/api/setup", body)
+    let mut resp = c.post_no_auth("/api/setup", body)?;
+    // Never hand the fresh session token to the MCP client; the
+    // operator logs in through the panel/CLI instead.
+    crate::mcp::redact_secrets(&mut resp);
+    Ok(resp)
 }
 
 /* ================= registry ================= */
@@ -338,7 +348,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool(
             "ppm_setup",
-            "Create the first admin on a fresh panel (scripted install). Refused once any user exists. Returns the session token and user.",
+            "Create the first admin on a fresh panel (scripted install). Only available when the operator started the MCP server with PPM_MCP_ALLOW_SETUP=1. Refused once any user exists. The session token is redacted from the result; log in via the panel or `ppm login`.",
             object_schema(
                 json!({
                     "name": {"type": "string", "description": "Admin display name."},

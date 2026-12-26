@@ -87,6 +87,7 @@ export function AssistantPage() {
 	const [oldestId, setOldestId] = useState<number | null>(null);
 	const [loadingOlder, setLoadingOlder] = useState(false);
 	const loadingOlderRef = useRef(false);
+	const openSeqRef = useRef(0);
 	const prependAnchorRef = useRef<{ height: number; top: number } | null>(null);
 	const initialScrollForRef = useRef<number | null>(null);
 	const transcriptScrollRef = useRef<HTMLDivElement>(null);
@@ -113,10 +114,12 @@ export function AssistantPage() {
 
 	const openConversation = useCallback(
 		async (id: number) => {
+			const seq = ++openSeqRef.current;
 			setSelectedId(id);
 			setTranscriptLoading(true);
 			try {
 				const conv = await api.aiConversation(id, { limit: 30 });
+				if (seq !== openSeqRef.current) return; // a newer open won
 				initialScrollForRef.current = null;
 				setTranscript(conv);
 				setPending(
@@ -128,13 +131,14 @@ export function AssistantPage() {
 				setHasMore(Boolean(conv.has_more));
 				setOldestId(conv.oldest_id ?? conv.messages[0]?.id ?? null);
 			} catch (e) {
+				if (seq !== openSeqRef.current) return;
 				toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
 				setTranscript(null);
 				setPending([]);
 				setHasMore(false);
 				setOldestId(null);
 			} finally {
-				setTranscriptLoading(false);
+				if (seq === openSeqRef.current) setTranscriptLoading(false);
 			}
 		},
 		[t, toast],
@@ -292,6 +296,7 @@ export function AssistantPage() {
 	const removeConversation = async () => {
 		if (!deleteTarget) return;
 		const id = deleteTarget.id;
+		openSeqRef.current += 1; // invalidate any in-flight open
 		setDeleteTarget(null);
 		try {
 			await api.aiDeleteConversation(id);

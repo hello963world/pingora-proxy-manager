@@ -1,5 +1,6 @@
 import { IconCalendar, IconCheck, IconCopy, IconShield, IconShieldCheck, IconUser, IconUserCircle } from "@tabler/icons-react";
 import { useCallback, useEffect, useState } from "react";
+import { qrSvgDataUri } from "../lib/qr-svg";
 import { sfx } from "../lib/sfx";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge as CossBadge } from "@/components/ui/badge";
@@ -330,6 +331,8 @@ function Setup2faDialog({
 	const [loadError, setLoadError] = useState("");
 	const [code, setCode] = useState("");
 	const [codeError, setCodeError] = useState("");
+	const [currentPassword, setCurrentPassword] = useState("");
+	const [passwordError, setPasswordError] = useState("");
 	const [serverError, setServerError] = useState("");
 	const [submitting, setSubmitting] = useState(false);
 	useEffect(() => {
@@ -348,18 +351,19 @@ function Setup2faDialog({
 	}, [t]);
 	const submit = async (e: React.FormEvent) => {
 		e.preventDefault();
-		if (!code.trim()) {
-			setCodeError(t("validationRequired"));
-			return;
-		}
+		setCodeError(code.trim() ? "" : t("validationRequired"));
+		setPasswordError(currentPassword ? "" : t("validationRequired"));
+		if (!code.trim() || !currentPassword) return;
 		setSubmitting(true);
-		setCodeError("");
 		setServerError("");
 		try {
-			const out = await api.enable2fa(code.trim());
+			const out = await api.enable2fa(code.trim(), currentPassword);
+			setCurrentPassword("");
 			onEnabled(out.recovery_codes);
 		} catch (err) {
 			if (err instanceof ApiError && err.message === "invalid_code") setCodeError(t("invalidCode"));
+			else if (err instanceof ApiError && err.message === "current_password_incorrect")
+				setPasswordError(t("passwordWrongCurrent"));
 			else setServerError(err instanceof ApiError ? err.message : t("serverError"));
 			setSubmitting(false);
 		}
@@ -384,10 +388,9 @@ function Setup2faDialog({
 							<div>
 								<p className="text-[13.5px]">{t("setup2faStep1")}</p>
 								<div className="mt-[9px] flex justify-center">
-									<div
-										className="size-[192px] shrink-0 rounded-xl bg-white p-[9px] [&_svg]:block [&_svg]:h-full [&_svg]:w-full"
-										dangerouslySetInnerHTML={{ __html: setup.qr_svg }}
-									/>
+									<div className="size-[192px] shrink-0 rounded-xl bg-white p-[9px]">
+										<img src={qrSvgDataUri(setup.qr_svg)} alt="" className="block h-full w-full" />
+									</div>
 								</div>
 							</div>
 							<div>
@@ -415,6 +418,18 @@ function Setup2faDialog({
 									onChange={(e) => setCode(e.target.value)}
 								/>
 								{codeError && <FieldError match>{codeError}</FieldError>}
+							</Field>
+							<Field invalid={Boolean(passwordError)}>
+								<FieldLabel>{t("currentPassword")}</FieldLabel>
+								<Input
+									dir="ltr"
+									type="password"
+									autoComplete="current-password"
+									value={currentPassword}
+									invalid={Boolean(passwordError)}
+									onChange={(e) => setCurrentPassword(e.target.value)}
+								/>
+								{passwordError && <FieldError match>{passwordError}</FieldError>}
 							</Field>
 						</>
 					)}

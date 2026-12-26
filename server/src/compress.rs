@@ -53,19 +53,37 @@ pub fn negotiate(accept_encoding: Option<&str>) -> Option<Encoding> {
     for part in header.split(',') {
         let mut pieces = part.split(';');
         let token = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
+        // First occurrence of a token wins (later duplicates must not
+        // resurrect a q=0 refusal or downgrade an explicit accept).
+        let slot = match token.as_str() {
+            "br" => &mut q_br,
+            "gzip" | "x-gzip" => &mut q_gzip,
+            "*" => &mut q_star,
+            _ => continue,
+        };
+        if slot.is_some() {
+            continue;
+        }
         let mut q = 1.0f32;
+        let mut seen_q = false;
         for param in pieces {
             let param = param.trim();
-            if let Some(v) = param.strip_prefix("q=") {
-                q = v.trim().parse().unwrap_or(0.0);
+            // Parameter names are case-insensitive (`Q=0` forbids too);
+            // first q parameter wins.
+            if seen_q {
+                continue;
+            }
+            if let Some((name, v)) = param.split_once('=') {
+                if name.trim().eq_ignore_ascii_case("q") {
+                    seen_q = true;
+                    // RFC 9110 qvalue: 0..=1, at most 3 decimals.
+                    // Anything else (2, -1, NaN, inf, junk) is invalid
+                    // and treated as q=0 — never as acceptance.
+                    q = parse_qvalue(v.trim()).unwrap_or(0.0);
+                }
             }
         }
-        match token.as_str() {
-            "br" => q_br = Some(q),
-            "gzip" | "x-gzip" => q_gzip = Some(q),
-            "*" => q_star = Some(q),
-            _ => {}
-        }
+        *slot = Some(q);
     }
     let br = q_br.or(q_star).unwrap_or(0.0);
     let gzip = q_gzip.or(q_star).unwrap_or(0.0);
@@ -76,6 +94,26 @@ pub fn negotiate(accept_encoding: Option<&str>) -> Option<Encoding> {
     } else {
         None
     }
+}
+
+fn parse_qvalue(v: &str) -> Option<f32> {
+    // Grammar: "0" ["." 0*3DIGIT] / "1" ["." 0*3"0"]
+    let (int, frac) = match v.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (v, None),
+    };
+    if int != "0" && int != "1" {
+        return None;
+    }
+    if let Some(f) = frac {
+        if f.len() > 3 || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if int == "1" && f.bytes().any(|b| b != b'0') {
+            return None;
+        }
+    }
+    v.parse::<f32>().ok().filter(|q| (0.0..=1.0).contains(q))
 }
 
 /// Content types worth compressing. Already-compressed media
@@ -122,6 +160,7 @@ pub fn compressible_content_type(content_type: Option<&str>) -> bool {
 /// Decide whether this upstream response may be compressed.
 /// `content_length` is the upstream's, when known: tiny bodies are
 /// not worth the CPU/header overhead.
+#[allow(clippy::too_many_arguments)]
 pub fn should_compress(
     method: &str,
     status: u16,
@@ -130,7 +169,17 @@ pub fn should_compress(
     cache_control: Option<&str>,
     content_length: Option<u64>,
     has_range: bool,
+    request_has_authorization: bool,
+    request_has_cookie: bool,
+    response_has_set_cookie: bool,
 ) -> bool {
+    // BREACH: compressing a response that reflects secrets alongside
+    // attacker-chosen input leaks via compressed length. Any
+    // credential-bearing request/response, or a response the
+    // upstream marked private/no-store, is never compressed.
+    if request_has_authorization || request_has_cookie || response_has_set_cookie {
+        return false;
+    }
     if method.eq_ignore_ascii_case("HEAD") || has_range {
         return false;
     }
@@ -144,8 +193,12 @@ pub fn should_compress(
         return false;
     }
     if cache_control.is_some_and(|v| {
-        v.split(',')
-            .any(|d| d.trim().eq_ignore_ascii_case("no-transform"))
+        v.split(',').any(|d| {
+            let d = d.trim().split('=').next().unwrap_or("").trim();
+            d.eq_ignore_ascii_case("no-transform")
+                || d.eq_ignore_ascii_case("private")
+                || d.eq_ignore_ascii_case("no-store")
+        })
     }) {
         return false;
     }
@@ -316,10 +369,18 @@ pub fn cache_control_to_inject(
     has_set_cookie: bool,
     request_has_authorization: bool,
     request_has_cookie: bool,
+    // Upstream sent Expires / Pragma / Surrogate-Control / Vary:
+    // it expressed a caching/variance policy in another spelling —
+    // injecting ours could contradict or widen it.
+    upstream_has_other_cache_headers: bool,
 ) -> Option<&'static str> {
     if status != 200
         || !(method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
         || upstream_cache_control.is_some()
+        || upstream_has_other_cache_headers
+        // A query string makes the URL potentially personalized /
+        // versioned-by-query; never pin it immutable or no-cache.
+        || path.contains('?')
         || is_api_path(path)
         || has_set_cookie
         || request_has_authorization
@@ -487,6 +548,17 @@ mod tests {
         assert_eq!(negotiate(Some("*")), Some(Encoding::Brotli));
         assert_eq!(negotiate(Some("identity")), None);
         assert_eq!(negotiate(None), None);
+        // Case-insensitive q name; first token/q wins; q range validated.
+        assert_eq!(negotiate(Some("br;Q=0, gzip")), Some(Encoding::Gzip));
+        assert_eq!(negotiate(Some("BR; q = 0")), None);
+        assert_eq!(negotiate(Some("br;q=0, br")), None);
+        assert_eq!(negotiate(Some("gzip, gzip;q=0")), Some(Encoding::Gzip));
+        assert_eq!(negotiate(Some("br;q=0;q=1")), None);
+        for bad in ["br;q=2", "br;q=-1", "br;q=NaN", "br;q=inf", "br;q=1.5", "br;q=0.1234", "br;q="] {
+            assert_eq!(negotiate(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(negotiate(Some("br;q=1.000")), Some(Encoding::Brotli));
+        assert_eq!(negotiate(Some("br;q=0.001, gzip;q=0")), Some(Encoding::Brotli));
     }
 
     #[test]
@@ -507,8 +579,9 @@ mod tests {
 
     #[test]
     fn should_compress_guards() {
-        let ok =
-            |status, ct, ce, cc, len, range| should_compress("GET", status, ct, ce, cc, len, range);
+        let ok = |status, ct, ce, cc, len, range| {
+            should_compress("GET", status, ct, ce, cc, len, range, false, false, false)
+        };
         assert!(ok(
             200,
             Some("application/wasm"),
@@ -551,8 +624,36 @@ mod tests {
             None,
             None,
             None,
+            false,
+            false,
+            false,
             false
         ));
+        // BREACH guards: credentials / Set-Cookie / private / no-store.
+        for (auth, cookie, set_cookie, cc) in [
+            (true, false, false, None),
+            (false, true, false, None),
+            (false, false, true, None),
+            (false, false, false, Some("private, max-age=60")),
+            (false, false, false, Some("no-store")),
+            (false, false, false, Some("Private")),
+        ] {
+            assert!(
+                !should_compress(
+                    "GET",
+                    200,
+                    Some("text/html"),
+                    None,
+                    cc,
+                    Some(5000),
+                    false,
+                    auth,
+                    cookie,
+                    set_cookie
+                ),
+                "auth={auth} cookie={cookie} set_cookie={set_cookie} cc={cc:?}"
+            );
+        }
     }
 
     #[test]
@@ -583,7 +684,7 @@ mod tests {
     #[test]
     fn cache_injection_rules() {
         let inject = |path, ct, cc, set_cookie, auth| {
-            cache_control_to_inject("GET", path, 200, ct, cc, set_cookie, auth, false)
+            cache_control_to_inject("GET", path, 200, ct, cc, set_cookie, auth, false, false)
         };
         assert_eq!(
             inject(
@@ -656,12 +757,52 @@ mod tests {
                 None,
                 false,
                 false,
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            cache_control_to_inject(
+                "GET",
+                "/",
+                200,
+                Some("text/html"),
+                None,
+                false,
+                false,
+                true,
+                false
+            ),
+            None
+        );
+        // Other upstream cache spellings / query strings: no injection.
+        assert_eq!(
+            cache_control_to_inject(
+                "GET",
+                "/assets/app-1234abcd.js",
+                200,
+                Some("application/javascript"),
+                None,
+                false,
+                false,
+                false,
                 true
             ),
             None
         );
         assert_eq!(
-            cache_control_to_inject("GET", "/", 200, Some("text/html"), None, false, false, true),
+            inject(
+                "/assets/app-1234abcd.js?v=2",
+                Some("application/javascript"),
+                None,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            inject("/?next=/home", Some("text/html"), None, false, false),
             None
         );
     }

@@ -2,11 +2,15 @@
 <p>The <code>ppm</code> binary has a built-in <a href="https://modelcontextprotocol.io">Model Context Protocol</a> server that exposes the panel's capabilities — state, resources, Cloudflare, and operations — as "tools" to MCP clients (language models and compatible tools). The server runs over <code>stdio</code>, connects to the same panel API, and uses the same CLI configuration — with no extra network port and no separate service.</p>
 
 <h2>Running It</h2>
-<pre><code>ppm mcp</code></pre>
+<pre><code>ppm mcp              # full tool set
+ppm mcp --read-only  # read-only tools only</code></pre>
 <ul>
 <li>Standard input/output carries the messages; the messages are JSON-RPC in a one-message-per-line (newline-delimited) format.</li>
 <li>The startup line (<code>ppm MCP server listening on stdio</code>) is printed to <code>stderr</code> so that the <code>stdout</code> stream stays clean.</li>
 <li>The panel address and token are resolved exactly as in the CLI: <code>PPM_URL</code>/<code>PPM_TOKEN</code>, the config file <code>~/.config/ppm/config.json</code>, and the default value <code>http://127.0.0.1:81</code>.</li>
+<li>Without a token the server refuses to start, unless the operator explicitly allows first-admin setup with <code>PPM_MCP_ALLOW_SETUP=1</code> (then it starts with a warning). <code>ppm_setup</code> is hidden and refused unless that variable is set, and its session token is redacted from the result.</li>
+<li>Every tool carries MCP annotations (<code>readOnlyHint</code>/<code>destructiveHint</code>). Destructive tools — deletes, private-key download, Cloudflare connect/disconnect/purge and Origin CA create/revoke, user create/update/toggle/delete, <code>ppm_settings_set</code>, <code>ppm_panel_domain_remove</code>, <code>ppm_cache_clear</code>, <code>ppm_ddos_unban</code>, <code>ppm_checklists_apply</code> and <code>ppm_setup</code> — require an explicit <code>"confirm": true</code> argument.</li>
+<li><code>ppm mcp --read-only</code> lists and allows only the read-only tools.</li>
 </ul>
 <div class="callout"><p>The MCP server does not log in by itself; before running it, either store the token in the config with <code>ppm login</code> or set <code>PPM_TOKEN</code> in the client's environment. The tools run with the access level of that token — for connecting models, create a separate user and use its token, not the main admin token.</p></div>
 
@@ -34,7 +38,7 @@
 <tr><td><code>initialize</code></td><td>The response includes <code>protocolVersion</code>, <code>capabilities</code>, and <code>serverInfo</code></td></tr>
 <tr><td><code>notifications/*</code></td><td>Notifications (including <code>notifications/initialized</code>) are processed without a response</td></tr>
 <tr><td><code>ping</code></td><td>An empty <code>{}</code> response</td></tr>
-<tr><td><code>tools/list</code></td><td>The full list of tools with each one's <code>inputSchema</code>; no token is needed to fetch this list</td></tr>
+<tr><td><code>tools/list</code></td><td>The list of tools with each one's <code>inputSchema</code> and <code>annotations</code> (read-only mode lists only read-only tools; <code>ppm_setup</code> is listed only with <code>PPM_MCP_ALLOW_SETUP=1</code>)</td></tr>
 <tr><td><code>tools/call</code></td><td>The result is returned in <code>result.content</code> as a single text item (<code>type: "text"</code>); a successful API response is JSON in that same text</td></tr>
 <tr><td>Tool error</td><td>An execution error (including an API error, an unreachable server, and an unknown tool name) is returned as a <code>result</code> with <code>isError: true</code> and the error text, not as a JSON-RPC transport error</td></tr>
 <tr><td>Unknown method</td><td>A JSON-RPC error with code <code>-32601</code> (method not found)</td></tr>
@@ -222,7 +226,7 @@
 <tr><td><code>ppm_setup</code></td><td>Creates the first admin on a fresh panel; refused once any user exists</td></tr>
 </tbody>
 </table>
-<div class="callout"><p>Delete and modify tools run without interactive confirmation, and all 94 tools are available with any valid token. If you connect the MCP server to a model, create a separate user with a separate token for it and do not put the main admin token in the client config.</p></div>
+<div class="callout"><p>Destructive tools require an explicit <code>"confirm": true</code> argument and carry <code>destructiveHint</code> annotations, but that is a guardrail, not an authorization boundary: any client that can call the tools can also pass <code>confirm</code>. Use <code>ppm mcp --read-only</code> when the model only needs to observe, create a separate user with a separate token for MCP, and do not put the main admin token in the client config.</p></div>
 
 <h2>Step-Up and Coverage Gaps</h2>
 <p>Tools that perform sensitive operations obey the same server-side OTP step-up gate as the panel: when the account has two-factor authentication and is not stepped up, the tool returns an error instructing the operator to run <code dir="ltr">ppm step-up</code> in a terminal first. Coverage note: the 94 tools cover core state, resources, Cloudflare (including Origin CA), DDoS, GeoIP, checklists, performance tests, security and bot operations, cache clearing, AI provider/conversation metadata, profile status, and first-admin setup. Load-balancer and geo-rule fields are edited through the proxy-host create/update tools. Operations outside this registry remain available in the panel, the assistant, or the REST API.</p>

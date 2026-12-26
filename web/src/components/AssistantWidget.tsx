@@ -809,11 +809,13 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	const send = async () => {
 		const message = getComposerText(composerValue).trim();
 		if (!message || sending) return;
+		const draft = composerValue;
+		const optimisticKey = nextKey();
 		setComposerValue([]);
 		setMessages((prev) => [
 			...prev,
 			{
-				key: nextKey(),
+				key: optimisticKey,
 				role: "user",
 				content: message,
 				createdAt: Math.floor(Date.now() / 1000),
@@ -828,6 +830,10 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 			});
 			applyReply(reply);
 		} catch (e) {
+			/* Send failed: drop the optimistic bubble and give the draft
+			   back (unless the user already typed something new). */
+			setMessages((prev) => prev.filter((m) => m.key !== optimisticKey));
+			setComposerValue((prev) => (getComposerText(prev).trim() ? prev : draft));
 			toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
 		} finally {
 			setSending(false);

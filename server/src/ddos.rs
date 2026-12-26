@@ -58,6 +58,9 @@ const REJECTS_PER_VIOLATION: u64 = 100;
 const VIOLATIONS_TO_BAN: usize = 3;
 const VIOLATION_WINDOW: Duration = Duration::from_secs(600);
 const CONFIG_REFRESH_GATE_SECS: u64 = 5;
+/// Hard cap on tracked per-IP states. A spoofed-source flood must
+/// not grow this map without bound between prune ticks.
+const MAX_IP_STATES: usize = 50_000;
 
 // ---------- configuration ----------
 
@@ -406,6 +409,35 @@ impl DdosState {
     /// `release` at session end (proxy logging phase). The bool is
     /// true exactly on the request that transitions the IP into a
     /// ban (for one-shot audit/alerting).
+    /// Make room for a new IP state under the cap by evicting the
+    /// oldest idle, unbanned, no-inflight entries (batch eviction
+    /// to 90% so a flood does not rescan per request). Active bans
+    /// and in-flight accounting are never evicted. False = map is
+    /// full of unevictable state; caller sheds the request without
+    /// inserting (bounded memory beats tracking a new source).
+    fn ensure_ip_capacity(&mut self, ip: IpAddr, now: Instant, cap: usize) -> bool {
+        if self.ips.contains_key(&ip) || self.ips.len() < cap {
+            return true;
+        }
+        let target = cap.saturating_mul(9) / 10;
+        let mut evictable: Vec<(Instant, IpAddr)> = self
+            .ips
+            .iter()
+            .filter(|(_, st)| {
+                st.inflight == 0 && st.banned_until.map(|t| t <= now).unwrap_or(true)
+            })
+            .map(|(addr, st)| (st.last_seen, *addr))
+            .collect();
+        evictable.sort_by_key(|(seen, _)| *seen);
+        for (_, addr) in evictable {
+            if self.ips.len() <= target {
+                break;
+            }
+            self.ips.remove(&addr);
+        }
+        self.ips.len() < cap
+    }
+
     pub fn check(
         &mut self,
         cfg: &DdosConfig,
@@ -417,6 +449,9 @@ impl DdosState {
     ) -> (Decision, bool) {
         if !cfg.enabled || cfg.is_whitelisted(ip) {
             return (Decision::Allow, false);
+        }
+        if !self.ensure_ip_capacity(ip, now, MAX_IP_STATES) {
+            return (Decision::RateLimited { retry_after_secs: 1 }, false);
         }
         let burst = cfg.burst_per_ip.max(1) as f64;
         let state = self.ips.entry(ip).or_insert_with(|| IpState {
@@ -490,18 +525,13 @@ impl DdosState {
             host_bucket.take(host_rate as f64, host_rate as f64 / 60.0, now)
         {
             // Refund the per-IP token: the IP did nothing wrong.
+            // A host-bucket rejection (other clients flooded the
+            // host) must NOT advance this IP's violation ladder
+            // toward a ban — only its own excess does that.
             if let Some(state) = self.ips.get_mut(&ip) {
                 state.bucket.tokens = (state.bucket.tokens + 1.0).min(burst);
             }
-            let banned_now = self.record_reject(cfg, ip, host_name, now);
-            if banned_now {
-                return (
-                    Decision::Banned {
-                        retry_after_secs: cfg.ban_minutes as u64 * 60,
-                    },
-                    true,
-                );
-            }
+            self.record_event(ip, host_name, "rate_limited", now_unix());
             return (Decision::RateLimited { retry_after_secs: retry }, false);
         }
 
@@ -941,6 +971,66 @@ mod tests {
             );
             st2.release(client);
         }
+    }
+
+    #[test]
+    fn host_bucket_rejects_do_not_advance_ip_ban() {
+        let mut cfg = cfg();
+        cfg.burst_per_ip = 100_000;
+        cfg.rate_per_ip_per_minute = 100_000;
+        cfg.rate_per_host_per_minute = 1; // host bucket empty after 1
+        let mut st = DdosState::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            st.check(&cfg, ip("8.8.8.1"), 7, "h", None, t0).0,
+            Decision::Allow
+        );
+        st.release(ip("8.8.8.1"));
+        // 350 host-bucket rejects for an innocent IP: never a ban,
+        // violation ladder untouched.
+        for _ in 0..350 {
+            assert!(matches!(
+                st.check(&cfg, ip("8.8.9.9"), 7, "h", None, t0).0,
+                Decision::RateLimited { .. }
+            ));
+        }
+        let state = &st.ips[&ip("8.8.9.9")];
+        assert_eq!(state.rejects_since_violation, 0);
+        assert!(state.violations.is_empty());
+        assert!(state.banned_until.is_none());
+    }
+
+    #[test]
+    fn ip_map_cap_evicts_oldest_idle_never_banned() {
+        let mut st = DdosState::default();
+        let t0 = Instant::now();
+        let mk = |seen: Instant, banned: bool| IpState {
+            bucket: Bucket::new(5.0, seen),
+            inflight: 0,
+            rejects_since_violation: 0,
+            violations: VecDeque::new(),
+            banned_until: banned.then(|| seen + Duration::from_secs(600)),
+            ban_reason: String::new(),
+            last_seen: seen,
+        };
+        for i in 0..10u8 {
+            st.ips.insert(
+                ip(&format!("8.8.8.{i}")),
+                mk(t0 + Duration::from_secs(i as u64), i == 0),
+            );
+        }
+        // Cap 10, new IP: oldest idle evicted, banned oldest kept.
+        assert!(st.ensure_ip_capacity(ip("9.9.9.9"), t0, 10));
+        assert!(st.ips.contains_key(&ip("8.8.8.0")), "active ban kept");
+        assert!(!st.ips.contains_key(&ip("8.8.8.1")), "oldest idle evicted");
+        assert!(st.ips.len() < 10);
+        // All unevictable: refuse rather than grow.
+        for state in st.ips.values_mut() {
+            state.banned_until = Some(t0 + Duration::from_secs(600));
+        }
+        let len = st.ips.len();
+        assert!(!st.ensure_ip_capacity(ip("9.9.9.9"), t0, len));
+        assert_eq!(st.ips.len(), len);
     }
 
     #[test]

@@ -1058,7 +1058,7 @@ const DDOS_DEFAULTS = {
 	ddos_rate_per_host_per_minute: 6000,
 	ddos_max_connections_per_ip: 100,
 	ddos_ban_minutes: 15,
-	ddos_whitelist: ["3.15.4.254"],
+	ddos_whitelist: [] as string[],
 } as const;
 
 type DdosNumericKey =
@@ -1073,7 +1073,7 @@ const STEALTH_BOT_DEFAULTS = {
 	decoy_redirect_url: "https://www.google.com",
 	bot_protection_enabled: false,
 	bot_challenge_difficulty: "standard",
-	ip_whitelist: ["3.15.4.254"],
+	ip_whitelist: [] as string[],
 } as const;
 
 function normalizeDdosSettings(data: SettingsData): SettingsData {

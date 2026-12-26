@@ -27,13 +27,183 @@ pub struct ToolDef {
 }
 
 /// The complete registry: core tools first, followed by the resource
-/// and Cloudflare tool modules.
+/// and Cloudflare tool modules. Destructive tools get a required
+/// `confirm: true` argument injected into their schema here, so every
+/// registry module is covered uniformly.
 pub fn all_tools() -> Vec<ToolDef> {
     let mut tools = core_tools();
     tools.extend(crate::mcp_resources::tools());
     tools.extend(crate::mcp_cloudflare::tools());
     tools.extend(crate::mcp_extras::tools());
+    for tool in &mut tools {
+        if requires_confirm(tool.name) {
+            add_confirm_argument(&mut tool.schema);
+        }
+    }
     tools
+}
+
+/* ================= tool classification / safety ================= */
+
+/// Tools that only read panel state (no mutation, no secret disclosure).
+/// `ppm_certificates_validate`/`test_http` and `ppm_security_checks`
+/// probe/inspect but change nothing. Everything not listed here and not
+/// destructive is a plain mutation (create/update/toggle/...).
+pub fn is_read_only(name: &str) -> bool {
+    matches!(
+        name,
+        "ppm_dashboard"
+            | "ppm_system"
+            | "ppm_system_history"
+            | "ppm_settings_get"
+            | "ppm_panel_domain_get"
+            | "ppm_whoami"
+            | "ppm_health"
+            | "ppm_proxy_hosts_list"
+            | "ppm_proxy_hosts_get"
+            | "ppm_redirection_hosts_list"
+            | "ppm_redirection_hosts_get"
+            | "ppm_dead_hosts_list"
+            | "ppm_dead_hosts_get"
+            | "ppm_streams_list"
+            | "ppm_streams_get"
+            | "ppm_access_lists_list"
+            | "ppm_access_lists_get"
+            | "ppm_users_list"
+            | "ppm_users_get"
+            | "ppm_certificates_list"
+            | "ppm_certificates_get"
+            | "ppm_certificates_validate"
+            | "ppm_certificates_test_http"
+            | "ppm_certificates_acme_status"
+            | "ppm_audit_log"
+            | "ppm_request_logs"
+            | "ppm_request_log_stats"
+            | "ppm_text_logs"
+            | "ppm_cloudflare_status"
+            | "ppm_cloudflare_zones"
+            | "ppm_cloudflare_dns_list"
+            | "ppm_cloudflare_settings_get"
+            | "ppm_cloudflare_cache_get"
+            | "ppm_cloudflare_origin_certs_list"
+            | "ppm_ddos_status"
+            | "ppm_geoip_status"
+            | "ppm_checklists_list"
+            | "ppm_checklists_evaluate"
+            | "ppm_perf_runs"
+            | "ppm_security_checks"
+            | "ppm_bot_status"
+            | "ppm_ai_providers"
+            | "ppm_ai_conversations"
+            | "ppm_profile_2fa_status"
+    )
+}
+
+/// Destructive / sensitive tools: deletion, private-key disclosure,
+/// credential connect/disconnect, cache purge, first-admin setup, user
+/// administration, and the named operational mutations. These require
+/// an explicit `confirm: true` argument and carry
+/// `destructiveHint: true`.
+pub fn requires_confirm(name: &str) -> bool {
+    if name.ends_with("_delete") {
+        return true;
+    }
+    matches!(
+        name,
+        "ppm_certificates_download"
+            | "ppm_cloudflare_connect"
+            | "ppm_cloudflare_disconnect"
+            | "ppm_cloudflare_purge"
+            | "ppm_cloudflare_origin_certs_create"
+            | "ppm_cloudflare_origin_certs_revoke"
+            | "ppm_setup"
+            | "ppm_users_create"
+            | "ppm_users_update"
+            | "ppm_users_toggle"
+            | "ppm_settings_set"
+            | "ppm_panel_domain_remove"
+            | "ppm_cache_clear"
+            | "ppm_ddos_unban"
+            | "ppm_checklists_apply"
+    )
+}
+
+/// MCP tool annotations (spec 2025-03-26): read-only tools advertise
+/// `readOnlyHint`, destructive tools `destructiveHint`; nothing here is
+/// idempotent in general (toggles/creates), and panel tools interact
+/// with external systems (Cloudflare/ACME/upstreams), so
+/// `openWorldHint` stays true.
+fn annotations(name: &str) -> Value {
+    json!({
+        "readOnlyHint": is_read_only(name),
+        "destructiveHint": requires_confirm(name),
+        "idempotentHint": false,
+        "openWorldHint": true
+    })
+}
+
+fn add_confirm_argument(schema: &mut Value) {
+    if let Some(props) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "confirm".to_string(),
+            json!({
+                "type": "boolean",
+                "const": true,
+                "description": "Must be true: explicit confirmation of this destructive/sensitive operation."
+            }),
+        );
+    }
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        if !required.iter().any(|v| v.as_str() == Some("confirm")) {
+            required.push(json!("confirm"));
+        }
+    } else if let Some(obj) = schema.as_object_mut() {
+        obj.insert("required".to_string(), json!(["confirm"]));
+    }
+}
+
+/// Whether first-admin setup over MCP is explicitly enabled by the
+/// operator (`PPM_MCP_ALLOW_SETUP=1`). Off by default: an MCP client
+/// must not be able to claim a fresh panel unless the operator opted in.
+pub fn setup_allowed() -> bool {
+    std::env::var("PPM_MCP_ALLOW_SETUP").is_ok_and(|v| v == "1")
+}
+
+/// Recursively redact credential values from a tool result before it
+/// reaches the MCP client. `token_masked` (already masked) is kept.
+/// Private-key fields are NOT redacted here: key download/origin-cert
+/// creation are confirm-gated tools whose whole purpose is returning
+/// the key to the operator.
+pub fn redact_secrets(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "token"
+                        | "setup_token"
+                        | "cf_api_token"
+                        | "api_token"
+                        | "password"
+                        | "challenge"
+                ) && val.is_string()
+                {
+                    *val = json!("[redacted]");
+                } else {
+                    redact_secrets(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_secrets(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /* ================= JSON-RPC / MCP plumbing ================= */
@@ -81,7 +251,12 @@ fn tool_error(message: String) -> Value {
     tool_result(&Value::String(message), true)
 }
 
-fn handle_tools_call(client: &Client, tools: &[ToolDef], params: &Value) -> Value {
+fn handle_tools_call(
+    client: &Client,
+    tools: &[ToolDef],
+    params: &Value,
+    read_only: bool,
+) -> Value {
     let Some(params) = params.as_object() else {
         return tool_error("tools/call params must be a JSON object".to_string());
     };
@@ -91,11 +266,45 @@ fn handle_tools_call(client: &Client, tools: &[ToolDef], params: &Value) -> Valu
     let Some(tool) = tools.iter().find(|tool| tool.name == name) else {
         return tool_error(format!("unknown tool: {name}"));
     };
+    if read_only && !is_read_only(name) {
+        return tool_error(format!(
+            "tool {name} is not available: the MCP server was started with --read-only"
+        ));
+    }
+    if name == "ppm_setup" && !setup_allowed() {
+        return tool_error(
+            "ppm_setup is disabled: set PPM_MCP_ALLOW_SETUP=1 in the MCP server              environment to allow first-admin setup over MCP"
+                .to_string(),
+        );
+    }
 
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+    // Schemas declare additionalProperties: false — enforce it here for
+    // every tool, not just the core ones that check themselves.
+    if let Some(args) = arguments.as_object() {
+        if let Some(props) = tool.schema.get("properties").and_then(Value::as_object) {
+            for key in args.keys() {
+                if !props.contains_key(key) {
+                    return tool_error(format!("unexpected argument: {key}"));
+                }
+            }
+        }
+    } else if !arguments.is_null() {
+        return tool_error("tool arguments must be a JSON object".to_string());
+    }
+    if requires_confirm(name)
+        && arguments.get("confirm").and_then(Value::as_bool) != Some(true)
+    {
+        return tool_error(format!(
+            "tool {name} is destructive/sensitive and requires \"confirm\": true"
+        ));
+    }
     let result = catch_unwind(AssertUnwindSafe(|| (tool.handler)(client, &arguments)));
     match result {
-        Ok(Ok(value)) => tool_result(&value, false),
+        Ok(Ok(mut value)) => {
+            redact_secrets(&mut value);
+            tool_result(&value, false)
+        }
         Ok(Err(err)) => tool_error(format!("{err:#}")),
         Err(payload) => {
             let message = if let Some(message) = payload.downcast_ref::<&str>() {
@@ -110,7 +319,12 @@ fn handle_tools_call(client: &Client, tools: &[ToolDef], params: &Value) -> Valu
     }
 }
 
-fn handle_request(client: &Client, tools: &[ToolDef], request: Value) -> Option<Value> {
+fn handle_request(
+    client: &Client,
+    tools: &[ToolDef],
+    request: Value,
+    read_only: bool,
+) -> Option<Value> {
     let object = request.as_object()?;
     let method = object.get("method").and_then(Value::as_str);
     let has_id = object.contains_key("id");
@@ -150,24 +364,28 @@ fn handle_request(client: &Client, tools: &[ToolDef], request: Value) -> Option<
         "tools/list" => {
             let listed: Vec<Value> = tools
                 .iter()
+                .filter(|tool| !read_only || is_read_only(tool.name))
+                .filter(|tool| tool.name != "ppm_setup" || setup_allowed())
                 .map(|tool| {
                     json!({
                         "name": tool.name,
                         "description": tool.description,
-                        "inputSchema": tool.schema
+                        "inputSchema": tool.schema,
+                        "annotations": annotations(tool.name)
                     })
                 })
                 .collect();
             rpc_result(id, json!({ "tools": listed }))
         }
-        "tools/call" => rpc_result(id, handle_tools_call(client, tools, &params)),
+        "tools/call" => rpc_result(id, handle_tools_call(client, tools, &params, read_only)),
         _ => rpc_error(id, -32601, format!("method not found: {method}")),
     };
     Some(result)
 }
 
-/// Serve MCP requests until stdin reaches EOF.
-pub fn serve(client: &Client) -> Result<()> {
+/// Serve MCP requests until stdin reaches EOF. With `read_only`, only
+/// read-only tools are listed and callable.
+pub fn serve(client: &Client, read_only: bool) -> Result<()> {
     let tools = all_tools();
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -175,7 +393,10 @@ pub fn serve(client: &Client) -> Result<()> {
     let mut writer = stdout.lock();
     let mut line = String::new();
 
-    eprintln!("ppm MCP server listening on stdio");
+    eprintln!(
+        "ppm MCP server listening on stdio{}",
+        if read_only { " (read-only)" } else { "" }
+    );
 
     loop {
         line.clear();
@@ -199,7 +420,7 @@ pub fn serve(client: &Client) -> Result<()> {
                     writer.flush()?;
                     continue;
                 }
-                if let Some(response) = handle_request(client, &tools, request) {
+                if let Some(response) = handle_request(client, &tools, request, read_only) {
                     serde_json::to_writer(&mut writer, &response)?;
                     writer.write_all(b"\n")?;
                     writer.flush()?;
@@ -282,7 +503,7 @@ fn settings_get(client: &Client, args: &Value) -> Result<Value> {
 
 fn settings_set(client: &Client, args: &Value) -> Result<Value> {
     let args = arguments(args)?;
-    ensure_no_unexpected(&args, &["key", "value"])?;
+    ensure_no_unexpected(&args, &["key", "value", "confirm"])?;
     let key = required_string(&args, "key")?;
     crate::client::check_settings_key(key)?;
     if !args.contains_key("value") {
@@ -313,7 +534,7 @@ fn panel_domain_set(client: &Client, args: &Value) -> Result<Value> {
 
 fn panel_domain_remove(client: &Client, args: &Value) -> Result<Value> {
     let args = arguments(args)?;
-    ensure_no_unexpected(&args, &[])?;
+    ensure_no_unexpected(&args, &["confirm"])?;
     client.delete("/api/panel-domain")
 }
 
@@ -452,4 +673,77 @@ fn core_tools() -> Vec<ToolDef> {
             handler: health,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destructive_tools_require_confirm_in_schema() {
+        let tools = all_tools();
+        assert_eq!(tools.len(), 94);
+        for name in [
+            "ppm_proxy_hosts_delete",
+            "ppm_users_create",
+            "ppm_users_update",
+            "ppm_users_toggle",
+            "ppm_users_delete",
+            "ppm_certificates_download",
+            "ppm_cloudflare_connect",
+            "ppm_cloudflare_disconnect",
+            "ppm_cloudflare_purge",
+            "ppm_cloudflare_dns_delete",
+            "ppm_cloudflare_origin_certs_revoke",
+            "ppm_setup",
+            "ppm_settings_set",
+            "ppm_panel_domain_remove",
+            "ppm_cache_clear",
+            "ppm_ddos_unban",
+            "ppm_checklists_apply",
+        ] {
+            let tool = tools.iter().find(|t| t.name == name).expect(name);
+            assert!(requires_confirm(name), "{name}");
+            assert!(
+                tool.schema["properties"].get("confirm").is_some(),
+                "{name} schema lacks confirm"
+            );
+            assert!(
+                tool.schema["required"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|v| v.as_str() == Some("confirm"))),
+                "{name} confirm not required"
+            );
+            assert_eq!(annotations(name)["destructiveHint"], json!(true));
+            assert_eq!(annotations(name)["readOnlyHint"], json!(false));
+        }
+    }
+
+    #[test]
+    fn read_only_tools_are_not_destructive() {
+        for tool in all_tools() {
+            if is_read_only(tool.name) {
+                assert!(!requires_confirm(tool.name), "{}", tool.name);
+                assert_eq!(annotations(tool.name)["readOnlyHint"], json!(true));
+            }
+        }
+        assert!(is_read_only("ppm_dashboard"));
+        assert!(!is_read_only("ppm_proxy_hosts_create"));
+        assert!(!is_read_only("ppm_setup"));
+    }
+
+    #[test]
+    fn secrets_are_redacted_but_masked_token_and_keys_survive() {
+        let mut v = json!({
+            "token": "secret-session",
+            "token_masked": "****1234",
+            "user": {"password": "hunter2"},
+            "certificate_key": "-----BEGIN PRIVATE KEY-----"
+        });
+        redact_secrets(&mut v);
+        assert_eq!(v["token"], json!("[redacted]"));
+        assert_eq!(v["token_masked"], json!("****1234"));
+        assert_eq!(v["user"]["password"], json!("[redacted]"));
+        assert_eq!(v["certificate_key"], json!("-----BEGIN PRIVATE KEY-----"));
+    }
 }

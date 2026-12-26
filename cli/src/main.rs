@@ -57,7 +57,13 @@ fn build_app() -> Command {
     let app = extras::register(app);
     app.subcommand(
         Command::new("mcp")
-            .about("Run the Model Context Protocol server over stdio"),
+            .about("Run the Model Context Protocol server over stdio")
+            .arg(
+                Arg::new("read-only")
+                    .long("read-only")
+                    .action(ArgAction::SetTrue)
+                    .help("Expose only read-only tools (no mutations, deletes or secret disclosure)"),
+            ),
     )
 }
 
@@ -82,7 +88,22 @@ fn run() -> Result<()> {
     };
 
     if name == "mcp" {
-        return mcp::serve(&ctx.client);
+        let read_only = sub.get_flag("read-only");
+        if !ctx.client.has_token() {
+            if mcp::setup_allowed() && !read_only {
+                eprintln!(
+                    "warning: no panel token configured (PPM_TOKEN/config); \
+                     only first-admin setup (PPM_MCP_ALLOW_SETUP=1) and                      unauthenticated health checks can succeed"
+                );
+            } else {
+                anyhow::bail!(
+                    "no panel token configured: run `ppm login` or set PPM_TOKEN \
+                     before starting the MCP server (or set PPM_MCP_ALLOW_SETUP=1 \
+                     to allow first-admin setup on a fresh panel)"
+                );
+            }
+        }
+        return mcp::serve(&ctx.client, read_only);
     }
 
     let result = core::dispatch(&ctx, name, sub)

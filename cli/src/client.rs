@@ -32,6 +32,41 @@ pub fn check_settings_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate and percent-encode one Cloudflare identifier used as a URL
+/// path segment (zone id, DNS record id, setting key, Origin CA
+/// certificate id). Cloudflare ids are alphanumeric; setting keys add
+/// underscores. Anything outside the unreserved set — slashes, `..`,
+/// query/fragment markers, whitespace, control characters — is refused
+/// outright instead of being spliced into the panel API path, and the
+/// accepted value is percent-encoded as a second line of defense.
+pub fn cf_segment(kind: &str, id: &str) -> Result<String> {
+    let id = id.trim();
+    if id.is_empty() || id.len() > 128 {
+        return Err(anyhow!("invalid {kind}: must be 1-128 characters"));
+    }
+    if id == "." || id == ".." || id.starts_with('.') {
+        return Err(anyhow!("invalid {kind}: {id:?}"));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    {
+        return Err(anyhow!(
+            "invalid {kind}: only letters, digits, '-', '_', '.' and '~' are allowed"
+        ));
+    }
+    let mut out = String::with_capacity(id.len());
+    for b in id.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    Ok(out)
+}
+
 pub struct Client {
     base: String,
     token: Option<String>,
@@ -188,6 +223,19 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::check_settings_key;
+
+    #[test]
+    fn cloudflare_segments_are_validated() {
+        use super::cf_segment;
+        assert_eq!(cf_segment("zone id", "abc123").unwrap(), "abc123");
+        assert_eq!(
+            cf_segment("setting key", "always_use_https").unwrap(),
+            "always_use_https"
+        );
+        for bad in ["", "../etc", "a/b", "a?x=1", "a#frag", "a b", "..", ".hidden", "a%2fb"] {
+            assert!(cf_segment("zone id", bad).is_err(), "{bad:?} must be refused");
+        }
+    }
 
     #[test]
     fn protected_settings_keys_are_refused() {

@@ -81,6 +81,8 @@ echo "== docker load =="
 remote "docker load -i ~/$REMOTE_TAR && rm -f ~/$REMOTE_TAR"
 # Tarball is deleted right after load (standing server rule).
 
+PPM_SETUP_TOKEN="${PPM_SETUP_TOKEN:-$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
+echo "setup token (pass to integration.sh as PPM_SETUP_TOKEN): $PPM_SETUP_TOKEN"
 echo "== (re)starting test container =="
 remote "docker rm -f $CONTAINER >/dev/null 2>&1 || true; \
         docker volume rm $VOLUME >/dev/null 2>&1 || true; \
@@ -89,7 +91,8 @@ remote "docker rm -f $CONTAINER >/dev/null 2>&1 || true; \
           --memory=512m --memory-swap=512m --cpus=1.0 \
           --log-opt max-size=10m --log-opt max-file=3 \
           --cap-add=NET_BIND_SERVICE \
-          -p 18080:80 -p 18443:443 -p 18081:81 \
+          -p 18080:80 -p 18443:443 -p 127.0.0.1:18081:81 \
+          -e PPM_SETUP_TOKEN=$PPM_SETUP_TOKEN \
           --mount type=volume,src=$VOLUME,dst=/data \
           $IMAGE"
 
@@ -120,6 +123,6 @@ remote "docker images pingora-proxy-manager --format '{{.Repository}}:{{.Tag}}' 
 
 echo
 echo "== deploy done =="
-echo "admin/API : http://13.62.45.102:18081"
-echo "run tests : BASE=13.62.45.102 ./tests/integration.sh"
+echo "admin/API : 127.0.0.1:18081 on server only (use SSH tunnel: ssh -L 18081:127.0.0.1:18081 $SERVER)"
+echo "run tests : BASE=13.62.45.102 PPM_SETUP_TOKEN=<token above> ADMIN_PASSWORD=<secret> ./tests/integration.sh"
 echo "teardown  : deploy/deploy-test.sh --teardown"

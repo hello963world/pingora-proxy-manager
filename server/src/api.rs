@@ -233,16 +233,26 @@ pub fn account_failure_delay(account_failures: u32) -> Duration {
 /// headers are stripped in proxy.rs), so the header is trusted ONLY
 /// when the direct peer is loopback. Direct :81 access uses the
 /// socket peer and cannot spoof it.
+///
+/// When several hops are present, the FIRST entry is the most
+/// client-controlled (any client can prepend entries) and must not
+/// be trusted blindly. Trusted handling: walk from the RIGHT —
+/// entries appended by our own loopback proxy chain — skipping
+/// loopback hops; the first non-loopback entry from the right is
+/// the peer our proxy actually saw. Everything left of it is
+/// client-claimed history and is ignored for rate limiting/audit.
+/// An unparseable rightmost entry fails closed to the socket peer.
 pub fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
     if peer.ip().is_loopback() {
-        if let Some(ip) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .and_then(|v| v.parse::<IpAddr>().ok())
-        {
-            return ip;
+        if let Some(value) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let entries: Vec<&str> = value.split(',').map(str::trim).collect();
+            for entry in entries.iter().rev() {
+                match entry.parse::<IpAddr>() {
+                    Ok(ip) if ip.is_loopback() => continue,
+                    Ok(ip) => return ip,
+                    Err(_) => return peer.ip(),
+                }
+            }
         }
     }
     peer.ip()
@@ -551,13 +561,24 @@ pub(crate) fn prepare(
     // certificate_id 0 was treated as certificated and force-redirected to
     // HTTPS on port 80 (found live on the test server, 2026-12-11).
     for key in ["certificate_id", "access_list_id"] {
-        if doc.get(key).and_then(|v| v.as_i64()) == Some(0) {
-            doc[key] = Value::Null;
+        match doc.get(key).and_then(|v| v.as_i64()) {
+            Some(0) => doc[key] = Value::Null,
+            Some(n) if n < 0 => return Err(format!("{key}: must not be negative")),
+            _ => {}
+        }
+        // A non-integer reference (string/float) is refused rather
+        // than silently dropped by deserialization defaults.
+        if let Some(v) = doc.get(key) {
+            if !v.is_null() && v.as_i64().is_none() {
+                return Err(format!("{key}: must be an integer id or null"));
+            }
         }
     }
     match kind {
         Kind::ProxyHosts => {
             let mut h: ProxyHost = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            h.domain_names = validate::normalize_domains(&h.domain_names);
+            h.forward_host = validate::normalize_forward_host(&h.forward_host);
             validate::domain_names(&h.domain_names)?;
             validate::scheme(&h.forward_scheme)?;
             validate::forward_host(&h.forward_host)?;
@@ -568,10 +589,12 @@ pub(crate) fn prepare(
             if let Some(e) = validate::forward_target_error(&h.forward_host, allow_private) {
                 return Err(e);
             }
-            for loc in &h.locations {
-                if !loc.path.starts_with('/') {
-                    return Err("location path must start with /".into());
-                }
+            if h.locations.len() > 64 {
+                return Err("locations: at most 64".into());
+            }
+            for loc in h.locations.iter_mut() {
+                loc.forward_host = validate::normalize_forward_host(&loc.forward_host);
+                validate::http_path(&loc.path).map_err(|e| format!("location {e}"))?;
                 validate::scheme(&loc.forward_scheme)?;
                 validate::forward_host(&loc.forward_host)?;
                 validate::port(loc.forward_port as u32)?;
@@ -585,7 +608,8 @@ pub(crate) fn prepare(
             if h.upstreams.len() > 32 {
                 return Err("upstreams: at most 32 members".into());
             }
-            for u in &h.upstreams {
+            for u in h.upstreams.iter_mut() {
+                u.host = validate::normalize_forward_host(&u.host);
                 validate::forward_host(&u.host)?;
                 validate::port(u.port as u32)?;
                 if !(1..=1000).contains(&u.weight) {
@@ -606,9 +630,7 @@ pub(crate) fn prepare(
             if h.health_check.path.is_empty() {
                 h.health_check.path = "/".to_string();
             }
-            if !h.health_check.path.starts_with('/') {
-                return Err("health_check.path: must start with /".into());
-            }
+            validate::http_path(&h.health_check.path).map_err(|e| format!("health_check.{e}"))?;
             if h.health_check.expected_status != 0
                 && !(100..=599).contains(&h.health_check.expected_status)
             {
@@ -666,6 +688,7 @@ pub(crate) fn prepare(
                         return Err("geo_rules: countries must be ISO alpha-2 codes".into());
                     }
                 }
+                rule.host = validate::normalize_forward_host(&rule.host);
                 validate::forward_host(&rule.host)?;
                 validate::port(rule.port as u32)?;
                 if let Some(e) = validate::forward_target_error(&rule.host, allow_private) {
@@ -675,7 +698,9 @@ pub(crate) fn prepare(
             serde_json::to_value(h).map_err(|e| e.to_string())
         }
         Kind::RedirectionHosts => {
-            let h: RedirectionHost = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            let mut h: RedirectionHost = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            h.domain_names = validate::normalize_domains(&h.domain_names);
+            h.forward_domain = validate::normalize_domain(&h.forward_domain);
             validate::domain_names(&h.domain_names)?;
             validate::scheme(&h.forward_scheme)?;
             validate::domain_name(&h.forward_domain)?;
@@ -685,12 +710,14 @@ pub(crate) fn prepare(
             serde_json::to_value(h).map_err(|e| e.to_string())
         }
         Kind::DeadHosts => {
-            let h: DeadHost = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            let mut h: DeadHost = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            h.domain_names = validate::normalize_domains(&h.domain_names);
             validate::domain_names(&h.domain_names)?;
             serde_json::to_value(h).map_err(|e| e.to_string())
         }
         Kind::Streams => {
-            let h: Stream = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            let mut h: Stream = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            h.forward_host = validate::normalize_forward_host(&h.forward_host);
             validate::port(h.incoming_port as u32)?;
             validate::forward_host(&h.forward_host)?;
             if let Some(e) = validate::forward_target_error(&h.forward_host, allow_private) {
@@ -712,6 +739,7 @@ pub(crate) fn prepare(
         }
         Kind::Certificates => {
             let mut c: Certificate = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            c.domain_names = validate::normalize_domains(&c.domain_names);
             validate::domain_names(&c.domain_names)?;
             if !["letsencrypt", "custom"].contains(&c.provider.as_str()) {
                 return Err("provider: must be letsencrypt/custom".into());
@@ -736,6 +764,16 @@ pub(crate) fn prepare(
         }
         Kind::AccessLists => {
             let mut l: AccessList = serde_json::from_value(doc).map_err(|e| e.to_string())?;
+            l.name = l.name.trim().to_string();
+            validate::display_name(&l.name)?;
+            if l.clients.len() > 500 {
+                return Err("clients: at most 500".into());
+            }
+            // Cap auth items: each new/changed password is a bcrypt
+            // hash, so an unbounded list is a CPU-amplification knob.
+            if l.auth_items.len() > 64 {
+                return Err("auth_items: at most 64".into());
+            }
             for c in &l.clients {
                 validate::ip_or_cidr(&c.address)?;
                 if !["allow", "deny"].contains(&c.directive.as_str()) {
@@ -758,10 +796,15 @@ pub(crate) fn prepare(
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut seen_usernames: Vec<String> = Vec::new();
             for item in l.auth_items.iter_mut() {
-                if item.username.trim().is_empty() {
-                    return Err("auth item username: required".into());
+                item.username = item.username.trim().to_string();
+                validate::username(&item.username).map_err(|e| format!("auth item {e}"))?;
+                let folded = item.username.to_ascii_lowercase();
+                if seen_usernames.contains(&folded) {
+                    return Err(format!("auth item {}: duplicate username", item.username));
                 }
+                seen_usernames.push(folded);
                 if item.password == PASSWORD_MASK {
                     // Update round-trip of the masked GET output: keep the
                     // stored hash for this username (SECURITY-REVIEW #4).
@@ -793,6 +836,32 @@ pub(crate) fn prepare(
             serde_json::to_value(l).map_err(|e| e.to_string())
         }
     }
+}
+
+/// Referential check `prepare` cannot do alone (it has no store):
+/// a certificate/access-list id that is present must name an existing
+/// record. Negative ids are already refused in `prepare`; this
+/// refuses dangling positive ids at create/update time (REST + AI),
+/// instead of persisting a host whose TLS/auth silently breaks.
+pub(crate) fn validate_entity_refs(st: &AppState, kind: Kind, doc: &Value) -> Result<(), String> {
+    if matches!(
+        kind,
+        Kind::ProxyHosts | Kind::RedirectionHosts | Kind::DeadHosts | Kind::Streams
+    ) {
+        if let Some(id) = doc["certificate_id"].as_i64() {
+            if st.store.get(Kind::Certificates, id)?.is_none() {
+                return Err(format!("certificate_id: certificate #{id} does not exist"));
+            }
+        }
+    }
+    if kind == Kind::ProxyHosts {
+        if let Some(id) = doc["access_list_id"].as_i64() {
+            if st.store.get(Kind::AccessLists, id)?.is_none() {
+                return Err(format!("access_list_id: access list #{id} does not exist"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// After a proxy-host edit: a pending one-click intent whose
@@ -886,6 +955,7 @@ async fn create_h(
     require_admin(&auth)?;
     let allow_private = allow_private_upstreams(&st);
     let mut doc = prepare(kind, body.clone(), None, allow_private).map_err(|e| bad(&e))?;
+    validate_entity_refs(&st, kind, &doc).map_err(|e| bad(&e))?;
     // Validate certificate side effects (PEM pair / ACME contact)
     // before anything is created.
     let cert_plan = if kind == Kind::Certificates {
@@ -967,6 +1037,7 @@ async fn update_h(
         let allow_private = allow_private_upstreams(&st);
         let mut doc =
             prepare(kind, body.clone(), Some(&existing), allow_private).map_err(|e| bad(&e))?;
+        validate_entity_refs(&st, kind, &doc).map_err(|e| bad(&e))?;
         if kind == Kind::ProxyHosts {
             reconcile_pending_after_host_edit(&st, &mut doc);
         }
@@ -1408,24 +1479,46 @@ async fn setup_status_h(State(st): State<Arc<AppState>>) -> ApiResult {
     })))
 }
 
-async fn setup_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+async fn setup_h(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult {
     // Already set up: the token is dead either way (409, same as the
     // atomic insert below would produce).
     if st.store.user_count().map_err(|e| bad(&e))? > 0 {
         return Err(err(StatusCode::CONFLICT, "already set up"));
     }
+    // Setup-token guessing is rate-limited per client IP (same
+    // 5-failures/5-minutes budget as the verify endpoints) and every
+    // failure is audited: an unconfigured panel exposed on :81 must
+    // not be an unlimited token oracle.
+    let ip = client_ip(addr, &headers);
+    let budget_key = format!("setup|{ip}");
+    verify_budget_check(&st, &budget_key)?;
     if let Some(expected) = setup_token_required() {
         let given = body["setup_token"].as_str().unwrap_or("");
-        if !constant_time_eq(given, &expected) {
+        if given.len() > 512 || !constant_time_eq(given, &expected) {
+            st.totp_limiter.record_failure_key(&budget_key, now_unix());
+            st.store.audit(0, "setup_failed", "users", 0);
+            tokio::time::sleep(Duration::from_millis(500)).await;
             return Err(err(StatusCode::FORBIDDEN, "setup_token_required"));
         }
     }
     let email_owned = crate::store::normalize_email(body["email"].as_str().unwrap_or(""));
     let email = email_owned.as_str();
-    let name = body["name"].as_str().unwrap_or("");
+    let name = body["name"].as_str().unwrap_or("").trim();
     let password = body["password"].as_str().unwrap_or("");
-    validate::email(email).map_err(|e| bad(&e))?;
-    validate::password(password).map_err(|e| bad(&e))?;
+    if let Err(e) = validate::display_name(name)
+        .and_then(|()| validate::email(email))
+        .and_then(|()| validate::password(password))
+    {
+        st.totp_limiter.record_failure_key(&budget_key, now_unix());
+        st.store.audit(0, "setup_failed", "users", 0);
+        return Err(bad(&e));
+    }
+    st.totp_limiter.record_success_key(&budget_key);
     let hash = hash_password(password).map_err(|e| bad(&e))?;
     // Atomic check-and-insert (SECURITY-REVIEW #7): two concurrent setup
     // calls can no longer both create an admin.
@@ -1505,7 +1598,8 @@ async fn login_h(
     // until the second factor completes at POST /api/auth/login/2fa.
     // The client gets a short-lived, purpose-bound challenge JWT instead.
     if user.totp_enabled {
-        let challenge = issue_challenge(&st.jwt_secret, user.id).map_err(|e| bad(&e))?;
+        let version = crate::stepup::session_version(&st.store, user.id);
+        let challenge = issue_challenge(&st.jwt_secret, user.id, version).map_err(|e| bad(&e))?;
         return Ok(Json(
             json!({ "requires_2fa": true, "challenge": challenge }),
         ));
@@ -1545,6 +1639,14 @@ async fn login_2fa_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
         Some(u) => u,
         None => return Err(err(StatusCode::UNAUTHORIZED, "invalid_code")),
     };
+    // Challenge binding: minted at a session version; any password/
+    // role/2FA change since (all bump the version via
+    // revoke_sessions) invalidates it before a code is burned.
+    if claims.ver != crate::stepup::session_version(&st.store, user_id) {
+        st.store
+            .audit(user_id, "login_2fa_failed", "users", user_id);
+        return Err(err(StatusCode::UNAUTHORIZED, "invalid_challenge"));
+    }
     // Single-use challenge (audit S5): check consumption before
     // burning the TOTP counter, consume only on success.
     let jti = if claims.jti.is_empty() {
@@ -1597,16 +1699,12 @@ fn verify_second_factor(
                 .check_and_record_totp_counter(user.id, counter));
         }
     }
-    let mut hashes = user.recovery_code_hashes();
-    if let Some(idx) = totp::recovery_code_index(&hashes, code) {
-        hashes.remove(idx);
-        let json = serde_json::to_string(&hashes).unwrap();
-        st.store
-            .user_set_recovery_codes(user.id, &json)
-            .map_err(|e| bad(&e))?;
-        return Ok(true);
-    }
-    Ok(false)
+    // Atomic consume in the store (lock + CAS on the stored list):
+    // the same recovery code presented concurrently can succeed
+    // exactly once; a stale user snapshot cannot resurrect it.
+    st.store
+        .user_consume_recovery_code(user.id, code)
+        .map_err(|e| bad(&e))
 }
 
 /// GET /api/auth/step-up — whether this account must step up for
@@ -1818,6 +1916,14 @@ async fn twofa_enable_h(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let code = body["code"].as_str().unwrap_or("");
+    // Enabling 2FA is a credential change: a stolen session alone
+    // must not be able to enroll an attacker's authenticator (and
+    // harvest the recovery codes). Current password required, same
+    // budget/error as the password-change endpoint.
+    let current_password = body["current_password"]
+        .as_str()
+        .or_else(|| body["password"].as_str())
+        .unwrap_or("");
     let user = st
         .store
         .user_by_id(auth.id)
@@ -1835,6 +1941,12 @@ async fn twofa_enable_h(
     };
     let budget_key = format!("2fa-enable|{}", auth.id);
     verify_budget_check(&st, &budget_key)?;
+    if !verify_password(current_password, &user.password_hash) {
+        st.totp_limiter.record_failure_key(&budget_key, now_unix());
+        st.store
+            .audit(auth.id, "user.2fa_enable_failed", "users", auth.id);
+        return Err(bad("current_password_incorrect"));
+    }
     let counter = totp::verify_counter(&secret, code, now_unix());
     if counter.is_none() {
         st.totp_limiter.record_failure_key(&budget_key, now_unix());
@@ -1847,7 +1959,11 @@ async fn twofa_enable_h(
     // use after enrollment is single-use per counter (S5).
     let _ = counter;
     let codes = totp::generate_recovery_codes().map_err(|e| bad(&e))?;
-    let hashes: Vec<String> = codes.iter().map(|c| totp::hash_recovery_code(c)).collect();
+    let hashes: Vec<String> = codes
+        .iter()
+        .map(|c| totp::hash_recovery_code(c))
+        .collect::<Result<_, _>>()
+        .map_err(|e| bad(&e))?;
     st.store
         .user_enable_totp(auth.id, &serde_json::to_string(&hashes).unwrap())
         .map_err(|e| bad(&e))?;
@@ -1919,7 +2035,11 @@ async fn twofa_recovery_regenerate_h(
     }
     st.totp_limiter.record_success_key(&budget_key);
     let codes = totp::generate_recovery_codes().map_err(|e| bad(&e))?;
-    let hashes: Vec<String> = codes.iter().map(|c| totp::hash_recovery_code(c)).collect();
+    let hashes: Vec<String> = codes
+        .iter()
+        .map(|c| totp::hash_recovery_code(c))
+        .collect::<Result<_, _>>()
+        .map_err(|e| bad(&e))?;
     st.store
         .user_set_recovery_codes(auth.id, &serde_json::to_string(&hashes).unwrap())
         .map_err(|e| bad(&e))?;
@@ -2457,8 +2577,9 @@ async fn user_create_h(
     require_admin(&auth)?;
     let email_owned = crate::store::normalize_email(body["email"].as_str().unwrap_or(""));
     let email = email_owned.as_str();
-    let name = body["name"].as_str().unwrap_or("");
+    let name = body["name"].as_str().unwrap_or("").trim();
     let password = body["password"].as_str().unwrap_or("");
+    validate::display_name(name).map_err(|e| bad(&e))?;
     validate::email(email).map_err(|e| bad(&e))?;
     validate::password(password).map_err(|e| bad(&e))?;
     let roles = parse_roles(&body).map_err(|e| bad(&e))?;
@@ -2516,12 +2637,16 @@ async fn user_update_h(
     Json(body): Json<Value>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    // Last-admin check + write atomic vs concurrent demote/delete/
+    // toggle (REST or AI).
+    let _guard = st.store.lock_mutations();
     let existing = st
         .store
         .user_by_id(id)
         .map_err(|e| bad(&e))?
         .ok_or_else(not_found)?;
-    let name = body["name"].as_str().unwrap_or(&existing.name);
+    let name = body["name"].as_str().unwrap_or(&existing.name).trim();
+    validate::display_name(name).map_err(|e| bad(&e))?;
     let roles = if body.get("roles").is_some() {
         parse_roles(&body).map_err(|e| bad(&e))?
     } else {
@@ -2577,6 +2702,7 @@ async fn user_delete_h(
     if id == auth.id {
         return Err(bad("cannot delete yourself"));
     }
+    let _guard = st.store.lock_mutations();
     if let Some(target) = st.store.user_by_id(id).map_err(|e| bad(&e))? {
         if target.enabled
             && target.roles.iter().any(|r| r == "admin")
@@ -2591,6 +2717,10 @@ async fn user_delete_h(
     if !st.store.delete_user(id).map_err(|e| bad(&e))? {
         return Err(not_found());
     }
+    // Invalidate outstanding tokens/step-up for the deleted id
+    // (rowids can be reused by a later account).
+    crate::stepup::revoke_sessions(&st.store, id).map_err(|e| bad(&e))?;
+    st.step_up.clear(id);
     st.store.audit(auth.id, "delete", "users", id);
     Ok(Json(json!({ "deleted": true })))
 }
@@ -2601,6 +2731,7 @@ async fn user_toggle_h(
     Path(id): Path<i64>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    let _guard = st.store.lock_mutations();
     if let Some(target) = st.store.user_by_id(id).map_err(|e| bad(&e))? {
         if target.enabled
             && target.roles.iter().any(|r| r == "admin")
@@ -3327,7 +3458,10 @@ async fn settings_put_h(
     // Preserve the stored Cloudflare token across settings saves and
     // ignore any token sent here — it is set only via
     // /api/cloudflare/token after live verification.
-    let existing_doc = st.store.settings_get().unwrap_or_else(|_| json!({}));
+    // Fail closed: a corrupt/unreadable settings document must not
+    // be treated as {} — merging over {} and writing back would
+    // destroy the stored token, session versions and all other keys.
+    let existing_doc = st.store.settings_get().map_err(|e| bad(&e))?;
     let existing = existing_doc
         .get(crate::cloudflare::TOKEN_KEY)
         .and_then(|v| v.as_str())
@@ -3884,10 +4018,34 @@ pub(crate) mod security_checks {
             })
             .collect();
         let mut malformed_docs = 0;
-        let proxy_hosts = parse_docs(st.store.list(Kind::ProxyHosts)?, &mut malformed_docs);
-        let certificates = parse_docs(st.store.list(Kind::Certificates)?, &mut malformed_docs);
-        let streams = parse_docs(st.store.list(Kind::Streams)?, &mut malformed_docs);
-        let access_lists = parse_docs(st.store.list(Kind::AccessLists)?, &mut malformed_docs);
+        // A corrupt stored document (list() now fails closed on it)
+        // is reported as malformed here rather than failing the
+        // whole security report — surfacing it is the point.
+        fn list_or_malformed(st: &AppState, kind: Kind, malformed: &mut usize) -> Vec<Value> {
+            match st.store.list(kind) {
+                Ok(docs) => docs,
+                Err(_) => {
+                    *malformed += 1;
+                    Vec::new()
+                }
+            }
+        }
+        let proxy_hosts = parse_docs(
+            list_or_malformed(st, Kind::ProxyHosts, &mut malformed_docs),
+            &mut malformed_docs,
+        );
+        let certificates = parse_docs(
+            list_or_malformed(st, Kind::Certificates, &mut malformed_docs),
+            &mut malformed_docs,
+        );
+        let streams = parse_docs(
+            list_or_malformed(st, Kind::Streams, &mut malformed_docs),
+            &mut malformed_docs,
+        );
+        let access_lists = parse_docs(
+            list_or_malformed(st, Kind::AccessLists, &mut malformed_docs),
+            &mut malformed_docs,
+        );
 
         let jwt_path = st.store.data_dir.join("jwt.secret");
         let (jwt_secret_mode, jwt_secret_error) = match file_mode(&jwt_path) {
@@ -6798,24 +6956,40 @@ mod tests {
         assert_eq!(status.0["setup"], false);
         assert_eq!(status.0["setup_token_required"], true);
         // Missing and wrong tokens are refused; no admin is created.
+        let peer: SocketAddr = "198.51.100.9:5000".parse().unwrap();
         for bad_token in [None, Some("wrong-token-000000")] {
-            let e = setup_h(State(st.clone()), body(bad_token))
-                .await
-                .unwrap_err();
+            let e = setup_h(
+                State(st.clone()),
+                ConnectInfo(peer),
+                HeaderMap::new(),
+                body(bad_token),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(e.0, StatusCode::FORBIDDEN);
             assert_eq!(e.1 .0["error"], "setup_token_required");
         }
         assert_eq!(st.store.user_count().unwrap(), 0);
         // Correct token creates the admin.
-        let ok = setup_h(State(st.clone()), body(Some("tok-1234567890abcdef")))
-            .await
-            .unwrap();
+        let ok = setup_h(
+            State(st.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            body(Some("tok-1234567890abcdef")),
+        )
+        .await
+        .unwrap();
         assert!(ok.0["token"].as_str().is_some());
         // After setup the token is dead: 409 with or without it, and
         // status no longer advertises a requirement.
-        let e = setup_h(State(st.clone()), body(Some("tok-1234567890abcdef")))
-            .await
-            .unwrap_err();
+        let e = setup_h(
+            State(st.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            body(Some("tok-1234567890abcdef")),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e.0, StatusCode::CONFLICT);
         let status = setup_status_h(State(st.clone())).await.unwrap();
         assert_eq!(status.0["setup"], true);
@@ -7537,16 +7711,26 @@ mod tests {
         assert!(twofa_enable_h(
             State(st.clone()),
             auth.clone(),
-            Json(json!({"code": "000000"})),
+            Json(json!({"code": "000000", "current_password": "password-9-chars"})),
         )
         .await
         .is_err());
+        // Correct code without the current password cannot enable:
+        // a stolen session must not enroll its own authenticator.
+        let e = twofa_enable_h(
+            State(st.clone()),
+            auth.clone(),
+            Json(json!({"code": current_totp(&secret)})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.1 .0["error"], json!("current_password_incorrect"));
 
         // Enable with the live code -> 8 recovery codes, exactly once.
         let r = twofa_enable_h(
             State(st.clone()),
             auth.clone(),
-            Json(json!({"code": current_totp(&secret)})),
+            Json(json!({"code": current_totp(&secret), "current_password": "password-9-chars"})),
         )
         .await
         .unwrap();
@@ -7956,6 +8140,23 @@ mod tests {
             "198.51.100.4",
             "direct access cannot spoof XFF"
         );
+        // Multi-hop: the leftmost entry is client-claimed and ignored;
+        // the rightmost non-loopback entry (appended by our proxy) is
+        // the real peer. Loopback hops on the right are skipped.
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.7, 127.0.0.1"),
+        );
+        assert_eq!(client_ip(loopback, &headers).to_string(), "203.0.113.7");
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.7, garbage"),
+        );
+        assert_eq!(
+            client_ip(loopback, &headers).to_string(),
+            "127.0.0.1",
+            "unparseable rightmost hop fails closed to the peer"
+        );
     }
 
     #[test]
@@ -8057,7 +8258,7 @@ mod tests {
         let enabled = twofa_enable_h(
             State(st.clone()),
             admin.clone(),
-            Json(json!({ "code": current_totp(&secret) })),
+            Json(json!({ "code": current_totp(&secret), "current_password": "password-9-chars" })),
         )
         .await
         .unwrap();
@@ -8284,5 +8485,94 @@ mod tests {
             .map(|i| json!({"host": format!("8.8.4.{i}"), "port": 8080}))
             .collect::<Vec<_>>());
         assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
+    }
+
+    #[test]
+    fn prepare_normalizes_and_rejects_smuggling_shapes() {
+        // Domains/forward host trimmed + lowercased for storage.
+        let doc = json!({
+            "domain_names": ["  App.Example.COM. "],
+            "forward_scheme": "http",
+            "forward_host": " Backend.Example.COM. ",
+            "forward_port": 8080,
+            "certificate_id": null,
+            "access_list_id": null,
+            "enabled": true
+        });
+        // Backend.Example.COM may resolve or not; allow_private=true
+        // keeps this test off the network guard.
+        let out = prepare(Kind::ProxyHosts, doc, None, true).unwrap();
+        assert_eq!(out["domain_names"][0], "app.example.com");
+        assert_eq!(out["forward_host"], "backend.example.com");
+
+        let base = json!({
+            "domain_names": ["app.example.com"],
+            "forward_scheme": "http",
+            "forward_host": "8.8.8.8",
+            "forward_port": 8080,
+            "certificate_id": null,
+            "access_list_id": null,
+            "enabled": true
+        });
+        // Negative / non-integer references refused.
+        for (key, val) in [
+            ("certificate_id", json!(-1)),
+            ("access_list_id", json!(-5)),
+            ("certificate_id", json!("3")),
+        ] {
+            let mut d = base.clone();
+            d[key] = val;
+            assert!(prepare(Kind::ProxyHosts, d, None, false).is_err(), "{key}");
+        }
+        // CRLF/control in location and health paths refused.
+        let mut d = base.clone();
+        d["locations"] = json!([{
+            "path": "/a\r\nInjected: 1", "forward_scheme": "http",
+            "forward_host": "8.8.4.4", "forward_port": 80
+        }]);
+        assert!(prepare(Kind::ProxyHosts, d, None, false).is_err());
+        let mut d = base.clone();
+        d["health_check"] = json!({"enabled": true, "path": "/h\nX: y"});
+        assert!(prepare(Kind::ProxyHosts, d, None, false).is_err());
+        let mut d = base.clone();
+        d["locations"] = json!([{
+            "path": "/ok", "forward_scheme": "http",
+            "forward_host": " UP.Example.COM ", "forward_port": 80
+        }]);
+        let out = prepare(Kind::ProxyHosts, d, None, true).unwrap();
+        assert_eq!(out["locations"][0]["forward_host"], "up.example.com");
+
+        // Access lists: name/username caps, duplicates, item cap.
+        let list = |items: Value| json!({"name": " Team ", "clients": [], "auth_items": items});
+        let out = prepare(
+            Kind::AccessLists,
+            list(json!([{"username": " bob ", "password": "bobs-password-9"}])),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out["name"], "Team");
+        assert_eq!(out["auth_items"][0]["username"], "bob");
+        assert!(prepare(
+            Kind::AccessLists,
+            list(json!([
+                {"username": "bob", "password": "bobs-password-9"},
+                {"username": "BOB", "password": "bobs-password-9"}
+            ])),
+            None,
+            false,
+        )
+        .is_err());
+        assert!(prepare(
+            Kind::AccessLists,
+            list(json!([{"username": "x".repeat(65), "password": "bobs-password-9"}])),
+            None,
+            false,
+        )
+        .is_err());
+        let many: Vec<Value> = (0..65)
+            .map(|i| json!({"username": format!("u{i}"), "password": "bobs-password-9"}))
+            .collect();
+        assert!(prepare(Kind::AccessLists, list(json!(many)), None, false).is_err());
     }
 }

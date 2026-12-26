@@ -107,9 +107,111 @@ pub struct Logger {
 
 impl Logger {
     /// Non-blocking hand-off; a full (or closed) channel drops the row.
+    /// Rows are sanitized here, centrally, so no producer can persist
+    /// a credential-bearing query string or unbounded/control-char
+    /// fields into the request log.
     pub fn log(&self, row: RequestLog) {
-        let _ = self.tx.try_send(row);
+        let _ = self.tx.try_send(sanitize_row(row));
     }
+}
+
+const MAX_PATH_LEN: usize = 2048;
+const MAX_FIELD_LEN: usize = 512;
+
+fn cap_field(value: String, max: usize) -> String {
+    // Strip CR/LF/control chars (log injection) and cap length on a
+    // char boundary.
+    let cleaned: String = value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max)
+        .collect();
+    cleaned
+}
+
+fn sensitive_param(key: &str) -> bool {
+    // Percent-decode the key first so %74oken cannot slip past.
+    let bytes = key.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                decoded.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    let key = String::from_utf8_lossy(&decoded).to_ascii_lowercase();
+    [
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "auth",
+        "session",
+        "signature",
+        "otp",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+        || key == "key"
+        || key == "code"
+        || key.ends_with("_key")
+        || key.ends_with("_code")
+}
+
+/// Redact sensitive query-parameter values (`?token=...`) and any
+/// userinfo in an absolute-form URI before a path is persisted.
+pub fn redact_path(path: &str) -> String {
+    let mut out = path.to_string();
+    // scheme://user:pass@host/... -> scheme://[redacted]@host/...
+    if let Some(scheme_end) = out.find("://") {
+        let rest = &out[scheme_end + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if let Some(at) = rest[..authority_end].rfind('@') {
+            out = format!(
+                "{}[redacted]@{}",
+                &out[..scheme_end + 3],
+                &rest[at + 1..]
+            );
+        }
+    }
+    if let Some(q) = out.find('?') {
+        let (base, query) = out.split_at(q + 1);
+        let (query, fragment) = match query.find('#') {
+            Some(f) => (&query[..f], &query[f..]),
+            None => (query, ""),
+        };
+        let redacted: Vec<String> = query
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((k, _)) if sensitive_param(k) => format!("{k}=[redacted]"),
+                _ => pair.to_string(),
+            })
+            .collect();
+        out = format!("{base}{}{fragment}", redacted.join("&"));
+    }
+    out
+}
+
+fn sanitize_row(mut row: RequestLog) -> RequestLog {
+    row.method = cap_field(row.method, 32);
+    row.host = cap_field(row.host, MAX_FIELD_LEN);
+    row.path = cap_field(redact_path(&row.path), MAX_PATH_LEN);
+    row.client_ip = cap_field(row.client_ip, 64);
+    row.upstream = cap_field(row.upstream, MAX_FIELD_LEN);
+    row.user_agent = cap_field(row.user_agent, MAX_FIELD_LEN);
+    row
 }
 
 /// Spawn the writer task on its own thread/runtime (same pattern as the
@@ -361,6 +463,40 @@ mod tests {
         assert_eq!(n, 100 + 3 + 11 + 12 + (4 + 11 + 4) + (6 + 1 + 4));
         // No body and no headers: request line only.
         assert_eq!(estimate_request_bytes("HEAD", "/", 0, [].into_iter()), 4 + 1 + 12);
+    }
+
+    #[test]
+    fn redact_sensitive_query_params_and_cap_lengths() {
+        assert_eq!(
+            redact_path("/cb?code=abc&next=/home&token=xyz"),
+            "/cb?code=[redacted]&next=/home&token=[redacted]"
+        );
+        assert_eq!(
+            redact_path("/x?PASSWORD=hunter2&api_key=k&%74oken=t&monkey=see&key=v"),
+            "/x?PASSWORD=[redacted]&api_key=[redacted]&%74oken=[redacted]&monkey=see&key=[redacted]"
+        );
+        assert_eq!(redact_path("/plain/path"), "/plain/path");
+        assert_eq!(
+            redact_path("https://user:pass@example.com/a?secret=1#frag"),
+            "https://[redacted]@example.com/a?secret=[redacted]#frag"
+        );
+        let row = sanitize_row(RequestLog {
+            created_at: 0,
+            method: "GET\r\nINJECT".into(),
+            host: "h".repeat(5000),
+            path: format!("/{}?token=x", "a".repeat(5000)),
+            status: 200,
+            latency_ms: 0,
+            response_bytes: 0,
+            client_ip: "1.2.3.4".into(),
+            upstream: "u".repeat(5000),
+            user_agent: "ua\n".repeat(1000),
+        });
+        assert!(!row.method.contains('\n'));
+        assert!(row.host.len() <= MAX_FIELD_LEN);
+        assert!(row.path.len() <= MAX_PATH_LEN);
+        assert!(row.upstream.len() <= MAX_FIELD_LEN);
+        assert!(row.user_agent.len() <= MAX_FIELD_LEN);
     }
 
     #[test]

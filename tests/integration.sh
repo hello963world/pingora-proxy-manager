@@ -14,8 +14,12 @@
 # 13 cleanup. Reconciled against server/src/api.rs on 2026-12-11.
 #
 # Usage:
-#   ./tests/integration.sh
-#   BASE=13.62.45.102 ADMIN_PASSWORD='...' ./tests/integration.sh
+#   ADMIN_PASSWORD='...' ./tests/integration.sh
+#   BASE=127.0.0.1 ADMIN_PASSWORD='...' PPM_SETUP_TOKEN='...' ./tests/integration.sh
+#
+# ADMIN_PASSWORD is required from the environment (no default password
+# is baked into this script). When the instance was deployed with a
+# setup token, pass it as PPM_SETUP_TOKEN for the first-admin setup.
 #
 # Exit code: 0 when every scenario passes, 1 otherwise.
 
@@ -33,7 +37,12 @@ UNKNOWN_HOST="${UNKNOWN_HOST:-unknown.invalid}"
 
 ADMIN_NAME="${ADMIN_NAME:-Test Admin}"
 ADMIN_EMAIL="${ADMIN_EMAIL:-admin@ppm-test.local}"
-ADMIN_PASSWORD="${ADMIN_PASSWORD:-ppm-test-password-123}"
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
+if [ -z "$ADMIN_PASSWORD" ]; then
+  echo "error: ADMIN_PASSWORD must be set in the environment (no default)" >&2
+  exit 1
+fi
+SETUP_TOKEN="${PPM_SETUP_TOKEN:-}"
 
 # The proxy targets the admin service itself, addressed by its
 # container-internal port (the API track serves UI+API on 81 in-container).
@@ -112,9 +121,24 @@ HOST_B_ID=""
 ACL_ID=""
 CERT_LE_ID=""
 CERT_CU_ID=""
+EARLY_CERT_ID=""
+ORIG_ALLOW_PRIVATE=""
+SETTINGS_TOUCHED=0
 BODY_FILE="$(mktemp)"
 REQ_FILE="$(mktemp)"
-trap 'rm -f "$BODY_FILE" "$REQ_FILE"' EXIT
+
+# Restore allow_private_upstreams to its pre-suite value no matter how
+# the suite ends (the suite turns it on for its loopback upstream;
+# leaving it on would weaken the instance's SSRF guard).
+restore_settings() {
+  if [ "$SETTINGS_TOUCHED" = "1" ] && [ -n "$TOKEN" ]; then
+    curl -s -o /dev/null -X PUT "$ADMIN_BASE/api/settings" \
+      -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+      -d "{\"allow_private_upstreams\":${ORIG_ALLOW_PRIVATE:-false}}" || true
+    SETTINGS_TOUCHED=0
+  fi
+}
+trap 'restore_settings; rm -f "$BODY_FILE" "$REQ_FILE"' EXIT
 
 # req METHOD URL [curl args...] -> prints HTTP status, body in $BODY_FILE
 req() {
@@ -168,15 +192,34 @@ check "health endpoint returns 200" "$code" 200
 
 # --- 2. Setup (first admin) -------------------------------------------------
 # 409/400 means the instance was already set up; login below is the real gate.
+ADMIN_NAME="$ADMIN_NAME" ADMIN_EMAIL="$ADMIN_EMAIL" \
+ADMIN_PASSWORD="$ADMIN_PASSWORD" SETUP_TOKEN="$SETUP_TOKEN" \
+python3 - "$REQ_FILE" <<'PYEOF'
+import json, os, sys
+body = {
+    "name": os.environ["ADMIN_NAME"],
+    "email": os.environ["ADMIN_EMAIL"],
+    "password": os.environ["ADMIN_PASSWORD"],
+}
+if os.environ.get("SETUP_TOKEN"):
+    body["setup_token"] = os.environ["SETUP_TOKEN"]
+open(sys.argv[1], "w").write(json.dumps(body))
+PYEOF
 code=$(req POST "$ADMIN_BASE$SETUP_PATH" \
   -H 'Content-Type: application/json' \
-  -d "{\"name\":\"$ADMIN_NAME\",\"email\":\"$ADMIN_EMAIL\",\"password\":\"$ADMIN_PASSWORD\"}")
+  -d @"$REQ_FILE")
 check "setup creates first admin (or already done)" "$code" 200 201 400 409
 
 # --- 3. Login ---------------------------------------------------------------
+ADMIN_EMAIL="$ADMIN_EMAIL" ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+python3 - "$REQ_FILE" <<'PYEOF'
+import json, os, sys
+body = {"email": os.environ["ADMIN_EMAIL"], "password": os.environ["ADMIN_PASSWORD"]}
+open(sys.argv[1], "w").write(json.dumps(body))
+PYEOF
 code=$(req POST "$ADMIN_BASE$LOGIN_PATH" \
   -H 'Content-Type: application/json' \
-  -d "{\"email\":\"$ADMIN_EMAIL\",\"password\":\"$ADMIN_PASSWORD\"}")
+  -d @"$REQ_FILE")
 TOKEN="$(json_get "$BODY_FILE" token)"
 STEP=$((STEP + 1))
 if [ "$code" = "200" ] && [ -n "$TOKEN" ]; then
@@ -195,9 +238,16 @@ set_auth
 # The suite's upstream is loopback (the admin service itself). The SSRF
 # guard (SECURITY-REVIEW #6) refuses private forward targets by default,
 # so the test instance explicitly opts in — production default stays off.
+req GET "$ADMIN_BASE/api/settings" "${auth_header[@]}" >/dev/null
+ORIG_ALLOW_PRIVATE="$(json_get "$BODY_FILE" allow_private_upstreams)"
+case "$ORIG_ALLOW_PRIVATE" in
+  True) ORIG_ALLOW_PRIVATE=true ;;
+  *) ORIG_ALLOW_PRIVATE=false ;;
+esac
 code=$(req PUT "$ADMIN_BASE/api/settings" "${auth_header[@]}" \
   -H 'Content-Type: application/json' \
   -d '{"allow_private_upstreams":true}')
+SETTINGS_TOUCHED=1
 check "settings allow private upstreams for the test instance" "$code" 200
 
 # --- 3b. Fixture certificate, created early ----------------------------------
@@ -453,12 +503,13 @@ if [ -n "$ACL_ID" ]; then
   c=$(req DELETE "$ADMIN_BASE$ACCESS_LISTS_PATH/$ACL_ID" "${auth_header[@]}")
   case "$c" in 200|204|404) ;; *) cleanup_ok=0 ;; esac
 fi
-for id in "$CERT_LE_ID" "$CERT_CU_ID"; do
+for id in "$CERT_LE_ID" "$CERT_CU_ID" "$EARLY_CERT_ID"; do
   if [ -n "$id" ]; then
     c=$(req DELETE "$ADMIN_BASE$CERTIFICATES_PATH/$id" "${auth_header[@]}")
     case "$c" in 200|204|404) ;; *) cleanup_ok=0 ;; esac
   fi
 done
+restore_settings
 STEP=$((STEP + 1))
 if [ "$cleanup_ok" = "1" ]; then
   echo "[$STEP] PASS - cleanup deletes created hosts, access list and certificates"

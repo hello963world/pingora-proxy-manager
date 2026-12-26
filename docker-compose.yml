@@ -10,7 +10,7 @@
 # after building web/dist) and then started with this file.
 # pull_policy: never stops Compose from trying to pull that name
 # from a registry, where it does not exist. Manual equivalent:
-#   cd web && npm install && npm run build && cd ..
+#   cd web && npm ci && npm run build && cd ..
 #   docker build -t pingora-proxy-manager:0.1.1 .
 #   docker compose up -d
 # Upgrade: git pull && ./install.sh (rebuilds the image, recreates
@@ -21,8 +21,10 @@
 #
 # Optional configuration comes from the environment (or a .env file
 # you create next to this file): PPM_ACME_EMAIL, PPM_SETUP_TOKEN,
-# PPM_PANEL_SECRET_PATH, PPM_PANEL_DOMAIN. install.sh does not
-# generate a .env or a setup token.
+# PPM_PANEL_SECRET_PATH, PPM_PANEL_DOMAIN. On a fresh install
+# install.sh generates a random PPM_SETUP_TOKEN, passes it to Compose
+# and prints it once; keep it until the first administrator exists.
+# Re-running install.sh (upgrade) does not rotate it.
 #
 # The admin panel (81) is bound to localhost only. Reach it directly on
 # the server, via SSH tunnel (ssh -L 81:127.0.0.1:81 <server>), or give
@@ -50,8 +52,9 @@ services:
       # Let's Encrypt account email; issuance stays disabled while empty.
       PPM_ACME_EMAIL: "${PPM_ACME_EMAIL:-}"
       # One-time token the first-run setup form requires until the first
-      # administrator exists. Set it yourself via the environment/.env
-      # if you want first-run setup gated by a token.
+      # administrator exists. install.sh generates a random one on a
+      # fresh install and prints it once; or set it yourself via the
+      # environment/.env.
       PPM_SETUP_TOKEN: "${PPM_SETUP_TOKEN:-}"
       # Optional secret panel path segment (panel served under /<value>).
       PPM_PANEL_SECRET_PATH: "${PPM_PANEL_SECRET_PATH:-}"
@@ -59,6 +62,20 @@ services:
       PPM_PANEL_DOMAIN: "${PPM_PANEL_DOMAIN:-}"
     volumes:
       - ppm-data:/data
+    # Least privilege: drop every capability except binding 80/443
+    # (the binary also carries cap_net_bind_service as a file
+    # capability), forbid privilege escalation, and cap resources so a
+    # runaway process cannot starve the host. /app is root-owned
+    # read-only in the image; only the /data volume is writable.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 2.0
+    pids_limit: 512
     logging:
       driver: json-file
       options:

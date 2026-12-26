@@ -259,32 +259,23 @@ struct Ctx {
     resolved: Option<Vec<IpAddr>>,
 }
 
+/// Exact or single-label wildcard match, via the data plane's own
+/// matcher. The previous hand-rolled `ends_with(parent)` accepted
+/// `evilexample.com` for `*.example.com` (the label boundary dot was
+/// never checked), so checklists could attribute a host/certificate
+/// to a lookalike domain it does not serve.
 fn host_matches(host: &ProxyHost, domain: &str) -> bool {
-    host.domain_names.iter().any(|d| {
-        let d = d.to_ascii_lowercase();
-        d == domain
-            || d.strip_prefix("*.")
-                .map(|parent| {
-                    domain.ends_with(parent)
-                        && domain.len() > parent.len() + 1
-                        && !domain[..domain.len() - parent.len() - 1].contains('.')
-                })
-                .unwrap_or(false)
-    })
+    let domain = domain.to_ascii_lowercase();
+    host.domain_names
+        .iter()
+        .any(|d| crate::model::domain_matches(d, &domain))
 }
 
 fn cert_covers(cert: &Certificate, domain: &str) -> bool {
-    cert.domain_names.iter().any(|d| {
-        let d = d.to_ascii_lowercase();
-        d == domain
-            || d.strip_prefix("*.")
-                .map(|parent| {
-                    domain.ends_with(parent)
-                        && domain.len() > parent.len() + 1
-                        && !domain[..domain.len() - parent.len() - 1].contains('.')
-                })
-                .unwrap_or(false)
-    })
+    let domain = domain.to_ascii_lowercase();
+    cert.domain_names
+        .iter()
+        .any(|d| crate::model::domain_matches(d, &domain))
 }
 
 async fn build_ctx(st: &AppState, cat: &Category, domain: Option<String>) -> Ctx {
@@ -2582,6 +2573,35 @@ pub async fn apply_h(
 mod tests {
     use super::*;
     use crate::store::Store;
+    #[test]
+    fn wildcard_matching_requires_label_boundary() {
+        let host: ProxyHost = serde_json::from_value(json!({
+            "id": 1, "domain_names": ["*.example.com"],
+            "forward_scheme": "http", "forward_host": "127.0.0.1",
+            "forward_port": 3000, "certificate_id": null,
+            "access_list_id": null
+        }))
+        .unwrap();
+        let cert: Certificate = serde_json::from_value(json!({
+            "id": 1, "domain_names": ["*.example.com"],
+            "provider": "custom", "expires_at": null
+        }))
+        .unwrap();
+        for domain in ["app.example.com", "APP.EXAMPLE.COM"] {
+            assert!(host_matches(&host, domain), "{domain}");
+            assert!(cert_covers(&cert, domain), "{domain}");
+        }
+        for domain in [
+            "evilexample.com",
+            "example.com",
+            "a.b.example.com",
+            "app.example.com.evil.com",
+            "notexample.com",
+        ] {
+            assert!(!host_matches(&host, domain), "{domain} must not match");
+            assert!(!cert_covers(&cert, domain), "{domain} must not be covered");
+        }
+    }
 
     fn test_state(tag: &str) -> (Arc<AppState>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(

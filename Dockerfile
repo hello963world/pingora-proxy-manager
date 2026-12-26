@@ -72,8 +72,14 @@ WORKDIR /app
 COPY --from=server /out-binary /app/pingora-proxy-manager
 # Frontend: prebuilt locally with npm (see header note) — no Node in Docker.
 COPY web/dist /app/frontend
+# /app stays root-owned and read-only for the runtime user: a compromised
+# process must not be able to replace its own binary or frontend. Only
+# /data (the volume) is writable by ppm. The setcap file capability is
+# what lets the non-root binary bind 80/443.
 RUN setcap 'cap_net_bind_service=+ep' /app/pingora-proxy-manager \
- && chown -R ppm:ppm /app
+ && chown -R root:root /app \
+ && chmod -R a-w /app \
+ && chmod 0555 /app/pingora-proxy-manager
 
 ENV PPM_DATA_DIR=/data \
     PPM_WEB_DIR=/app/frontend \
