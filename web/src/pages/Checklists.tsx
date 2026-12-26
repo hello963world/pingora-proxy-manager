@@ -139,6 +139,8 @@ const ITEM_TITLES: Record<string, keyof Dict> = {
 	cf_cache: "clItemCfCache",
 	cache_enabled: "clItemCfCache",
 	compression: "clItemCompression",
+	compression_on: "clItemCompression",
+	cache_headers_on: "clItemCacheHeaders",
 	brotli: "clItemCompression",
 	gzip: "clItemCompression",
 	http2: "clItemHttp2",

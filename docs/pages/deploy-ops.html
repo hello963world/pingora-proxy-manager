@@ -6,7 +6,7 @@
 <table>
 <thead><tr><th>مورد</th><th>مقدار</th></tr></thead>
 <tbody>
-<tr><td>ایمیج</td><td><code dir="ltr">pingora-proxy-manager:0.1.0</code></td></tr>
+<tr><td>ایمیج</td><td><code dir="ltr">pingora-proxy-manager:0.1.1</code></td></tr>
 <tr><td>پورت‌ها</td><td><code dir="ltr">80:80</code> و <code dir="ltr">443:443</code> عمومی؛ <code dir="ltr">127.0.0.1:81:81</code> — پورت مدیریت فقط به localhost هاست بسته می‌شود</td></tr>
 <tr><td>ولوم</td><td>ولوم نام‌دار <code dir="ltr">ppm-data</code> روی <code dir="ltr">/data</code> (بدون بایند و بدون <code dir="ltr">chown</code>)</td></tr>
 <tr><td>ری‌استارت</td><td><code dir="ltr">unless-stopped</code></td></tr>
@@ -14,7 +14,8 @@
 <tr><td>محیط</td><td><code dir="ltr">PPM_ACME_EMAIL</code> از محیط هاست عبور می‌کند؛ خالی یعنی صدور غیرفعال</td></tr>
 </tbody>
 </table>
-<pre><code>PPM_ACME_EMAIL=you@example.com docker compose up -d --build
+<pre><code>docker build -t pingora-proxy-manager:0.1.1 .
+PPM_ACME_EMAIL=you@example.com docker compose up -d
 curl -fsS http://127.0.0.1:81/api/health</code></pre>
 <div class="callout"><p>هرگز پورت ۸۱ را مستقیم به اینترنت باز نکنید. دسترسی مدیریت از راه دور باید از تونل SSH یا VPN بگذرد: <code dir="ltr">ssh -L 81:127.0.0.1:81 &lt;server&gt;</code> و بعد <code dir="ltr">http://127.0.0.1:81</code> — یا به پنل دامنهٔ HTTPS خودش را بدهید (صفحهٔ <a href="#/panel-domain">دامنهٔ پنل</a>). برای محدودکردن مصرف روی هاست‌های کوچک سقف هم بگذارید: <code dir="ltr">--memory 512m --cpus 1</code>.</p></div>
 

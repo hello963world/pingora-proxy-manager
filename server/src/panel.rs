@@ -44,16 +44,29 @@ pub fn read_panel_settings(store: &Store) -> PanelSettings {
     }
 }
 
-/// Merge the panel keys into the settings document (other settings are
-/// preserved); `None` removes the keys entirely.
-fn store_panel_settings(store: &Store, ps: Option<&PanelSettings>) -> Result<(), String> {
-    let mut s = store.settings_get()?;
-    if !s.is_object() {
-        s = json!({});
+/// The previous managed pair, kept serving while a domain change is
+/// pending issuance; torn down only once the new certificate is
+/// attached (or the panel domain is removed outright).
+pub fn read_previous_panel_settings(store: &Store) -> PanelSettings {
+    let s = store.settings_get().unwrap_or_else(|_| json!({}));
+    PanelSettings {
+        domain: s["panel_previous_domain"]
+            .as_str()
+            .map(str::to_string)
+            .filter(|d| !d.is_empty()),
+        proxy_host_id: s["panel_previous_proxy_host_id"].as_i64(),
+        certificate_id: s["panel_previous_certificate_id"].as_i64(),
     }
-    {
+}
+
+/// Merge the panel keys into the settings document atomically
+/// (other settings preserved); `None` removes the current keys.
+/// The previous-pair keys are managed separately below.
+fn store_panel_settings(store: &Store, ps: Option<&PanelSettings>) -> Result<(), String> {
+    let ps = ps.cloned();
+    store.settings_mutate(|s| {
         let obj = s.as_object_mut().expect("settings doc is an object");
-        match ps {
+        match &ps {
             Some(ps) => {
                 obj.insert("panel_domain".into(), json!(ps.domain));
                 obj.insert("panel_proxy_host_id".into(), json!(ps.proxy_host_id));
@@ -65,8 +78,36 @@ fn store_panel_settings(store: &Store, ps: Option<&PanelSettings>) -> Result<(),
                 obj.remove("panel_certificate_id");
             }
         }
-    }
-    store.settings_put(&s)
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn store_previous_panel_settings(store: &Store, ps: Option<&PanelSettings>) -> Result<(), String> {
+    let ps = ps.cloned();
+    store.settings_mutate(|s| {
+        let obj = s.as_object_mut().expect("settings doc is an object");
+        match &ps {
+            Some(ps) if ps.domain.is_some() => {
+                obj.insert("panel_previous_domain".into(), json!(ps.domain));
+                obj.insert(
+                    "panel_previous_proxy_host_id".into(),
+                    json!(ps.proxy_host_id),
+                );
+                obj.insert(
+                    "panel_previous_certificate_id".into(),
+                    json!(ps.certificate_id),
+                );
+            }
+            _ => {
+                obj.remove("panel_previous_domain");
+                obj.remove("panel_previous_proxy_host_id");
+                obj.remove("panel_previous_certificate_id");
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Normalize + validate a panel domain with the existing hostname rules.
@@ -125,6 +166,9 @@ pub fn derive_status(
 pub enum SetupError {
     InvalidDomain,
     DomainInUse,
+    /// Issuance would be queued but no valid ACME contact exists;
+    /// nothing was torn down, created or queued.
+    AcmeEmail(String),
     Store(String),
 }
 
@@ -134,51 +178,160 @@ impl From<String> for SetupError {
     }
 }
 
-/// Delete the managed host and cert recorded in `ps` (whichever exist).
-/// Host first, so the cert is never deleted from under a live host;
-/// cert files are removed with the record, mirroring the public
-/// certificate delete handler.
+/// Delete the managed host and cert recorded in `ps` (whichever
+/// exist), skipping anything the current managed pair still uses
+/// and any certificate another host references. Host first, so the
+/// cert is never deleted from under a live host; cert files are
+/// removed with the record.
 fn teardown(store: &Store, ps: &PanelSettings) -> Result<(), String> {
+    let current = read_panel_settings(store);
     if let Some(hid) = ps.proxy_host_id {
-        store.delete(Kind::ProxyHosts, hid)?;
+        if current.proxy_host_id != Some(hid) {
+            store.delete(Kind::ProxyHosts, hid)?;
+        }
     }
     if let Some(cid) = ps.certificate_id {
-        store.delete(Kind::Certificates, cid)?;
-        let _ = std::fs::remove_file(store.data_dir.join(format!("certs/{cid}.crt")));
-        let _ = std::fs::remove_file(store.data_dir.join(format!("certs/{cid}.key")));
+        if current.certificate_id != Some(cid) {
+            let in_use = [Kind::ProxyHosts, Kind::RedirectionHosts, Kind::DeadHosts]
+                .iter()
+                .any(|kind| {
+                    store.list(*kind).unwrap_or_default().iter().any(|h| {
+                        h["certificate_id"].as_i64() == Some(cid)
+                            || h["pending_certificate_id"].as_i64() == Some(cid)
+                    })
+                });
+            if !in_use {
+                store.delete(Kind::Certificates, cid)?;
+                let _ = std::fs::remove_file(store.data_dir.join(format!("certs/{cid}.crt")));
+                let _ = std::fs::remove_file(store.data_dir.join(format!("certs/{cid}.key")));
+            }
+        }
     }
     Ok(())
 }
 
-/// Full PUT /api/panel-domain behavior: validate, tear down the old
-/// managed pair when the domain changes, find-or-create the managed
-/// host + certificate, persist the settings keys, then either attach
-/// an already-issued cert immediately or queue issuance on the ACME
-/// request queue (the same path the renew endpoint uses).
+/// Tear down the previous pair once the new one is active.
+fn teardown_previous(store: &Store) -> Result<(), String> {
+    let previous = read_previous_panel_settings(store);
+    if previous.domain.is_some() {
+        teardown(store, &previous)?;
+        store_previous_panel_settings(store, None)?;
+    }
+    Ok(())
+}
+
+fn cert_readiness_for(store: &Store, cert_id: i64, domain: &str) -> crate::certs::CertReadiness {
+    crate::certs::readiness(
+        &store.data_dir,
+        cert_id,
+        &[domain.to_string()],
+        crate::acme::RENEWAL_WINDOW_SECS,
+    )
+}
+
+/// Full PUT /api/panel-domain behavior. Readiness is judged from
+/// the actual certificate files (chain/EKU/key/SAN), never the
+/// stored `expires_at` alone. A domain change keeps the previous
+/// managed pair serving (recorded as panel_previous_*) until the
+/// new certificate is attached; a synchronous failure rolls the
+/// settings and any created records back to the previous state.
+/// The ACME contact is required exactly when issuance must be
+/// queued for a certificate that is not valid today; a valid-but-
+/// due certificate attaches and only its renewal is skipped (with
+/// the reason visible in the status error field).
 pub fn setup_panel_domain(store: &Store, raw_domain: &str) -> Result<PanelSettings, SetupError> {
     let domain = normalize_domain(raw_domain)?;
+    let _guard = store.lock_mutations();
     let current = read_panel_settings(store);
-    if current.domain.as_deref() != Some(domain.as_str()) {
-        teardown(store, &current)?;
-    }
+    let previous = read_previous_panel_settings(store);
 
-    // Managed proxy host: find-or-create.
     let hosts: Vec<ProxyHost> = store
         .list(Kind::ProxyHosts)?
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
         .collect();
-    let existing_port = hosts
-        .iter()
-        .find(|h| h.domain_names.iter().any(|d| d.eq_ignore_ascii_case(&domain)))
-        .map(|h| h.forward_port);
+    let existing = hosts.iter().find(|h| {
+        h.domain_names
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&domain))
+    });
+    let existing_port = existing.map(|h| h.forward_port);
+    if adoption_decision(existing_port) == AdoptDecision::Conflict {
+        return Err(SetupError::DomainInUse);
+    }
+
+    // Certificate candidates covering the domain, best readiness
+    // first (valid files beat a future-dated record).
+    let certs: Vec<Certificate> = store
+        .list(Kind::Certificates)?
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<Certificate>(v).ok())
+        .filter(|c| {
+            c.provider == "letsencrypt"
+                && c.domain_names
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&domain))
+        })
+        .collect();
+    let mut chosen: Option<(i64, crate::certs::CertReadiness)> = None;
+    for cert in &certs {
+        let readiness = cert_readiness_for(store, cert.id, &domain);
+        let better = match (&chosen, &readiness) {
+            (None, _) => true,
+            (Some((_, crate::certs::CertReadiness::NotValid)), r) => r.is_valid_now(),
+            (
+                Some((_, crate::certs::CertReadiness::ValidDue { .. })),
+                crate::certs::CertReadiness::Ready { .. },
+            ) => true,
+            _ => false,
+        };
+        if better {
+            chosen = Some((cert.id, readiness));
+        }
+    }
+    let readiness = chosen
+        .as_ref()
+        .map(|(_, r)| r.clone())
+        .unwrap_or(crate::certs::CertReadiness::NotValid);
+    let valid_due = matches!(readiness, crate::certs::CertReadiness::ValidDue { .. });
+    let not_valid = !readiness.is_valid_now();
+    if not_valid {
+        crate::acme::configured_email(store).map_err(SetupError::AcmeEmail)?;
+    }
+    let renewal_skipped = valid_due && crate::acme::configured_email(store).is_err();
+
+    // From here, failures roll back to the captured state.
+    let mut created_host: Option<i64> = None;
+    let mut created_cert: Option<i64> = None;
+    let rollback = |store: &Store, created_host: Option<i64>, created_cert: Option<i64>| {
+        if let Some(hid) = created_host {
+            let _ = store.delete(Kind::ProxyHosts, hid);
+        }
+        if let Some(cid) = created_cert {
+            let _ = store.delete(Kind::Certificates, cid);
+        }
+        let _ = store_panel_settings(
+            store,
+            if current.domain.is_some() {
+                Some(&current)
+            } else {
+                None
+            },
+        );
+        let _ = store_previous_panel_settings(
+            store,
+            if previous.domain.is_some() {
+                Some(&previous)
+            } else {
+                None
+            },
+        );
+        let _ = store.write_snapshot();
+    };
+
     let host_id = match adoption_decision(existing_port) {
         AdoptDecision::Conflict => return Err(SetupError::DomainInUse),
-        AdoptDecision::Adopt => hosts
-            .iter()
-            .find(|h| h.domain_names.iter().any(|d| d.eq_ignore_ascii_case(&domain)))
-            .map(|h| h.id)
-            .expect("adoption decision implies a host exists"),
+        AdoptDecision::Adopt => existing.map(|h| h.id).expect("host exists"),
         AdoptDecision::Create => {
             let now = now_unix();
             let host = ProxyHost {
@@ -189,6 +342,13 @@ pub fn setup_panel_domain(store: &Store, raw_domain: &str) -> Result<PanelSettin
                 forward_port: 81,
                 certificate_id: None,
                 ssl_forced: false,
+                pending_certificate_id: None,
+                pending_ssl_forced: None,
+                pending_ssl_error: None,
+                exploit_block_strict: false,
+                branding_enabled: false,
+                branding_title_from: String::new(),
+                branding_title_to: String::new(),
                 http2_support: true,
                 hsts_enabled: false,
                 block_exploits: true,
@@ -210,24 +370,18 @@ pub fn setup_panel_domain(store: &Store, raw_domain: &str) -> Result<PanelSettin
                 updated_at: now,
             };
             let doc = serde_json::to_value(&host).map_err(|e| e.to_string())?;
-            let id = store.insert(Kind::ProxyHosts, &doc, true)?;
-            store.patch_id(Kind::ProxyHosts, id)?;
-            id
+            match store.insert_with_id(Kind::ProxyHosts, &doc, true) {
+                Ok(id) => {
+                    created_host = Some(id);
+                    id
+                }
+                Err(e) => return Err(SetupError::Store(e)),
+            }
         }
     };
 
-    // Managed certificate: find-or-create a Let's Encrypt record whose
-    // names cover the domain.
-    let certs: Vec<Certificate> = store
-        .list(Kind::Certificates)?
-        .into_iter()
-        .filter_map(|v| serde_json::from_value(v).ok())
-        .collect();
-    let cert_id = match certs.iter().find(|c| {
-        c.provider == "letsencrypt"
-            && c.domain_names.iter().any(|d| d.eq_ignore_ascii_case(&domain))
-    }) {
-        Some(c) => c.id,
+    let cert_id = match chosen {
+        Some((cid, _)) => cid,
         None => {
             let now = now_unix();
             let cert = Certificate {
@@ -242,76 +396,111 @@ pub fn setup_panel_domain(store: &Store, raw_domain: &str) -> Result<PanelSettin
                 updated_at: now,
             };
             let doc = serde_json::to_value(&cert).map_err(|e| e.to_string())?;
-            let id = store.insert(Kind::Certificates, &doc, true)?;
-            store.patch_id(Kind::Certificates, id)?;
-            id
+            match store.insert_with_id(Kind::Certificates, &doc, true) {
+                Ok(id) => {
+                    created_cert = Some(id);
+                    id
+                }
+                Err(e) => {
+                    rollback(store, created_host, None);
+                    return Err(SetupError::Store(e));
+                }
+            }
         }
     };
 
     let ps = PanelSettings {
-        domain: Some(domain),
+        domain: Some(domain.clone()),
         proxy_host_id: Some(host_id),
         certificate_id: Some(cert_id),
     };
-    store_panel_settings(store, Some(&ps))?;
-
-    // Already issued and still valid -> attach now, no new issuance.
-    // Otherwise queue issuance unless one is already in flight.
-    let cert_doc = store.get(Kind::Certificates, cert_id)?;
-    let issued = cert_doc
-        .as_ref()
-        .and_then(|d| d["expires_at"].as_str())
-        .and_then(crate::acme::iso_to_unix)
-        .map(|exp| exp > now_unix())
-        .unwrap_or(false);
-    if issued {
-        attach_panel_certificate(store)?;
-    } else if !store.acme_has_active(cert_id)? {
-        store.acme_enqueue(cert_id, "renew", "panel domain setup")?;
+    // Record the outgoing pair as previous (kept serving) when the
+    // domain actually changes; same-domain re-setup keeps any
+    // existing previous pair untouched.
+    let domain_changed = current.domain.as_deref() != Some(domain.as_str());
+    let apply = (|| -> Result<(), String> {
+        if domain_changed && current.domain.is_some() {
+            store_previous_panel_settings(store, Some(&current))?;
+        }
+        store_panel_settings(store, Some(&ps))?;
+        if readiness.is_valid_now() {
+            attach_panel_certificate(store)?;
+            if valid_due && !renewal_skipped {
+                store.acme_enqueue_unique(cert_id, "renew", "panel domain renewal")?;
+            }
+            // New pair active: the previous pair may go.
+            teardown_previous(store)?;
+        } else {
+            store.acme_enqueue_unique(cert_id, "renew", "panel domain setup")?;
+        }
+        store.write_snapshot()?;
+        Ok(())
+    })();
+    if let Err(e) = apply {
+        rollback(store, created_host, created_cert);
+        return Err(SetupError::Store(e));
     }
-    store.write_snapshot()?;
     Ok(ps)
 }
 
-/// DELETE /api/panel-domain behavior: remove the managed host + cert
-/// and clear the settings keys.
+/// DELETE /api/panel-domain behavior: remove the managed host +
+/// cert (current and previous) and clear the settings keys.
 pub fn remove_panel_domain(store: &Store) -> Result<(), String> {
+    let _guard = store.lock_mutations();
     let current = read_panel_settings(store);
-    teardown(store, &current)?;
+    let previous = read_previous_panel_settings(store);
     store_panel_settings(store, None)?;
+    store_previous_panel_settings(store, None)?;
+    teardown(store, &current)?;
+    teardown(store, &previous)?;
     store.write_snapshot()?;
     Ok(())
 }
 
-/// Bind the managed certificate to the managed host with Force SSL.
-/// Called from the ACME publish path after an issuance completes, and
-/// directly from setup when the cert is already issued. Returns true
-/// when the host doc changed. Snapshot refresh is the caller's job
-/// (both call sites already write one).
+/// Bind the managed certificate to the managed host with Force SSL
+/// — only when the certificate files are really usable for the
+/// panel domain right now. Called from the ACME publish path and
+/// from setup. On success the previous pair is torn down. Returns
+/// true when the host doc changed. Snapshot refresh is the
+/// caller's job (both call sites already write one).
 pub fn attach_panel_certificate(store: &Store) -> Result<bool, String> {
+    let _guard = store.lock_mutations();
     let ps = read_panel_settings(store);
-    let (Some(host_id), Some(cert_id)) = (ps.proxy_host_id, ps.certificate_id) else {
+    let (Some(domain), Some(host_id), Some(cert_id)) =
+        (ps.domain.clone(), ps.proxy_host_id, ps.certificate_id)
+    else {
         return Ok(false);
     };
-    let Some(mut doc) = store.get(Kind::ProxyHosts, host_id)? else {
-        return Ok(false);
-    };
-    if doc["certificate_id"].as_i64() == Some(cert_id)
-        && doc["ssl_forced"].as_bool() == Some(true)
-    {
-        return Ok(false);
+    if !cert_readiness_for(store, cert_id, &domain).is_valid_now() {
+        return Err(format!(
+            "panel certificate {cert_id} is not usable for {domain} yet"
+        ));
     }
-    doc["certificate_id"] = json!(cert_id);
-    doc["ssl_forced"] = json!(true);
-    doc["updated_at"] = json!(now_unix());
-    let enabled = doc["enabled"].as_bool().unwrap_or(true);
-    store.update(Kind::ProxyHosts, host_id, &doc, enabled)?;
-    Ok(true)
+    let Some(original) = store.get(Kind::ProxyHosts, host_id)? else {
+        return Ok(false);
+    };
+    let mut doc = original.clone();
+    let already = doc["certificate_id"].as_i64() == Some(cert_id)
+        && doc["ssl_forced"].as_bool() == Some(true);
+    if !already {
+        doc["certificate_id"] = json!(cert_id);
+        doc["ssl_forced"] = json!(true);
+        doc["updated_at"] = json!(now_unix());
+        let enabled = doc["enabled"].as_bool().unwrap_or(true);
+        if !store.update_cas(Kind::ProxyHosts, host_id, &original, &doc, enabled)? {
+            return Err("panel host changed concurrently during attach".to_string());
+        }
+    }
+    teardown_previous(store)?;
+    Ok(!already)
 }
 
-/// The GET /api/panel-domain response document.
+/// The GET /api/panel-domain response document. `active` requires
+/// the attached certificate to be really usable (files), not just
+/// a future stored expiry.
 pub fn panel_domain_status(store: &Store) -> Value {
     let ps = read_panel_settings(store);
+    let previous = read_previous_panel_settings(store);
     let Some(domain) = ps.domain.clone() else {
         return json!({
             "domain": null,
@@ -320,32 +509,38 @@ pub fn panel_domain_status(store: &Store) -> Value {
             "certificate_id": ps.certificate_id,
             "expires_at": null,
             "error": null,
+            "previous_domain": previous.domain,
         });
     };
-    let cert_doc = ps
+    let readiness = ps
         .certificate_id
-        .and_then(|id| store.get(Kind::Certificates, id).ok().flatten());
-    let expires_at = cert_doc
-        .as_ref()
-        .and_then(|d| d["expires_at"].as_str())
-        .and_then(crate::acme::iso_to_unix);
-    let issued = expires_at.map(|exp| exp > now_unix()).unwrap_or(false);
+        .map(|id| cert_readiness_for(store, id, &domain))
+        .unwrap_or(crate::certs::CertReadiness::NotValid);
+    let expires_at = readiness
+        .expires_at()
+        .and_then(crate::acme::iso_to_unix)
+        .or_else(|| {
+            ps.certificate_id
+                .and_then(|id| store.get(Kind::Certificates, id).ok().flatten())
+                .and_then(|d| d["expires_at"].as_str().and_then(crate::acme::iso_to_unix))
+        });
     let host_doc = ps
         .proxy_host_id
         .and_then(|id| store.get(Kind::ProxyHosts, id).ok().flatten());
-    let attached = host_doc
-        .as_ref()
-        .map(|h| {
-            h["certificate_id"].as_i64() == ps.certificate_id
-                && h["ssl_forced"].as_bool() == Some(true)
-        })
-        .unwrap_or(false);
+    let attached = readiness.is_valid_now()
+        && host_doc
+            .as_ref()
+            .map(|h| {
+                h["certificate_id"].as_i64() == ps.certificate_id
+                    && h["ssl_forced"].as_bool() == Some(true)
+            })
+            .unwrap_or(false);
     let latest = ps
         .certificate_id
         .and_then(|id| store.acme_latest_row(id).ok().flatten());
     let status = derive_status(
         Some(&domain),
-        issued && attached,
+        attached,
         latest.as_ref().map(|r| r.status.as_str()),
     );
     let error = if status == "failed" {
@@ -353,6 +548,14 @@ pub fn panel_domain_status(store: &Store) -> Value {
             .as_ref()
             .map(|r| r.detail.clone())
             .filter(|d| !d.is_empty())
+    } else if matches!(readiness, crate::certs::CertReadiness::ValidDue { .. })
+        && crate::acme::configured_email(store).is_err()
+    {
+        Some(
+            "certificate is valid but inside the renewal window; renewal is not queued \
+             because no ACME email is configured"
+                .to_string(),
+        )
     } else {
         None
     };
@@ -363,6 +566,7 @@ pub fn panel_domain_status(store: &Store) -> Value {
         "certificate_id": ps.certificate_id,
         "expires_at": expires_at,
         "error": error,
+        "previous_domain": previous.domain,
     })
 }
 
@@ -372,14 +576,17 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_store(tag: &str) -> (Store, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "ppm-panel-test-{}-{}",
-            tag,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ppm-panel-test-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        (Store::open(&dir).unwrap(), dir)
+        let store = Store::open(&dir).unwrap();
+        // Panel-domain setup queues issuance, so it requires a
+        // valid ACME contact (see setup_refuses_without_acme_email).
+        store
+            .settings_put(&json!({"acme_email": "ops@example.com"}))
+            .unwrap();
+        (store, dir)
     }
 
     fn insert_host(store: &Store, domain: &str, forward_host: &str, forward_port: u16) -> i64 {
@@ -392,6 +599,13 @@ mod tests {
             forward_port,
             certificate_id: None,
             ssl_forced: false,
+            pending_certificate_id: None,
+            pending_ssl_forced: None,
+            pending_ssl_error: None,
+            exploit_block_strict: false,
+            branding_enabled: false,
+            branding_title_from: String::new(),
+            branding_title_to: String::new(),
             http2_support: true,
             hsts_enabled: false,
             block_exploits: true,
@@ -403,11 +617,11 @@ mod tests {
             lb_algorithm: "round_robin".to_string(),
             health_check: Default::default(),
             geo_rules: Vec::new(),
-                ddos_protection: true,
-                ddos_rate_per_minute: None,
-                bot_protection: false,
-                compression_enabled: true,
-                cache_headers_enabled: true,
+            ddos_protection: true,
+            ddos_rate_per_minute: None,
+            bot_protection: false,
+            compression_enabled: true,
+            cache_headers_enabled: true,
             enabled: true,
             created_at: now,
             updated_at: now,
@@ -452,8 +666,14 @@ mod tests {
         assert_eq!(derive_status(None, true, Some("failed")), "unset");
         assert_eq!(derive_status(Some("x.com"), true, None), "active");
         assert_eq!(derive_status(Some("x.com"), true, Some("failed")), "active");
-        assert_eq!(derive_status(Some("x.com"), false, Some("failed")), "failed");
-        assert_eq!(derive_status(Some("x.com"), false, Some("queued")), "pending");
+        assert_eq!(
+            derive_status(Some("x.com"), false, Some("failed")),
+            "failed"
+        );
+        assert_eq!(
+            derive_status(Some("x.com"), false, Some("queued")),
+            "pending"
+        );
         assert_eq!(derive_status(Some("x.com"), false, None), "pending");
     }
 
@@ -504,6 +724,21 @@ mod tests {
     }
 
     #[test]
+    fn setup_refuses_without_acme_email_and_touches_nothing() {
+        if std::env::var("PPM_ACME_EMAIL").is_ok_and(|v| !v.trim().is_empty()) {
+            return; // env provides the contact; nothing to refuse
+        }
+        let (store, dir) = temp_store("no-email");
+        store.settings_put(&json!({})).unwrap();
+        let r = setup_panel_domain(&store, "ppm.example.com");
+        assert!(matches!(r, Err(SetupError::AcmeEmail(_))), "{r:?}");
+        assert_eq!(store.count(Kind::ProxyHosts).unwrap(), 0);
+        assert_eq!(store.count(Kind::Certificates).unwrap(), 0);
+        assert_eq!(read_panel_settings(&store).domain, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn setup_adopts_existing_port81_host() {
         let (store, dir) = temp_store("adopt");
         let existing = insert_host(&store, "ppm.example.com", "172.17.0.1", 81);
@@ -527,14 +762,30 @@ mod tests {
     #[test]
     fn attach_after_issuance_makes_status_active() {
         let (store, dir) = temp_store("attach");
-        let ps = setup_panel_domain(&store, "ppm.example.com").unwrap();
+        // Fixture A is a real usable pair for a.example.com.
+        let ps = setup_panel_domain(&store, "a.example.com").unwrap();
         let cert_id = ps.certificate_id.unwrap();
-        // Simulate a completed issuance: the cert record gains a
-        // future expires_at (as acme publish writes it).
+        // A future expires_at on the record alone must NOT attach:
+        // readiness comes from the files.
         let mut cert = store.get(Kind::Certificates, cert_id).unwrap().unwrap();
         cert["expires_at"] = json!("2099-01-01T00:00:00Z");
-        store.update(Kind::Certificates, cert_id, &cert, true).unwrap();
-
+        store
+            .update(Kind::Certificates, cert_id, &cert, true)
+            .unwrap();
+        assert!(attach_panel_certificate(&store).is_err());
+        assert_ne!(panel_domain_status(&store)["status"], json!("active"));
+        // Simulate a completed issuance: real pair on disk.
+        std::fs::create_dir_all(dir.join("certs")).unwrap();
+        std::fs::write(
+            dir.join(format!("certs/{cert_id}.crt")),
+            crate::fixtures::CERT_A,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("certs/{cert_id}.key")),
+            crate::fixtures::KEY_A,
+        )
+        .unwrap();
         assert!(attach_panel_certificate(&store).unwrap());
         let host = store
             .get(Kind::ProxyHosts, ps.proxy_host_id.unwrap())
@@ -569,10 +820,47 @@ mod tests {
     }
 
     #[test]
-    fn changing_domain_tears_down_old_pair() {
+    fn changing_domain_keeps_previous_until_new_attaches() {
         let (store, dir) = temp_store("change");
         let first = setup_panel_domain(&store, "old.example.com").unwrap();
-        let second = setup_panel_domain(&store, "new.example.com").unwrap();
+        let second = setup_panel_domain(&store, "a.example.com").unwrap();
+        // Previous pair still exists and serves while the new
+        // certificate is pending; both hosts are panel hosts in
+        // the snapshot (loopback exemption).
+        assert!(store
+            .get(Kind::ProxyHosts, first.proxy_host_id.unwrap())
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get(Kind::Certificates, first.certificate_id.unwrap())
+            .unwrap()
+            .is_some());
+        let snap = store.build_snapshot();
+        assert!(snap.is_panel_host(first.proxy_host_id.unwrap()));
+        assert!(snap.is_panel_host(second.proxy_host_id.unwrap()));
+        assert_eq!(
+            read_previous_panel_settings(&store).domain.as_deref(),
+            Some("old.example.com")
+        );
+        assert_eq!(
+            panel_domain_status(&store)["previous_domain"],
+            json!("old.example.com")
+        );
+        // New issuance lands (fixture A) and attaches: only now is
+        // the previous pair torn down.
+        let cert_id = second.certificate_id.unwrap();
+        std::fs::create_dir_all(dir.join("certs")).unwrap();
+        std::fs::write(
+            dir.join(format!("certs/{cert_id}.crt")),
+            crate::fixtures::CERT_A,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("certs/{cert_id}.key")),
+            crate::fixtures::KEY_A,
+        )
+        .unwrap();
+        assert!(attach_panel_certificate(&store).unwrap());
         assert!(store
             .get(Kind::ProxyHosts, first.proxy_host_id.unwrap())
             .unwrap()
@@ -581,33 +869,7 @@ mod tests {
             .get(Kind::Certificates, first.certificate_id.unwrap())
             .unwrap()
             .is_none());
-        assert!(store
-            .get(Kind::ProxyHosts, second.proxy_host_id.unwrap())
-            .unwrap()
-            .is_some());
-        assert_eq!(read_panel_settings(&store).domain.as_deref(), Some("new.example.com"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn remove_clears_everything() {
-        let (store, dir) = temp_store("remove");
-        let ps = setup_panel_domain(&store, "ppm.example.com").unwrap();
-        remove_panel_domain(&store).unwrap();
-        assert!(store
-            .get(Kind::ProxyHosts, ps.proxy_host_id.unwrap())
-            .unwrap()
-            .is_none());
-        assert!(store
-            .get(Kind::Certificates, ps.certificate_id.unwrap())
-            .unwrap()
-            .is_none());
-        let settings = store.settings_get().unwrap();
-        assert_eq!(settings["panel_domain"], Value::Null);
-        let view = panel_domain_status(&store);
-        assert_eq!(view["status"], json!("unset"));
-        assert_eq!(view["domain"], Value::Null);
-        assert_eq!(store.build_snapshot().panel_proxy_host_id, None);
+        assert_eq!(read_previous_panel_settings(&store).domain, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

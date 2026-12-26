@@ -27,14 +27,15 @@ docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
   pingora-proxy-manager:0.1.0</code></pre>
-<p>For arm64 use the <code>-arm64</code> part files and tarball name. Verify the joined tarball against the SHA-256 published in <code>releases/README.md</code> before loading it.</p>
+<p>For arm64 use the <code>-arm64</code> part files and tarball name. Verify the joined tarball against the SHA-256 published in <code>releases/README.md</code> before loading it. Note: the prebuilt tarballs in <code>releases/</code> are still the 0.1.0 release; the current source version is 0.1.1 (build from source, Option 3, until a 0.1.1 tarball is published).</p>
 
 <h2>Option 3 — Build from Source with Compose</h2>
 <p>The repository's <code>docker-compose.yml</code> is the supported contract: named volume <code>ppm-data</code> for <code>/data</code> (no host directory or permission preparation), ports 80/443 public and 81 bound to localhost, log rotation, and <code>PPM_ACME_EMAIL</code> passed through from the environment.</p>
 <pre><code>git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; cd ..
-PPM_ACME_EMAIL=you@example.com docker compose up -d --build</code></pre>
+docker build -t pingora-proxy-manager:0.1.1 .
+PPM_ACME_EMAIL=you@example.com docker compose up -d</code></pre>
 <div class="callout">
   <p>Migrating from an old <code>./data</code> bind mount: copy its contents into the <code>ppm-data</code> volume once, then remove the bind mount. There is no <code>letsencrypt</code> mount and no <code>chown</code> step in the current setup.</p>
 </div>

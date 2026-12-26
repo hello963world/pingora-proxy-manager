@@ -100,6 +100,7 @@ POST /api/setup    → ساخت ادمین اول {name, email, password}
 <tr><td><code>POST /api/certificates/{id}/validate</code></td><td>بازرسی فایل ذخیره‌شده: زنجیره، اعتبار زمانی و تطابق گواهی و کلید</td></tr>
 <tr><td><code>POST /api/certificates/{id}/test-http</code></td><td>پروب HTTP همهٔ دامنه‌های گواهی</td></tr>
 <tr><td><code>GET|POST /api/certificates/{id}/download</code></td><td>دانلود گواهی و کلید خصوصی (فقط ادمین؛ در لاگ حسابرسی ثبت می‌شود)</td></tr>
+<tr><td><code dir="ltr">POST /api/proxy-hosts/{id}/ssl</code></td><td>SSL یک‌کلیکه با <code dir="ltr">{force_ssl}</code>: ایمیل ACME اول بررسی می‌شود (نبودن/نامعتبر بودن یعنی 422 و بدون هیچ تغییری)؛ گواهی معتبر فوراً وصل می‌شود (<code dir="ltr">status:"active"</code>، بدون صف تمدید)؛ در غیر این صورت صدور صف می‌شود و گواهی و Force SSL فقط بعد از صدور موفق اعمال می‌شوند (<code dir="ltr">attached:false</code> و <code dir="ltr">pending_certificate_id</code>؛ HTTP سرو می‌شود). مشمول step-up</td></tr>
 </tbody>
 </table>
 

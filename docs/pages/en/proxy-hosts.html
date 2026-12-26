@@ -33,11 +33,18 @@
 <tr><td>HSTS for Subdomains</td><td>The <code dir="ltr">includeSubDomains</code> flag for the HSTS header</td><td>Off</td></tr>
 <tr><td>Block Common Exploits</td><td>Common attack patterns in the request path and query (including injection and path traversal patterns, with double decoding) are blocked</td><td>On</td></tr>
 <tr><td>WebSocket Support</td><td>WebSocket connections (Upgrade headers) are passed through to the destination</td><td>Off</td></tr>
+<tr><td>Compression</td><td>Upstream responses are compressed with Brotli/gzip per <code dir="ltr">Accept-Encoding</code> (incl. WASM); never <code dir="ltr">text/event-stream</code>, Range, HEAD, <code dir="ltr">no-transform</code> or already-encoded bodies</td><td>On</td></tr>
+<tr><td>Cache Headers</td><td>When the upstream sends no <code dir="ltr">Cache-Control</code>: one-year immutable only for really-hashed filenames, <code dir="ltr">no-cache</code> for HTML; never under <code dir="ltr">/api/</code> or on Cookie/Authorization/Set-Cookie responses; an upstream policy is never overridden</td><td>On</td></tr>
+<tr><td>Strict Scanner Block</td><td><code dir="ltr">*.php*</code>, <code dir="ltr">*.asp*</code>, <code dir="ltr">*.cgi*</code>, <code dir="ltr">wp-*</code> and common scan probes get 403 before the upstream. Only for hosts that do not run PHP/WordPress</td><td>Off</td></tr>
+<tr><td>Host Branding</td><td>Serves <code dir="ltr">/logo.svg</code>, <code dir="ltr">/favicon.ico</code>, <code dir="ltr">/apple-touch-icon.png</code>, <code dir="ltr">/site.webmanifest</code> and <code dir="ltr">/nastaro/*</code> from <code dir="ltr">&lt;data&gt;/branding/&lt;host-id&gt;/</code> and rewrites HTML title/icon/manifest links plus a <code dir="ltr">/nastaro/branding.js</code> injection (never on API/JMAP/auth paths; bounded and fail-safe)</td><td>Off</td></tr>
 </tbody>
 </table>
 <div class="callout">
 <p>In the current build, the HSTS header is sent with the value <code dir="ltr">max-age=31536000; includeSubDomains</code>; that is, when HSTS is on, subdomains are covered as well. The separate "HSTS for Subdomains" switch is stored in the form, but the current header value does not depend on it.</p>
 </div>
+
+<h2>One-Click SSL</h2>
+<p>The SSL button on each row requests a Let's Encrypt certificate for the host's domains. The ACME email is validated first; a missing/invalid email fails immediately and changes nothing. An already-valid certificate outside the renewal window attaches at once with no renewal queued. Otherwise issuance is queued and the panel polls the real issuance state: the certificate attaches and Force SSL applies <strong>only after successful issuance</strong> — HTTP keeps serving while issuance is pending or if it fails. Force SSL is exactly the switch above: attaching a certificate alone never redirects HTTP.</p>
 
 <h2>Custom Locations</h2>
 <p>With "Add Location", you can define a separate destination for subpaths of the domain. Each location has four fields:</p>

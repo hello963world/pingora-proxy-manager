@@ -4,7 +4,7 @@
 <h2>Creating a Let's Encrypt Certificate</h2>
 <p>In the create form, select <span dir="ltr">Let's Encrypt</span> as the issuer and enter the domains (one domain per line). The record is created with a pending status and the request enters the ACME queue; the ACME worker performs the issuance in the background and the request status (queued, processing, retrying, done, failed) is updated.</p>
 <div class="callout">
-<p>Prerequisites: the <code dir="ltr">PPM_ACME_EMAIL</code> environment variable must be set on the container; without it, the ACME module reports as "not configured" and no issuance takes place. With <code dir="ltr">PPM_ACME_STAGING=1</code>, the <span dir="ltr">Let's Encrypt</span> staging environment is selected, and the default is the production environment. Never test against a real domain with the production environment; the <span dir="ltr">Let's Encrypt</span> rate limits are strict.</p>
+<p>Prerequisites: a valid ACME contact email — set in Settings (ACME email) or via the <code dir="ltr">PPM_ACME_EMAIL</code> environment variable, which takes precedence. It is validated before a certificate record is created, issuance is queued, or a host is touched; without it the request fails immediately with that error. With <code dir="ltr">PPM_ACME_STAGING=1</code>, the <span dir="ltr">Let's Encrypt</span> staging environment is selected, and the default is the production environment. Never test against a real domain with the production environment; the <span dir="ltr">Let's Encrypt</span> rate limits are strict.</p>
 </div>
 
 <h2>How ACME Works</h2>
@@ -76,6 +76,6 @@
    example.com
    www.example.com
 3. Save and wait a few moments; the record moves from pending to issued.
-4. In "Proxy Hosts", select this certificate on the host and turn on "Force SSL".
+4. In "Proxy Hosts", select this certificate on the host and turn on "Force SSL" — or use the row's one-click SSL button, which queues issuance and attaches the certificate (with Force SSL) only after it succeeds; an already-valid certificate attaches immediately without queueing a renewal.
 5. Use "HTTP Test" to check that both domains reach the server.</code></pre>
 <p>If issuance fails, first check the domain's DNS and that port 80 is open; a validation error has no automatic retry, and after fixing the issue you must trigger a manual renewal.</p>

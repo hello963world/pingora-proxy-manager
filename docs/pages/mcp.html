@@ -1,5 +1,5 @@
 <h1>سرور MCP — اتصال مدل‌ها به پنل</h1>
-<p>باینری <code>ppm</code> یک سرور <a href="https://modelcontextprotocol.io">Model Context Protocol</a> داخلی دارد که امکانات هستهٔ پنل — وضعیت، منابع و کلودفلر — را به‌صورت «تول» در اختیار کلاینت‌های MCP (مدل‌های زبانی و ابزارهای سازگار) می‌گذارد. سرور روی <code>stdio</code> کار می‌کند، به همان API پنل وصل می‌شود و از همان کانفیگ CLI استفاده می‌کند — بدون پورت شبکهٔ اضافه و بدون سرویس جدا.</p>
+<p>باینری <code>ppm</code> یک سرور <a href="https://modelcontextprotocol.io">Model Context Protocol</a> داخلی دارد که امکانات پنل — وضعیت، منابع، کلودفلر و عملیات — را به‌صورت «تول» در اختیار کلاینت‌های MCP (مدل‌های زبانی و ابزارهای سازگار) می‌گذارد. سرور روی <code>stdio</code> کار می‌کند، به همان API پنل وصل می‌شود و از همان کانفیگ CLI استفاده می‌کند — بدون پورت شبکهٔ اضافه و بدون سرویس جدا.</p>
 
 <h2>اجرا</h2>
 <pre><code>ppm mcp</code></pre>
@@ -30,7 +30,7 @@
 <table>
 <thead><tr><th>قلم</th><th>رفتار سرور</th></tr></thead>
 <tbody>
-<tr><td>نسخهٔ پروتکل</td><td>در پاسخ <code>initialize</code> مقدار <code>2024-11-05</code> گزارش می‌شود؛ مشخصات سرور: <code>{"name": "ppm", "version": "0.1.0"}</code> و قابلیت <code>tools</code></td></tr>
+<tr><td>نسخهٔ پروتکل</td><td>در پاسخ <code>initialize</code> مقدار <code>2024-11-05</code> گزارش می‌شود؛ مشخصات سرور: <code>{"name": "ppm", "version": "0.1.1"}</code> و قابلیت <code>tools</code></td></tr>
 <tr><td><code>initialize</code></td><td>پاسخ شامل <code>protocolVersion</code>، <code>capabilities</code> و <code>serverInfo</code> است</td></tr>
 <tr><td><code>notifications/*</code></td><td>نوتیفیکیشن‌ها (از جمله <code>notifications/initialized</code>) بدون پاسخ پردازش می‌شوند</td></tr>
 <tr><td><code>ping</code></td><td>پاسخ خالی <code>{}</code></td></tr>
@@ -50,7 +50,7 @@
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ppm_proxy_hosts_create","arguments":{"data":{"domain_names":["shop.example.com"],"forward_scheme":"http","forward_host":"127.0.0.1","forward_port":8080}}}}</code></pre>
 
-<h2>فهرست کامل تول‌ها — ۷۲ تول</h2>
+<h2>فهرست کامل تول‌ها — ۹۴ تول</h2>
 <p>این فهرست از خروجی زندهٔ <code>tools/list</code> همین نسخه گرفته شده است.</p>
 
 <h3>هسته، سیستم و حساب</h3>
@@ -80,6 +80,7 @@
 <tr><td><code>ppm_proxy_hosts_update</code></td><td>ویرایش هاست پراکسی؛ ادغام <code>data</code> روی سند ذخیره‌شده و ذخیرهٔ کامل</td></tr>
 <tr><td><code>ppm_proxy_hosts_delete</code></td><td>حذف یک هاست پراکسی</td></tr>
 <tr><td><code>ppm_proxy_hosts_toggle</code></td><td>جابه‌جایی هاست پراکسی بین فعال و غیرفعال</td></tr>
+<tr><td><code>ppm_proxy_hosts_ssl</code></td><td>SSL یک‌کلیکه: صدور Let's Encrypt صف می‌شود؛ گواهی با Force SSL فقط بعد از صدور موفق وصل می‌شود (گواهی معتبر فوراً و بدون صف تمدید وصل می‌شود)</td></tr>
 </tbody>
 </table>
 
@@ -192,9 +193,36 @@
 <tr><td><code>ppm_cloudflare_purge</code></td><td>پاک‌سازی کش زون: همه‌چیز یا فهرست مشخصی از URLها</td></tr>
 <tr><td><code>ppm_cloudflare_cache_get</code></td><td>تنظیمات Tiered Cache و Cache Reserve زون (وقتی پلن قابلیت را نداشته باشد مقدارها null است)</td></tr>
 <tr><td><code>ppm_cloudflare_cache_set</code></td><td>تغییر Tiered Cache و/یا Cache Reserve زون و برگرداندن تنظیمات نهایی کش</td></tr>
+<tr><td><code>ppm_cloudflare_origin_certs_list</code></td><td>فهرست گواهی‌های Cloudflare Origin CA یک زون (فقط پشت پراکسی کلودفلر معتبرند)</td></tr>
+<tr><td><code>ppm_cloudflare_origin_certs_create</code></td><td>ساخت گواهی Cloudflare Origin CA؛ با <code>install=true</code> به‌عنوان گواهی سفارشی پنل ذخیره می‌شود و در غیر این صورت گواهی و کلید خصوصی فقط یک‌بار برگردانده می‌شوند و باید همان لحظه ذخیره شوند</td></tr>
+<tr><td><code>ppm_cloudflare_origin_certs_revoke</code></td><td>ابطال یک گواهی Cloudflare Origin CA با شناسه</td></tr>
 </tbody>
 </table>
-<div class="callout"><p>تول‌های حذف و تغییر، بدون تأیید تعاملی اجرا می‌شوند و همهٔ ۷۲ تول با هر توکن معتبری در دسترس‌اند. اگر سرور MCP را به یک مدل وصل می‌کنید، برای آن یک کاربر جدا با توکن جدا بسازید و توکن ادمین اصلی را در کانفیگ کلاینت نگذارید.</p></div>
+<h3>عملیات، امنیت و حساب</h3>
+<table>
+<thead><tr><th>تول</th><th>توضیح</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_ddos_status</code></td><td>وضعیت محافظت DDoS: تنظیمات، بن‌های فعال، رویدادهای اخیر و شمارنده‌های ساعتی</td></tr>
+<tr><td><code>ppm_ddos_unban</code></td><td>برداشتن بن DDoS برای یک آی‌پی</td></tr>
+<tr><td><code>ppm_geoip_status</code></td><td>وضعیت دیتابیس کشور GeoIP (بارگذاری، منبع و زمان به‌روزرسانی)</td></tr>
+<tr><td><code>ppm_geoip_update</code></td><td>دانلود تازه‌ترین دیتابیس کشور GeoIP و برگرداندن وضعیت آن</td></tr>
+<tr><td><code>ppm_checklists_list</code></td><td>فهرست دسته‌های چک‌لیست با محدودهٔ دامنه و تعداد موارد</td></tr>
+<tr><td><code>ppm_checklists_evaluate</code></td><td>ارزیابی یک دستهٔ چک‌لیست بر اساس وضعیت زنده؛ برای دسته‌های دامنه‌محور، دامنه لازم است</td></tr>
+<tr><td><code>ppm_checklists_apply</code></td><td>اعمال موارد قابل اصلاح چک‌لیست با شناسه؛ اول ارزیابی کنید تا موارد قابل اصلاح مشخص شوند</td></tr>
+<tr><td><code>ppm_perf_test</code></td><td>اجرای تست عملکرد روی یک هاست پراکسی یا URL محافظت‌شده در برابر SSRF</td></tr>
+<tr><td><code>ppm_perf_runs</code></td><td>فهرست اجراهای قبلی تست عملکرد، تازه‌ترین اول</td></tr>
+<tr><td><code>ppm_security_checks</code></td><td>اجرای بررسی‌های امنیتی زندهٔ پنل با وضعیت، جزئیات و راه اصلاح</td></tr>
+<tr><td><code>ppm_bot_status</code></td><td>وضعیت محافظت بات، دیتابیس‌ها، وایت‌لیست‌ها و شمارنده‌های ۲۴ ساعته</td></tr>
+<tr><td><code>ppm_bot_update</code></td><td>تازه‌سازی دیتابیس ASN و بازه‌های آی‌پی ربات‌های خوب و برگرداندن وضعیت بات</td></tr>
+<tr><td><code>ppm_cache_clear</code></td><td>پاک‌سازی کش‌های درون‌حافظه‌ای پنل</td></tr>
+<tr><td><code>ppm_ai_providers</code></td><td>فهرست ارائه‌دهنده‌های دستیار هوش مصنوعی؛ کلیدهای API هرگز برگردانده نمی‌شوند</td></tr>
+<tr><td><code>ppm_ai_conversations</code></td><td>فهرست گفتگوهای دستیار هوش مصنوعی بدون بدنهٔ پیام‌ها</td></tr>
+<tr><td><code>ppm_profile_update</code></td><td>به‌روزرسانی نام و/یا ایمیل حساب فعلی</td></tr>
+<tr><td><code>ppm_profile_2fa_status</code></td><td>وضعیت احراز هویت دومرحله‌ای و step-up حساب فعلی</td></tr>
+<tr><td><code>ppm_setup</code></td><td>ساخت اولین ادمین روی پنل تازه؛ پس از ساخت هر کاربر رد می‌شود</td></tr>
+</tbody>
+</table>
+<div class="callout"><p>تول‌های حذف و تغییر، بدون تأیید تعاملی اجرا می‌شوند و همهٔ ۹۴ تول با هر توکن معتبری در دسترس‌اند. اگر سرور MCP را به یک مدل وصل می‌کنید، برای آن یک کاربر جدا با توکن جدا بسازید و توکن ادمین اصلی را در کانفیگ کلاینت نگذارید.</p></div>
 
 <h2>Step-Up و خلأهای پوشش</h2>
-<p>ابزارهایی که عملیات حساس انجام می‌دهند همان گیت تأیید OTP سمت سرور پنل را رعایت می‌کنند: وقتی حساب احراز هویت دومرحله‌ای دارد و step-up نشده است، ابزار خطایی برمی‌گرداند که به اپراتور می‌گوید اول <code dir="ltr">ppm step-up</code> را در ترمینال اجرا کند. نکتهٔ پوشش: ۷۲ ابزار وضعیت هسته، منابع و کلودفلر را پوشش می‌دهند؛ DDoS، GeoDNS، چک‌لیست‌ها، تست عملکرد، Origin CA و ویرایش توزیع بار/جغرافیایی هنوز ابزار MCP نیستند — برای آن‌ها از پنل، دستیار یا REST API استفاده کنید.</p>
+<p>ابزارهایی که عملیات حساس انجام می‌دهند همان گیت تأیید OTP سمت سرور پنل را رعایت می‌کنند: وقتی حساب احراز هویت دومرحله‌ای دارد و step-up نشده است، ابزار خطایی برمی‌گرداند که به اپراتور می‌گوید اول <code dir="ltr">ppm step-up</code> را در ترمینال اجرا کند. نکتهٔ پوشش: ۹۴ ابزار وضعیت هسته، منابع، کلودفلر (از جمله Origin CA)، DDoS، GeoIP، چک‌لیست‌ها، تست عملکرد، عملیات امنیت و بات، پاک‌سازی کش، فرادادهٔ ارائه‌دهنده‌ها و گفتگوهای هوش مصنوعی، وضعیت پروفایل و ساخت اولین ادمین را پوشش می‌دهند. فیلدهای توزیع بار و قواعد جغرافیایی از طریق تول‌های ساخت/ویرایش هاست پراکسی ویرایش می‌شوند. عملیات خارج از این فهرست در پنل، دستیار یا REST API در دسترس‌اند.</p>

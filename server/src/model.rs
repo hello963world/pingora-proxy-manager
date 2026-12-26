@@ -93,6 +93,43 @@ pub struct ProxyHost {
     pub certificate_id: Option<i64>,
     #[serde(default)]
     pub ssl_forced: bool,
+    /// One-click SSL intent while issuance is still in flight: the
+    /// certificate is attached (and `pending_ssl_forced` applied)
+    /// only after the ACME worker publishes it successfully, so a
+    /// failed/pending issuance never takes the site down. Server-
+    /// managed: the API preserves these from the stored document
+    /// and ignores client input. Absent on older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_certificate_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_ssl_forced: Option<bool>,
+    /// Terminal one-click SSL failure, recorded on the host when
+    /// issuance or activation definitively failed (CA refusal,
+    /// domains changed mid-issuance, activation error). The pending
+    /// intent is cleared at the same time, so the panel shows the
+    /// real outcome after a reload instead of "issuing" forever.
+    /// Server-managed like the pending fields; cleared by the next
+    /// one-click request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_ssl_error: Option<String>,
+    /// Strict per-host scanner block (see proxy.rs): *.php*/*.asp*/
+    /// *.cgi*/wp-* and common scan probes get 403 before the
+    /// upstream. Opt-in per host so PHP applications on other
+    /// hosts keep working. Default off.
+    #[serde(default)]
+    pub exploit_block_strict: bool,
+    /// Per-host branding (see branding.rs): static files from
+    /// `<data>/branding/<host-id>/` on the fixed branding routes
+    /// plus HTML title/icon/manifest rewriting and a branding
+    /// script injection. Default off.
+    #[serde(default)]
+    pub branding_enabled: bool,
+    /// HTML <title> text to replace when branding is on; empty =
+    /// no title rewrite. Configurable so no brand is hardcoded.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branding_title_from: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branding_title_to: String,
     #[serde(default)]
     pub http2_support: bool,
     #[serde(default)]
@@ -317,9 +354,18 @@ pub struct Snapshot {
     /// time from settings; no other host gains loopback access.
     #[serde(default)]
     pub panel_proxy_host_id: Option<i64>,
+    /// All panel-managed host ids (current + previous during a
+    /// panel-domain change, while the old domain keeps serving
+    /// until the new certificate attaches).
+    #[serde(default)]
+    pub panel_proxy_host_ids: Vec<i64>,
 }
 
 impl Snapshot {
+    pub fn is_panel_host(&self, id: i64) -> bool {
+        self.panel_proxy_host_id == Some(id) || self.panel_proxy_host_ids.contains(&id)
+    }
+
     pub fn proxy_host_for(&self, host: &str) -> Option<&ProxyHost> {
         let host = host.to_lowercase();
         self.proxy_hosts

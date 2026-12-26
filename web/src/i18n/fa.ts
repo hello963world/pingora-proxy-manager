@@ -374,6 +374,19 @@ export const fa = {
 	requestSsl: "درخواست گواهی SSL",
 	requestSslQueued: "صدور گواهی SSL در صف قرار گرفت",
 	requestSslFailed: "درخواست گواهی SSL ناموفق بود",
+	requestSslActive: "گواهی SSL فعال است",
+	requestSslPending: "صدور SSL در انتظار است؛ سایت روی HTTP می‌ماند",
+	requestSslRenewing: "گواهی SSL فعال است؛ تمدید در صف قرار گرفت",
+	requestSslIssuing: "در حال صدور گواهی SSL…",
+	requestSslSuccess: "گواهی SSL صادر و فعال شد",
+	requestSslTimeout: "صدور SSL بیش از حد معمول طول کشید؛ وضعیت گواهی را بررسی کنید",
+	requestSslRenewalWarning: "گواهی معتبر است، اما تمدید در صف قرار نگرفت",
+	exploitBlockStrict: "سد سخت‌گیرانه اسکنر",
+	exploitBlockStrictDesc: "درخواست‌های *.php* و *.asp* و *.cgi* و wp-* با 403 رد می‌شوند؛ فقط برای هاست‌های غیر PHP",
+	branding: "برندینگ هاست",
+	brandingDesc: "فایل‌های استاتیک از branding/<host-id> و بازنویسی عنوان/آیکون HTML",
+	brandingTitleFrom: "عنوان فعلی HTML",
+	brandingTitleTo: "عنوان جایگزین HTML",
 	securityChecks: "بررسی‌های امنیتی",
 	securityChecksDesc: "وضعیت کنترل‌های امنیتی پنل و هاست‌ها؛ موارد ناموفق و هشدارها در ابتدا نمایش داده می‌شوند",
 	securityRerun: "اجرای دوباره",
@@ -730,6 +743,7 @@ export const fa = {
 	clItemWebsocket: "پشتیبانی WebSocket",
 	clItemCfCache: "کش کلودفلر فعال",
 	clItemCompression: "فشرده‌سازی پاسخ (Brotli/Gzip)",
+	clItemCacheHeaders: "هدرهای کش (immutable/no-cache)",
 	clItemHttp2: "HTTP/2 فعال",
 	clItemHttp3: "HTTP/3 فعال",
 	clItemPerfBaseline: "خط مبنای تست عملکرد",
@@ -883,3 +897,8 @@ export const fa = {
 };
 
 export type Dict = typeof fa;
+
+/** A partial catalog: missing keys fall back to the default (fa)
+ * catalog at runtime (LocaleContext). Partial locales type-check
+ * against this instead of pretending to be complete. */
+export type PartialDict = Partial<Dict>;

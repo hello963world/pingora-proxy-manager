@@ -413,6 +413,23 @@ fn spec_dispatch(ctx: &Ctx, spec: &Spec, m: &ArgMatches) -> Result<()> {
             print_entity(ctx, &resp, spec.detail);
             Ok(())
         }
+        Some(("ssl", sm)) if spec.cmd == "proxy-hosts" => {
+            // One-click SSL: the certificate attaches (and Force
+            // SSL applies) only after successful issuance; the
+            // response reports the real state (active/queued).
+            let id = sub_id(sm);
+            let force_ssl = flag_bool(sm, "force-ssl", "no-force-ssl").unwrap_or(true);
+            let resp = ctx.client.post(
+                &format!("/api/proxy-hosts/{id}/ssl"),
+                json!({ "force_ssl": force_ssl }),
+            )?;
+            if ctx.json {
+                output::print_json(&resp);
+            } else {
+                kv_dynamic(&resp);
+            }
+            Ok(())
+        }
         Some(("delete", sm)) => delete_cmd(ctx, spec.path, sub_id(sm), spec.singular),
         Some(("toggle", sm)) => {
             if spec.toggle {
@@ -491,6 +508,31 @@ fn proxy_args() -> Vec<Arg> {
         "bot-protection", "bot-protection", "no-bot-protection", "no-bot-protection",
         "Bot challenge for datacenter/automation visitors",
     ));
+    args.extend(a_bool_pair(
+        "compression", "compression", "no-compression", "no-compression",
+        "Compress upstream responses with Brotli/gzip (default on)",
+    ));
+    args.extend(a_bool_pair(
+        "cache-headers", "cache-headers", "no-cache-headers", "no-cache-headers",
+        "Inject immutable/no-cache headers when upstream sends none (default on)",
+    ));
+    args.extend(a_bool_pair(
+        "exploit-block-strict", "exploit-block-strict",
+        "no-exploit-block-strict", "no-exploit-block-strict",
+        "Strict scanner block: *.php*/*.asp*/*.cgi*/wp-* probes get 403 (default off)",
+    ));
+    args.extend(a_bool_pair(
+        "branding", "branding", "no-branding", "no-branding",
+        "Per-host branding: static files from <data>/branding/<host-id>/ + HTML rewrite (default off)",
+    ));
+    args.push(a_str(
+        "branding-title-from", "branding-title-from", "TEXT",
+        "HTML title text to replace when branding is on",
+    ));
+    args.push(a_str(
+        "branding-title-to", "branding-title-to", "TEXT",
+        "Replacement HTML title text when branding is on",
+    ));
     args.push(a_append(
         "upstream", "upstream", "HOST:PORT[:WEIGHT]",
         "Load-balancer upstream (repeatable; replaces single forward target)",
@@ -567,6 +609,12 @@ fn proxy_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
     set_bool(m, obj, "error-pages", "no-error-pages", "error_pages");
     set_bool(m, obj, "ddos-protection", "no-ddos-protection", "ddos_protection");
     set_bool(m, obj, "bot-protection", "no-bot-protection", "bot_protection");
+    set_bool(m, obj, "compression", "no-compression", "compression_enabled");
+    set_bool(m, obj, "cache-headers", "no-cache-headers", "cache_headers_enabled");
+    set_bool(m, obj, "exploit-block-strict", "no-exploit-block-strict", "exploit_block_strict");
+    set_bool(m, obj, "branding", "no-branding", "branding_enabled");
+    set_str(m, obj, "branding-title-from", "branding_title_from");
+    set_str(m, obj, "branding-title-to", "branding_title_to");
     let upstreams = get_many(m, "upstream");
     if !upstreams.is_empty() {
         let mut pool = Vec::new();
@@ -650,6 +698,10 @@ const PROXY_SPEC: Spec = Spec {
         "block_exploits", "websocket_support", "access_list_id", "locations",
         "error_pages", "upstreams", "lb_algorithm", "health_check", "geo_rules",
         "ddos_protection", "ddos_rate_per_minute", "bot_protection",
+        "compression_enabled", "cache_headers_enabled",
+        "exploit_block_strict", "branding_enabled",
+        "branding_title_from", "branding_title_to",
+        "pending_certificate_id", "pending_ssl_forced",
         "enabled", "created_at", "updated_at",
     ],
     field_args: proxy_args,
@@ -1465,7 +1517,17 @@ fn logs_dispatch(ctx: &Ctx, m: &ArgMatches) -> Result<()> {
 /* ================= registration / dispatch ================= */
 
 pub fn register(app: Command) -> Command {
-    app.subcommand(resource_cmd(&PROXY_SPEC))
+    app.subcommand(
+        resource_cmd(&PROXY_SPEC).subcommand(
+            Command::new("ssl")
+                .about("One-click SSL: request a Let's Encrypt certificate for this host (attaches after successful issuance)")
+                .arg(id_arg())
+                .args(a_bool_pair(
+                    "force-ssl", "force-ssl", "no-force-ssl", "no-force-ssl",
+                    "Force SSL once the certificate is active (default)",
+                )),
+        ),
+    )
         .subcommand(resource_cmd(&REDIRECTION_SPEC))
         .subcommand(resource_cmd(&DEAD_SPEC))
         .subcommand(resource_cmd(&STREAM_SPEC))

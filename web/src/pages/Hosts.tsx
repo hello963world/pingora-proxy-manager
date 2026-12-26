@@ -20,7 +20,7 @@ import {
 	IconWorld,
 	IconX,
 } from "@tabler/icons-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Frame, FrameDescription, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
 import { api, resource, type GeoIpStatus, type Resource } from "../api/client";
 import type {
@@ -572,15 +572,186 @@ export function ProxyHostsPage() {
 	const { t } = useLocale();
 	const toast = useToast();
 	const [sslBusy, setSslBusy] = useState<number | null>(null);
+	/** Live one-click SSL state per host id: queued/processing while
+	    issuance runs, then the real done/failed outcome. */
+	const [sslStates, setSslStates] = useState<
+		Record<number, { status: string; detail?: string }>
+	>({});
+	const sslTimers = useRef(new Map<number, number>());
+	const stopPoll = (hostId: number) => {
+		const timer = sslTimers.current.get(hostId);
+		if (timer !== undefined) {
+			window.clearInterval(timer);
+			sslTimers.current.delete(hostId);
+		}
+	};
+	useEffect(
+		() => () => {
+			sslTimers.current.forEach((id) => window.clearInterval(id));
+			sslTimers.current.clear();
+		},
+		[],
+	);
+	/** Poll the real host + request state. Success is declared only
+	    when the certificate is actually attached and pending is
+	    cleared — a "done" request alone proves nothing. One poll
+	    per host, capped, cleaned up on unmount/finish. */
+	const pollSsl = (
+		hostId: number,
+		certId: number,
+		reload: () => void,
+		attached: boolean,
+		minRequestId: number,
+	) => {
+		if (sslTimers.current.has(hostId)) return;
+		let attempts = 0;
+		const finish = (status: string, detail?: string, toastKind?: "success" | "error", toastText?: string) => {
+			stopPoll(hostId);
+			setSslStates((p) => ({ ...p, [hostId]: { status, detail } }));
+			if (toastKind && toastText) toast.push(toastKind, toastText);
+			reload();
+		};
+		const timer = window.setInterval(() => {
+			attempts += 1;
+			void Promise.all([proxyRes.get(hostId), api.certAcmeStatus(certId)])
+				.then(([host, res]) => {
+					const req = res.request;
+					const attachedReal =
+						host.certificate_id === certId && !host.pending_certificate_id;
+					if (host.pending_ssl_error) {
+						finish(
+							attachedReal ? "active" : "failed",
+							host.pending_ssl_error,
+							"error",
+							`${t("requestSslFailed")}: ${host.pending_ssl_error}`,
+						);
+						return;
+					}
+					// Ignore a stale latest request from before this click,
+					// unless the host itself shows the attach landed.
+					if (req && req.id < minRequestId && !attachedReal) return;
+					if (req?.status === "failed") {
+						finish(
+							attachedReal ? "active" : "failed",
+							req.detail,
+							"error",
+							req.detail
+								? `${t("requestSslFailed")}: ${req.detail}`
+								: t("requestSslFailed"),
+						);
+					} else if (attachedReal && (req?.status === "done" || attached)) {
+						finish("active", undefined, "success", t("requestSslSuccess"));
+					} else if (req?.status === "done") {
+						// Issued but not attached: never claim success.
+						finish(
+							"failed",
+							req.detail,
+							"error",
+							req.detail
+								? `${t("requestSslFailed")}: ${req.detail}`
+								: t("requestSslFailed"),
+						);
+					} else if (attempts >= 100) {
+						finish("failed", t("requestSslTimeout"), "error", t("requestSslTimeout"));
+					} else {
+						setSslStates((p) => ({
+							...p,
+							[hostId]: {
+								status: attached ? "renewing" : (req?.status ?? "queued"),
+								detail: req?.detail,
+							},
+						}));
+					}
+				})
+				.catch(() => {
+					if (attempts >= 100) {
+						finish("failed", t("requestSslTimeout"), "error", t("requestSslTimeout"));
+					}
+				});
+		}, 3000);
+		sslTimers.current.set(hostId, timer);
+	};
+	// After a page reload, resume polling hosts whose one-click SSL
+	// is still pending, from the real stored state.
+	useEffect(() => {
+		let cancelled = false;
+		proxyRes
+			.list()
+			.then((hosts) => {
+				if (cancelled) return;
+				for (const host of hosts) {
+					if (host.pending_certificate_id) {
+						setSslStates((p) => ({
+							...p,
+							[host.id]: {
+								status:
+									host.certificate_id === host.pending_certificate_id
+										? "renewing"
+										: "queued",
+							},
+						}));
+						pollSsl(
+							host.id,
+							host.pending_certificate_id,
+							() => {},
+							host.certificate_id === host.pending_certificate_id,
+							0,
+						);
+					} else if (host.pending_ssl_error) {
+						setSslStates((p) => ({
+							...p,
+							[host.id]: { status: "failed", detail: host.pending_ssl_error ?? undefined },
+						}));
+					}
+				}
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, []);
 	const requestSsl = async (row: ProxyHost, reload: () => void) => {
 		if (sslBusy !== null) return;
 		setSslBusy(row.id);
 		try {
-			await api.requestHostSsl(row.id, true);
-			toast.push("success", t("requestSslQueued"));
+			const res = await api.requestHostSsl(row.id, true);
+			if (res.renewal_warning) {
+				toast.push("error", `${t("requestSslRenewalWarning")}: ${res.renewal_warning}`);
+			}
+			if (res.status === "active") {
+				setSslStates((p) => ({ ...p, [row.id]: { status: "active" } }));
+				if (!res.renewal_warning) toast.push("success", t("requestSslActive"));
+			} else {
+				setSslStates((p) => ({
+					...p,
+					[row.id]: {
+						status: res.attached ? "renewing" : (res.request?.status ?? "queued"),
+					},
+				}));
+				toast.push(
+					"success",
+					t(res.attached ? "requestSslRenewing" : "requestSslPending"),
+				);
+				pollSsl(
+					row.id,
+					res.certificate_id,
+					reload,
+					res.attached,
+					res.request?.id ?? 0,
+				);
+			}
 			reload();
-		} catch {
-			toast.push("error", t("requestSslFailed"));
+		} catch (e) {
+			const message = e instanceof Error && e.message ? e.message : "";
+			setSslStates((p) => ({
+				...p,
+				[row.id]: { status: "failed", detail: message },
+			}));
+			toast.push(
+				"error",
+				message ? `${t("requestSslFailed")}: ${message}` : t("requestSslFailed"),
+			);
 		} finally {
 			setSslBusy(null);
 		}
@@ -641,6 +812,10 @@ export function ProxyHostsPage() {
 		{ key: "bot_protection", label: "hostBotProtection", type: "checkbox", help: "hostBotProtectionDesc", half: true },
 		{ key: "compression_enabled", label: "compression", type: "checkbox", help: "compressionDesc", half: true },
 		{ key: "cache_headers_enabled", label: "cacheHeaders", type: "checkbox", help: "cacheHeadersDesc", half: true },
+		{ key: "exploit_block_strict", label: "exploitBlockStrict", type: "checkbox", help: "exploitBlockStrictDesc", half: true },
+		{ key: "branding_enabled", label: "branding", type: "checkbox", help: "brandingDesc", half: true },
+		{ key: "branding_title_from", label: "brandingTitleFrom", type: "text", half: true },
+		{ key: "branding_title_to", label: "brandingTitleTo", type: "text", half: true },
 		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc", half: true },
 		{
 			key: "access_list_id",
@@ -701,12 +876,48 @@ export function ProxyHostsPage() {
 		},
 		{
 			label: "ssl",
-			render: (r) =>
-				r.certificate_id ? (
+			render: (r) => {
+				const state = sslStates[r.id];
+				if (state?.status === "active") {
+					return <Badge on={r.ssl_forced} labelOn={t("forceSsl")} labelOff={t("ssl")} />;
+				}
+				if (state && state.status !== "active") {
+					return (
+						<span
+							className="text-[11.5px] font-medium text-muted-foreground"
+							title={state.detail || undefined}
+						>
+							{state.status === "failed"
+								? t("requestSslFailed")
+								: state.status === "renewing"
+									? t("requestSslRenewing")
+									: t("requestSslIssuing")}
+						</span>
+					);
+				}
+				if (r.pending_ssl_error) {
+					return (
+						<span
+							className="text-[11.5px] font-medium text-muted-foreground"
+							title={r.pending_ssl_error}
+						>
+							{t("requestSslFailed")}
+						</span>
+					);
+				}
+				if (r.pending_certificate_id) {
+					return (
+						<span className="text-[11.5px] font-medium text-muted-foreground">
+							{t("requestSslIssuing")}
+						</span>
+					);
+				}
+				return r.certificate_id ? (
 					<Badge on={r.ssl_forced} labelOn={t("forceSsl")} labelOff={t("ssl")} />
 				) : (
 					<span className="text-muted-foreground">{t("none")}</span>
-				),
+				);
+			},
 		},
 		{ label: "status", render: (r) => <Badge on={Boolean(r.enabled)} labelOn={t("enabled")} labelOff={t("disabled")} /> },
 		{
@@ -757,6 +968,10 @@ export function ProxyHostsPage() {
 				bot_protection: false,
 				compression_enabled: true,
 				cache_headers_enabled: true,
+				exploit_block_strict: false,
+				branding_enabled: false,
+				branding_title_from: "",
+				branding_title_to: "",
 				access_list_id: null,
 				locations: [],
 				advanced_config: "",

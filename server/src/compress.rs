@@ -10,12 +10,20 @@
 //!
 //! Safety rules:
 //! - Only compressible content types; never re-encode a body that
-//!   already carries Content-Encoding, never touch 1xx/204/304/206,
-//!   HEAD, Range or `Cache-Control: no-transform` responses.
+//!   already carries Content-Encoding, never touch 1xx/204/205/304/206,
+//!   HEAD, Range, `Cache-Control: no-transform` or
+//!   `text/event-stream` (SSE must flush event by event, unbuffered
+//!   by an encoder) responses.
 //! - Cache headers are injected only when the upstream sent no
-//!   Cache-Control of its own, and never on responses with
-//!   Set-Cookie or requests carrying Authorization — API/auth
-//!   responses keep exactly the headers the upstream chose.
+//!   Cache-Control of its own, never under `/api/`, and never on
+//!   responses with Set-Cookie or requests carrying Cookie or
+//!   Authorization — API/auth responses keep exactly the headers
+//!   the upstream chose. A one-year immutable policy is injected
+//!   only for a filename that really carries a content hash; living
+//!   under `/assets/`, `/_astro/` or `/static/` is not enough.
+//! - Encoder failures are returned to the caller, never swallowed:
+//!   once Content-Encoding is on the wire a silent truncation would
+//!   corrupt the body, so the data plane aborts the stream instead.
 
 use std::io::Write;
 
@@ -80,6 +88,11 @@ pub fn compressible_content_type(content_type: Option<&str>) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    // Server-Sent Events: an encoder buffers/flushes on its own
+    // schedule and would delay or coalesce events. Never compress.
+    if ct == "text/event-stream" {
+        return false;
+    }
     if ct.starts_with("text/") {
         return true;
     }
@@ -147,38 +160,129 @@ const STATIC_EXTENSIONS: &[&str] = &[
     "webp", "avif", "svg", "ico", "map", "json",
 ];
 
-/// A filename looks content-hashed when a `-`/`_`/`.`-separated
-/// segment of >= 8 chars mixes letters and digits (Vite/Rollup
-/// `index-AbC123dE.js`, webpack `main.9f2ab41c.css`, Stalwart's
-/// hashed WASM bundle), or is a long hex digest.
+/// One filename segment looks like a content hash: 8+ alphanumerics
+/// mixing letters and digits, and either hex (webpack/Astro
+/// `[contenthash]`), mixed-case (Vite/Rollup base64-ish hashes), or
+/// long enough that a human-chosen word+number is implausible.
+/// Deliberately fail-safe: `password123.js`, `bootstrap5.css` and
+/// `logo-20240101.png` are NOT hashes, and a hash-like segment in
+/// first position (the whole stem) must be at least 16 chars.
+fn segment_is_hash(seg: &str, first: bool) -> bool {
+    if seg.len() < 8 || seg.len() > 64 {
+        return false;
+    }
+    if !seg.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let has_digit = seg.chars().any(|c| c.is_ascii_digit());
+    let has_lower = seg.chars().any(|c| c.is_ascii_lowercase());
+    let has_upper = seg.chars().any(|c| c.is_ascii_uppercase());
+    if !has_digit || !(has_lower || has_upper) {
+        return false;
+    }
+    let is_hex = seg.chars().all(|c| c.is_ascii_hexdigit());
+    let strong = is_hex || (has_lower && has_upper) || seg.len() >= 20;
+    if !strong {
+        return false;
+    }
+    !first || seg.len() >= 16
+}
+
 fn filename_is_hashed(filename: &str) -> bool {
     let stem = filename
         .rsplit_once('.')
         .map(|(s, _)| s)
         .unwrap_or(filename);
-    stem.split(['-', '_', '.']).any(|seg| {
-        seg.len() >= 8
-            && seg.chars().all(|c| c.is_ascii_alphanumeric())
-            && seg.chars().any(|c| c.is_ascii_digit())
-            && seg.chars().any(|c| c.is_ascii_alphabetic())
-    })
+    stem.split(['-', '_', '.'])
+        .enumerate()
+        .any(|(i, seg)| segment_is_hash(seg, i == 0))
 }
 
-/// True for static assets that are safe to cache forever: anything
-/// under a conventional build-output directory, or a hashed
-/// filename with a static extension.
+/// Normalize a path for guard checks (API/auth/branding/cache):
+/// percent-decode twice, backslashes become slashes, `;path-params`
+/// are stripped per segment, dot segments resolve lexically (never
+/// above the root) and duplicate slashes collapse. An upstream
+/// that decodes or normalizes any of these spellings must not let
+/// `/assets/../api/...`, `/api\...` or `/;x/api/...` slip past a
+/// guard that only recognizes the canonical `/api/...`.
+pub fn normalized_guard_path(path: &str) -> String {
+    let mut p = path.split('?').next().unwrap_or(path).to_string();
+    for _ in 0..2 {
+        let bytes = p.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(v) =
+                    u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+                {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        let next = String::from_utf8_lossy(&out).into_owned();
+        if next == p {
+            break;
+        }
+        p = next;
+    }
+    let p = p.replace('\\', "/");
+    let trailing_slash = p.ends_with('/') || p.ends_with("/.") || p.ends_with("/..");
+    let mut segments: Vec<&str> = Vec::new();
+    for raw in p.split('/') {
+        // Strip matrix/path parameters (`;jsessionid=...`): servlet
+        // containers route on the part before the semicolon.
+        let seg = raw.split(';').next().unwrap_or("");
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(seg),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&segments.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out.to_ascii_lowercase()
+}
+
+/// True when the path is the panel/upstream API namespace. Cache
+/// headers are never injected there, whatever the filename or
+/// content type looks like.
+pub fn is_api_path(path: &str) -> bool {
+    let p = normalized_guard_path(path);
+    p == "/api" || p.starts_with("/api/")
+}
+
+/// True only for a static asset whose filename really carries a
+/// content hash (Vite `index-AbC123dE.js`, webpack
+/// `main.9f2ab41c.css`, a hashed WASM bundle). The directory alone
+/// (`/assets/app.js`, `/_astro/page.css`, `/static/logo.png`)
+/// proves nothing about versioning, so it earns no immutable
+/// policy — a redeployed file at the same URL must not be pinned
+/// in browsers for a year.
 pub fn is_immutable_asset(path: &str) -> bool {
+    if is_api_path(path) {
+        return false;
+    }
     let path = path.split('?').next().unwrap_or(path);
     let lower = path.to_ascii_lowercase();
     let filename = lower.rsplit('/').next().unwrap_or("");
+    // Hash detection runs on the original-case filename: mixed case
+    // is one of the hash signals, lowercasing would erase it.
+    let orig_filename = path.rsplit('/').next().unwrap_or("");
     let ext = filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     if !STATIC_EXTENSIONS.contains(&ext) {
         return false;
     }
-    lower.contains("/assets/")
-        || lower.contains("/_astro/")
-        || lower.contains("/static/")
-        || filename_is_hashed(filename)
+    filename_is_hashed(orig_filename)
 }
 
 fn is_html(path: &str, content_type: Option<&str>) -> bool {
@@ -197,8 +301,11 @@ fn is_html(path: &str, content_type: Option<&str>) -> bool {
 
 /// Cache-Control value to inject, or None to leave the response
 /// exactly as the upstream sent it. Injection happens only when the
-/// upstream set no Cache-Control, the response carries no
-/// Set-Cookie, and the request carried no Authorization.
+/// upstream set no Cache-Control of its own (its policy is never
+/// overridden), the path is outside `/api/`, the response carries
+/// no Set-Cookie, and the request carried neither Cookie nor
+/// Authorization (a personalized/authenticated answer must never
+/// gain a shared-cache policy from us).
 #[allow(clippy::too_many_arguments)]
 pub fn cache_control_to_inject(
     method: &str,
@@ -208,12 +315,15 @@ pub fn cache_control_to_inject(
     upstream_cache_control: Option<&str>,
     has_set_cookie: bool,
     request_has_authorization: bool,
+    request_has_cookie: bool,
 ) -> Option<&'static str> {
     if status != 200
         || !(method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
         || upstream_cache_control.is_some()
+        || is_api_path(path)
         || has_set_cookie
         || request_has_authorization
+        || request_has_cookie
     {
         return None;
     }
@@ -226,26 +336,80 @@ pub fn cache_control_to_inject(
     }
 }
 
+/// Response headers that describe the exact identity body bytes.
+/// Compression changes those bytes, so every one of them must be
+/// removed when an encoder is armed (Digest/Content-MD5 are the
+/// legacy spellings, Content-Digest/Repr-Digest the RFC 9530 ones).
+pub const BODY_DIGEST_HEADERS: &[&str] =
+    &["digest", "content-md5", "content-digest", "repr-digest"];
+
 /// Streaming encoder: feed upstream chunks, get compressed bytes
 /// back per chunk (sync-flushed), finish at end of stream. Memory
 /// stays O(chunk), never O(body).
-pub enum Encoder {
-    Gzip(flate2::write::GzEncoder<Vec<u8>>),
-    Brotli(Box<brotli::CompressorWriter<Vec<u8>>>),
+///
+/// Every fallible step returns its `io::Error`: the caller has
+/// already put Content-Encoding on the response, so an encoder
+/// failure must abort the stream loudly rather than silently
+/// truncate or corrupt the body.
+/// Writer wrapper recording the first I/O error, so a finish-time
+/// failure inside `CompressorWriter::into_inner` (which returns no
+/// Result) is still reported to the caller.
+pub struct ErrorTrackingWriter<W: Write> {
+    inner: W,
+    error: Option<std::io::Error>,
 }
 
-impl Encoder {
+impl<W: Write> Write for ErrorTrackingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.inner.write(buf) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                if self.error.is_none() {
+                    self.error = Some(std::io::Error::new(e.kind(), e.to_string()));
+                }
+                Err(e)
+            }
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if self.error.is_none() {
+                    self.error = Some(std::io::Error::new(e.kind(), e.to_string()));
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+pub enum Encoder<W: Write = Vec<u8>> {
+    Gzip(flate2::write::GzEncoder<W>),
+    Brotli(Box<brotli::CompressorWriter<ErrorTrackingWriter<W>>>),
+}
+
+impl Encoder<Vec<u8>> {
     pub fn new(encoding: Encoding) -> Self {
+        Encoder::with_writer(encoding, Vec::new())
+    }
+}
+
+impl<W: Write> Encoder<W> {
+    pub fn with_writer(encoding: Encoding, writer: W) -> Self {
         match encoding {
             // Level 6: the usual proxy sweet spot. Brotli quality 5
             // keeps latency low on multi-MB WASM while still beating
             // gzip; higher qualities are for pre-compression.
             Encoding::Gzip => Encoder::Gzip(flate2::write::GzEncoder::new(
-                Vec::new(),
+                writer,
                 flate2::Compression::new(6),
             )),
             Encoding::Brotli => Encoder::Brotli(Box::new(brotli::CompressorWriter::new(
-                Vec::new(),
+                ErrorTrackingWriter {
+                    inner: writer,
+                    error: None,
+                },
                 8192,
                 5,
                 22,
@@ -253,27 +417,55 @@ impl Encoder {
         }
     }
 
-    /// Compress one chunk; returns the bytes ready to send now.
-    pub fn encode_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+    pub fn encoding(&self) -> Encoding {
+        match self {
+            Encoder::Gzip(_) => Encoding::Gzip,
+            Encoder::Brotli(_) => Encoding::Brotli,
+        }
+    }
+
+    /// Compress one chunk into the writer, flushing so the bytes
+    /// are ready to send now.
+    pub fn encode_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()> {
         match self {
             Encoder::Gzip(enc) => {
-                let _ = enc.write_all(chunk);
-                let _ = enc.flush();
-                std::mem::take(enc.get_mut())
+                enc.write_all(chunk)?;
+                enc.flush()
             }
             Encoder::Brotli(enc) => {
-                let _ = enc.write_all(chunk);
-                let _ = enc.flush();
-                std::mem::take(enc.get_mut())
+                enc.write_all(chunk)?;
+                enc.flush()
             }
         }
     }
 
-    /// Flush the trailer at end of stream.
-    pub fn finish(self) -> Vec<u8> {
+    /// Flush the trailer at end of stream and return the writer.
+    pub fn finish(self) -> std::io::Result<W> {
         match self {
-            Encoder::Gzip(enc) => enc.finish().unwrap_or_default(),
-            Encoder::Brotli(enc) => enc.into_inner(),
+            Encoder::Gzip(enc) => enc.finish(),
+            Encoder::Brotli(mut enc) => {
+                // CompressorWriter::into_inner runs the finish
+                // operation itself and cannot report its error, so
+                // the writer records the first I/O error it sees —
+                // including any raised by the finish trailer inside
+                // into_inner — and it is reported here.
+                enc.flush()?;
+                let tracked = enc.into_inner();
+                match tracked.error {
+                    Some(e) => Err(e),
+                    None => Ok(tracked.inner),
+                }
+            }
+        }
+    }
+}
+
+impl Encoder<Vec<u8>> {
+    /// Take the bytes compressed so far, leaving an empty buffer.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        match self {
+            Encoder::Gzip(enc) => std::mem::take(enc.get_mut()),
+            Encoder::Brotli(enc) => std::mem::take(&mut enc.get_mut().inner),
         }
     }
 }
@@ -303,6 +495,11 @@ mod tests {
         assert!(compressible_content_type(Some("text/html; charset=utf-8")));
         assert!(compressible_content_type(Some("application/json")));
         assert!(compressible_content_type(Some("image/svg+xml")));
+        // SSE must never be buffered by an encoder.
+        assert!(!compressible_content_type(Some("text/event-stream")));
+        assert!(!compressible_content_type(Some(
+            "text/event-stream; charset=utf-8"
+        )));
         assert!(!compressible_content_type(Some("image/png")));
         assert!(!compressible_content_type(Some("video/mp4")));
         assert!(!compressible_content_type(None));
@@ -339,6 +536,14 @@ mod tests {
             false
         ));
         assert!(!ok(200, Some("text/html"), None, None, Some(200), false));
+        assert!(!ok(
+            200,
+            Some("text/event-stream"),
+            None,
+            None,
+            Some(1_000_000),
+            false
+        ));
         assert!(!should_compress(
             "HEAD",
             200,
@@ -359,12 +564,26 @@ mod tests {
         assert!(!is_immutable_asset("/index.html"));
         assert!(!is_immutable_asset("/api/users.json"));
         assert!(!is_immutable_asset("/logo.png"));
+        // A build-output directory alone is not a hash: unversioned
+        // files under it must not be pinned for a year.
+        assert!(!is_immutable_asset("/assets/app.js"));
+        assert!(!is_immutable_asset("/_astro/page.css"));
+        assert!(!is_immutable_asset("/static/logo.png"));
+        assert!(!is_immutable_asset("/assets/index.js"));
+        // Human-chosen word+number names are not content hashes.
+        assert!(!is_immutable_asset("/assets/password123.js"));
+        assert!(!is_immutable_asset("/static/bootstrap5.css"));
+        assert!(!is_immutable_asset("/assets/logo-20240101.png"));
+        assert!(!is_immutable_asset("/assets/jquery-3.7.1.min.js"));
+        // Real hashes still qualify wherever they live.
+        assert!(is_immutable_asset("/assets/app-1234abcd.js"));
+        assert!(is_immutable_asset("/chunk.9f2ab41c8d.js"));
     }
 
     #[test]
     fn cache_injection_rules() {
-        let inject = |path, ct, cc, cookie, auth| {
-            cache_control_to_inject("GET", path, 200, ct, cc, cookie, auth)
+        let inject = |path, ct, cc, set_cookie, auth| {
+            cache_control_to_inject("GET", path, 200, ct, cc, set_cookie, auth, false)
         };
         assert_eq!(
             inject(
@@ -406,6 +625,45 @@ mod tests {
             inject("/api/me", Some("application/json"), None, false, false),
             None
         );
+        // Encoded/duplicate-slash spellings of /api are still /api.
+        for encoded in ["/%61pi/me", "/api%2fme", "//api/me", "/%2561pi/me"] {
+            assert_eq!(
+                inject(encoded, Some("text/html"), None, false, false),
+                None,
+                "{encoded}"
+            );
+        }
+        assert!(!is_api_path("/apiary/index.html"));
+        // /api/ is protected even for HTML and hashed-looking names.
+        assert_eq!(inject("/api/", Some("text/html"), None, false, false), None);
+        assert_eq!(
+            inject(
+                "/api/assets/app-1234abcd.js",
+                Some("application/javascript"),
+                None,
+                false,
+                false
+            ),
+            None
+        );
+        // A request Cookie makes the answer personalized: no policy.
+        assert_eq!(
+            cache_control_to_inject(
+                "GET",
+                "/assets/app-1234abcd.js",
+                200,
+                Some("application/javascript"),
+                None,
+                false,
+                false,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            cache_control_to_inject("GET", "/", 200, Some("text/html"), None, false, false, true),
+            None
+        );
     }
 
     #[test]
@@ -414,9 +672,10 @@ mod tests {
         let mut enc = Encoder::new(Encoding::Gzip);
         let mut out = Vec::new();
         for chunk in data.chunks(4096) {
-            out.extend(enc.encode_chunk(chunk));
+            enc.encode_chunk(chunk).unwrap();
+            out.extend(enc.take_output());
         }
-        out.extend(enc.finish());
+        out.extend(enc.finish().unwrap());
         assert!(
             out.len() < data.len() / 10,
             "gzip must shrink repetitive data"
@@ -433,9 +692,10 @@ mod tests {
         let mut enc = Encoder::new(Encoding::Brotli);
         let mut out = Vec::new();
         for chunk in data.chunks(4096) {
-            out.extend(enc.encode_chunk(chunk));
+            enc.encode_chunk(chunk).unwrap();
+            out.extend(enc.take_output());
         }
-        out.extend(enc.finish());
+        out.extend(enc.finish().unwrap());
         assert!(
             out.len() < data.len() / 10,
             "brotli must shrink repetitive data"
@@ -444,5 +704,98 @@ mod tests {
         let mut back = Vec::new();
         dec.read_to_end(&mut back).unwrap();
         assert_eq!(back, data);
+    }
+    #[test]
+    fn encoder_errors_are_returned_not_swallowed() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "disk gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "disk gone"))
+            }
+        }
+        for encoding in [Encoding::Gzip, Encoding::Brotli] {
+            let mut enc = Encoder::with_writer(encoding, FailingWriter);
+            // Enough data that the encoder must emit (and fail)
+            // during encode_chunk, not only at finish.
+            let data = vec![b'x'; 256 * 1024];
+            assert!(
+                enc.encode_chunk(&data).is_err(),
+                "{encoding:?} encode error must surface"
+            );
+        }
+        // The digest headers stripped on compression are exactly the
+        // identity-body descriptors.
+        assert!(BODY_DIGEST_HEADERS.contains(&"digest"));
+        assert!(BODY_DIGEST_HEADERS.contains(&"content-md5"));
+        assert!(BODY_DIGEST_HEADERS.contains(&"content-digest"));
+        assert!(BODY_DIGEST_HEADERS.contains(&"repr-digest"));
+    }
+
+    #[test]
+    fn guard_path_normalizes_dot_backslash_semicolon() {
+        for evil in [
+            "/assets/../api/users",
+            "/assets/%2e%2e/api/users",
+            "/api\\users",
+            "\\api\\users",
+            "/api;/users",
+            "/;jsessionid=x/api/users",
+            "/api/%2e%2e/api/users",
+            "//api//users",
+        ] {
+            assert!(
+                is_api_path(evil),
+                "{evil} -> {}",
+                normalized_guard_path(evil)
+            );
+        }
+        assert!(!is_api_path("/apiary/index.html"));
+        assert!(!is_api_path("/assets/../index.html"));
+        assert_eq!(normalized_guard_path("/a/b/../c"), "/a/c");
+        assert_eq!(normalized_guard_path("/../../api"), "/api");
+    }
+
+    #[test]
+    fn brotli_finish_error_is_reported() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct FlakyWriter {
+            fail: std::sync::Arc<AtomicBool>,
+            sink: Vec<u8>,
+        }
+        impl Write for FlakyWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "disk gone at finish",
+                    ));
+                }
+                self.sink.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "disk gone at finish",
+                    ));
+                }
+                Ok(())
+            }
+        }
+        let fail = std::sync::Arc::new(AtomicBool::new(false));
+        let mut enc = Encoder::with_writer(
+            Encoding::Brotli,
+            FlakyWriter {
+                fail: fail.clone(),
+                sink: Vec::new(),
+            },
+        );
+        enc.encode_chunk(b"hello brotli finish").unwrap();
+        fail.store(true, Ordering::SeqCst);
+        assert!(enc.finish().is_err(), "finish error must surface");
     }
 }

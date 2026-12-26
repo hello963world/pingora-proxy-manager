@@ -51,6 +51,18 @@ export interface ProxyHost {
 	compression_enabled?: boolean;
 	/** Inject immutable/no-cache headers when upstream sends none; absent = on. */
 	cache_headers_enabled?: boolean;
+	/** One-click SSL intent while issuance is in flight; the cert
+	    attaches only after successful issuance. Server-managed. */
+	pending_certificate_id?: number | null;
+	pending_ssl_forced?: boolean | null;
+	/** Terminal one-click SSL failure recorded on the host. */
+	pending_ssl_error?: string | null;
+	/** Strict scanner block (php/asp/cgi/wp probes -> 403); absent = off. */
+	exploit_block_strict?: boolean;
+	/** Per-host branding static files + HTML rewrite; absent = off. */
+	branding_enabled?: boolean;
+	branding_title_from?: string;
+	branding_title_to?: string;
 	access_list_id: number | null;
 	/** Load-balancer upstreams; empty/absent = legacy single
 	    forward_host/forward_port destination. */
@@ -283,4 +295,39 @@ export interface SettingsData {
 	request_log_retention_days?: number;
 	audit_log_retention_days?: number;
 	[key: string]: unknown;
+}
+
+/** POST /proxy-hosts/{id}/ssl response: the real issuance state.
+ * "active" = already-valid cert attached, nothing queued;
+ * "queued"/"already-queued" = issuance in flight, attached=false
+ * until it succeeds (poll certAcmeStatus). */
+export interface HostSslResult {
+	id: number;
+	certificate_id: number;
+	certificate_created: boolean;
+	attached: boolean;
+	ssl_forced: boolean;
+	pending_certificate_id: number | null;
+	pending_ssl_forced: boolean | null;
+	expires_at: string | null;
+	status: "active" | "queued" | "already-queued";
+	request: AcmeRequest | null;
+	detail: string;
+	pending_ssl_error?: string | null;
+	/** Valid cert attached but renewal not queued (e.g. no ACME email). */
+	renewal_warning?: string | null;
+}
+
+export interface AcmeRequest {
+	id: number;
+	certificate_id: number;
+	action: string;
+	status: "queued" | "processing" | "retry" | "done" | "failed";
+	detail: string;
+	attempts: number;
+}
+
+export interface CertAcmeStatus {
+	id: number;
+	request: AcmeRequest | null;
 }

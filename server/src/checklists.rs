@@ -17,7 +17,8 @@
 //! security checks page); `detail` strings are English technical.
 
 use crate::api::{
-    allow_private_upstreams, bad, err, prepare, require_admin, ApiResult, AppState, AuthUser,
+    allow_private_upstreams, bad, err, prepare, reconcile_pending_after_host_edit, require_admin,
+    ApiResult, AppState, AuthUser,
 };
 use crate::auth::now_unix;
 use crate::model::{Certificate, ProxyHost};
@@ -66,6 +67,8 @@ pub const CATEGORIES: &[Category] = &[
             "cf_rocket_loader",
             "perf_baseline_exists",
             "error_pages_on",
+            "compression_on",
+            "cache_headers_on",
         ],
     },
     Category {
@@ -178,11 +181,24 @@ fn fixable_in_principle(category: &str, item: &str) -> bool {
     matches!(
         (category, item),
         ("security", "ssl_forced" | "hsts" | "block_exploits")
-            | ("security", "cf_ssl_strict" | "cf_always_https" | "cf_min_tls")
-            | ("performance", "http2" | "error_pages_on" | "cf_cache_level")
+            | (
+                "security",
+                "cf_ssl_strict" | "cf_always_https" | "cf_min_tls"
+            )
+            | (
+                "performance",
+                "http2"
+                    | "error_pages_on"
+                    | "cf_cache_level"
+                    | "compression_on"
+                    | "cache_headers_on"
+            )
             | ("ssl", "auto_renew_on")
             | ("availability", "health_check_on" | "ddos_protection_on")
-            | ("cloudflare", "ssl_mode" | "cache_settings" | "always_online" | "http3")
+            | (
+                "cloudflare",
+                "ssl_mode" | "cache_settings" | "always_online" | "http3"
+            )
             | ("onboarding", "ssl_forced" | "hsts")
             | ("panel", "ddos_enabled")
     )
@@ -208,7 +224,12 @@ struct Item {
 }
 
 fn item(id: &'static str, status: &'static str, detail: String, fixable: bool) -> Item {
-    Item { id, status, detail, fixable }
+    Item {
+        id,
+        status,
+        detail,
+        fixable,
+    }
 }
 
 /// Cloudflare state for the domain's zone, fetched once per
@@ -292,10 +313,8 @@ async fn build_ctx(st: &AppState, cat: &Category, domain: Option<String>) -> Ctx
             .and_then(|id| certs.iter().find(|c| c.id == id).cloned())
             .or_else(|| certs.into_iter().find(|c| cert_covers(c, domain)));
     }
-    let needs_cf = matches!(
-        cat.id,
-        "security" | "performance" | "dns" | "cloudflare"
-    ) && domain.is_some();
+    let needs_cf =
+        matches!(cat.id, "security" | "performance" | "dns" | "cloudflare") && domain.is_some();
     let cf = if needs_cf {
         fetch_cf_ctx(st, domain.as_deref().unwrap_or_default()).await
     } else {
@@ -504,7 +523,10 @@ async fn cf_result(
     if let Some(b) = body {
         req = req.json(&b);
     }
-    let resp = req.send().await.map_err(|e| format!("request failed: {e}"))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
     let parsed: Value = resp
         .json()
         .await
@@ -529,7 +551,9 @@ async fn cf_find_zone(token: &str, domain: &str) -> Result<Option<(String, Strin
             None,
         )
         .await?;
-        let Some(zones) = result.as_array() else { break };
+        let Some(zones) = result.as_array() else {
+            break;
+        };
         let count = zones.len();
         for z in zones {
             let (Some(id), Some(name)) = (z["id"].as_str(), z["name"].as_str()) else {
@@ -537,7 +561,11 @@ async fn cf_find_zone(token: &str, domain: &str) -> Result<Option<(String, Strin
             };
             let name = name.to_ascii_lowercase();
             if domain == name || domain.ends_with(&format!(".{name}")) {
-                if best.as_ref().map(|(_, n)| name.len() > n.len()).unwrap_or(true) {
+                if best
+                    .as_ref()
+                    .map(|(_, n)| name.len() > n.len())
+                    .unwrap_or(true)
+                {
                     best = Some((id.to_string(), name));
                 }
             }
@@ -570,12 +598,7 @@ async fn cf_zone_settings(token: &str, zid: &str) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
-async fn cf_patch_setting(
-    token: &str,
-    zid: &str,
-    key: &str,
-    value: Value,
-) -> Result<(), String> {
+async fn cf_patch_setting(token: &str, zid: &str, key: &str, value: Value) -> Result<(), String> {
     let wire = crate::cloudflare::denormalize_setting(key, &value)
         .ok_or_else(|| format!("invalid value for Cloudflare setting {key}"))?;
     cf_result(
@@ -602,8 +625,7 @@ async fn fetch_cf_ctx(st: &AppState, domain: &str) -> CfCtx {
             ctx.zone_name = Some(zname);
             let tiered_path = format!("/zones/{zid}/cache/tiered_cache");
             let reserve_path = format!("/zones/{zid}/cache/cache_reserve");
-            let records_path =
-                format!("/zones/{zid}/dns_records?per_page=100&name={domain}");
+            let records_path = format!("/zones/{zid}/dns_records?per_page=100&name={domain}");
             let (settings, tiered, reserve, records) = tokio::join!(
                 cf_zone_settings(&token, &zid),
                 cf_result(&token, reqwest::Method::GET, &tiered_path, None),
@@ -615,16 +637,23 @@ async fn fetch_cf_ctx(st: &AppState, domain: &str) -> CfCtx {
                 Err(e) => ctx.error = Some(e),
             }
             ctx.tiered_cache = tiered.ok().and_then(|v| {
-                if v["value"].is_null() { None } else { Some(v["value"].clone()) }
+                if v["value"].is_null() {
+                    None
+                } else {
+                    Some(v["value"].clone())
+                }
             });
             ctx.cache_reserve = reserve.ok().and_then(|v| {
-                if v["value"].is_null() { None } else { Some(v["value"].clone()) }
+                if v["value"].is_null() {
+                    None
+                } else {
+                    Some(v["value"].clone())
+                }
             });
             if let Ok(records) = records {
                 if let Some(rec) = records.as_array().and_then(|a| {
-                    a.iter().find(|r| {
-                        matches!(r["type"].as_str(), Some("A" | "AAAA" | "CNAME"))
-                    })
+                    a.iter()
+                        .find(|r| matches!(r["type"].as_str(), Some("A" | "AAAA" | "CNAME")))
                 }) {
                     ctx.record_proxied = rec["proxied"].as_bool();
                 }
@@ -739,16 +768,36 @@ fn host_request_totals(st: &AppState, domain: &str) -> (i64, i64) {
 
 // ---------- per-category evaluation ----------
 
-fn eval_security(ctx: &Ctx) -> Vec<Item> {
+fn eval_security(st: &AppState, ctx: &Ctx) -> Vec<Item> {
     let h = ctx.host.as_ref();
     vec![
-        host_flag_item(
-            ctx,
-            "ssl_forced",
-            h.map(|h| h.ssl_forced).unwrap_or(false),
-            "HTTP requests are redirected to HTTPS (Force SSL on).",
-            "Force SSL is off; plain HTTP is served instead of redirecting to HTTPS.",
-        ),
+        match h {
+            Some(host) if host.ssl_forced => {
+                let domain = ctx.domain.as_deref().unwrap_or_default();
+                if crate::certs::usable_for(&st.store.data_dir, host.certificate_id, domain) {
+                    item(
+                        "ssl_forced",
+                        "pass",
+                        "HTTP requests are redirected to HTTPS (Force SSL on, certificate usable).".into(),
+                        false,
+                    )
+                } else {
+                    item(
+                        "ssl_forced",
+                        "fail",
+                        "Force SSL is on but the attached certificate is not usable for this domain; HTTP is not redirected onto broken TLS. Fix or re-issue the certificate.".into(),
+                        false,
+                    )
+                }
+            }
+            _ => host_flag_item(
+                ctx,
+                "ssl_forced",
+                false,
+                "HTTP requests are redirected to HTTPS (Force SSL on).",
+                "Force SSL is off; plain HTTP is served instead of redirecting to HTTPS.",
+            ),
+        },
         host_flag_item(
             ctx,
             "hsts",
@@ -787,34 +836,44 @@ fn eval_security(ctx: &Ctx) -> Vec<Item> {
                 "No certificate covers this domain; HTTPS cannot be served.".into(),
                 false,
             ),
-            Some(cert) => match cert_expiry(cert) {
-                Some(exp) if exp > ctx.now => item(
-                    "cert_valid",
-                    "pass",
-                    format!(
-                        "Certificate #{} ({}) is valid for {} more day(s).",
-                        cert.id,
-                        cert.provider,
-                        (exp - ctx.now) / 86400
+            Some(cert) => {
+                let domain = ctx.domain.clone().unwrap_or_default();
+                let readiness = crate::certs::readiness(
+                    &st.store.data_dir,
+                    cert.id,
+                    &[domain],
+                    crate::acme::RENEWAL_WINDOW_SECS,
+                );
+                match readiness {
+                    crate::certs::CertReadiness::Ready { expires_at }
+                    | crate::certs::CertReadiness::ValidDue { expires_at } => {
+                        let exp = expires_at
+                            .as_deref()
+                            .and_then(crate::acme::iso_to_unix)
+                            .unwrap_or(ctx.now);
+                        item(
+                            "cert_valid",
+                            "pass",
+                            format!(
+                                "Certificate #{} ({}) is usable for this domain, valid for {} more day(s).",
+                                cert.id,
+                                cert.provider,
+                                (exp - ctx.now) / 86400
+                            ),
+                            false,
+                        )
+                    }
+                    crate::certs::CertReadiness::NotValid => item(
+                        "cert_valid",
+                        "fail",
+                        format!(
+                            "Certificate #{} is not usable for this domain (missing/expired/broken files, chain, key or SAN); HTTPS cannot be served with it.",
+                            cert.id
+                        ),
+                        false,
                     ),
-                    false,
-                ),
-                Some(_) => item(
-                    "cert_valid",
-                    "fail",
-                    format!("Certificate #{} has expired.", cert.id),
-                    false,
-                ),
-                None => item(
-                    "cert_valid",
-                    "warn",
-                    format!(
-                        "Certificate #{} has no recorded expiry (not issued yet?).",
-                        cert.id
-                    ),
-                    false,
-                ),
-            },
+                }
+            }
         },
         cf_setting_item(
             ctx,
@@ -917,7 +976,8 @@ fn eval_performance(st: &AppState, ctx: &Ctx) -> Vec<Item> {
             item(
                 "perf_baseline_exists",
                 "warn",
-                "No performance test has been recorded for this domain; run one to set a baseline.".into(),
+                "No performance test has been recorded for this domain; run one to set a baseline."
+                    .into(),
                 false,
             )
         } else {
@@ -941,6 +1001,20 @@ fn eval_performance(st: &AppState, ctx: &Ctx) -> Vec<Item> {
             "Branded error pages are served for this host.",
             "Branded error pages are off; visitors get plain error responses.",
         ),
+        host_flag_item(
+            ctx,
+            "compression_on",
+            h.map(|h| h.compression_enabled).unwrap_or(false),
+            "Upstream responses are compressed (Brotli/gzip) for this host.",
+            "Upstream compression is off; responses pass through uncompressed.",
+        ),
+        host_flag_item(
+            ctx,
+            "cache_headers_on",
+            h.map(|h| h.cache_headers_enabled).unwrap_or(false),
+            "Cache headers are injected for hashed assets/HTML when the upstream sends none.",
+            "Cache-header injection is off; hashed assets and HTML keep upstream defaults.",
+        ),
     ]
 }
 
@@ -954,10 +1028,30 @@ fn eval_ssl(st: &AppState, ctx: &Ctx) -> Vec<Item> {
                 "No certificate covers this domain.".into(),
                 false,
             ),
-            item("cert_not_expiring_30d", "info", "No certificate to check.".into(), false),
-            item("auto_renew_on", "info", "No certificate to renew.".into(), false),
-            item("chain_complete", "info", "No certificate file to inspect.".into(), false),
-            item("key_strength", "info", "No certificate file to inspect.".into(), false),
+            item(
+                "cert_not_expiring_30d",
+                "info",
+                "No certificate to check.".into(),
+                false,
+            ),
+            item(
+                "auto_renew_on",
+                "info",
+                "No certificate to renew.".into(),
+                false,
+            ),
+            item(
+                "chain_complete",
+                "info",
+                "No certificate file to inspect.".into(),
+                false,
+            ),
+            item(
+                "key_strength",
+                "info",
+                "No certificate file to inspect.".into(),
+                false,
+            ),
             item(
                 "wildcard_coverage",
                 "info",
@@ -989,15 +1083,22 @@ fn eval_ssl(st: &AppState, ctx: &Ctx) -> Vec<Item> {
                     };
                     (Some(chain.len()), desc, ok, None)
                 }
-                _ => (None, String::new(), false, Some("certificate file is not a valid PEM chain".to_string())),
+                _ => (
+                    None,
+                    String::new(),
+                    false,
+                    Some("certificate file is not a valid PEM chain".to_string()),
+                ),
             }
         }
-        Err(e) => (None, String::new(), false, Some(format!("certificate file unreadable: {e}"))),
+        Err(e) => (
+            None,
+            String::new(),
+            false,
+            Some(format!("certificate file unreadable: {e}")),
+        ),
     };
-    let wildcard = cert
-        .domain_names
-        .iter()
-        .any(|d| d.starts_with("*."));
+    let wildcard = cert.domain_names.iter().any(|d| d.starts_with("*."));
     vec![
         item(
             "cert_present",
@@ -1143,7 +1244,8 @@ async fn eval_dns(st: &AppState, ctx: &Ctx) -> Vec<Item> {
         item(
             "points_to_this_server",
             "info",
-            "Domain is Cloudflare-proxied; public DNS shows Cloudflare addresses, not this server.".into(),
+            "Domain is Cloudflare-proxied; public DNS shows Cloudflare addresses, not this server."
+                .into(),
             false,
         )
     } else {
@@ -1327,9 +1429,7 @@ async fn eval_availability(st: &AppState, ctx: &Ctx) -> Vec<Item> {
                 .map(|u| (u.host.clone(), u.port))
                 .unwrap_or_else(|| (host.forward_host.clone(), host.forward_port));
             let allow_private = allow_private_upstreams(st);
-            if let Some(e) =
-                crate::validate::forward_target_error(&target_host, allow_private)
-            {
+            if let Some(e) = crate::validate::forward_target_error(&target_host, allow_private) {
                 item(
                     "upstream_reachable",
                     "warn",
@@ -1339,11 +1439,10 @@ async fn eval_availability(st: &AppState, ctx: &Ctx) -> Vec<Item> {
             } else {
                 let probe_host = target_host.clone();
                 let task = tokio::task::spawn_blocking(move || {
-                    let addrs: Vec<std::net::SocketAddr> =
-                        (probe_host.as_str(), target_port)
-                            .to_socket_addrs()
-                            .map(|a| a.collect())
-                            .unwrap_or_default();
+                    let addrs: Vec<std::net::SocketAddr> = (probe_host.as_str(), target_port)
+                        .to_socket_addrs()
+                        .map(|a| a.collect())
+                        .unwrap_or_default();
                     let mut last_err = "name does not resolve".to_string();
                     for addr in addrs {
                         // Re-check the resolved address at connect
@@ -1357,10 +1456,7 @@ async fn eval_availability(st: &AppState, ctx: &Ctx) -> Vec<Item> {
                             );
                             continue;
                         }
-                        match TcpStream::connect_timeout(
-                            &addr,
-                            Duration::from_secs(3),
-                        ) {
+                        match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
                             Ok(_) => return Ok(addr),
                             Err(e) => last_err = e.to_string(),
                         }
@@ -1516,10 +1612,8 @@ fn eval_cloudflare(ctx: &Ctx) -> Vec<Item> {
             false,
         )
     } else {
-        let tiered_on =
-            ctx.cf.tiered_cache.as_ref().and_then(|v| v.as_str()) == Some("on");
-        let reserve_on =
-            ctx.cf.cache_reserve.as_ref().and_then(|v| v.as_str()) == Some("on");
+        let tiered_on = ctx.cf.tiered_cache.as_ref().and_then(|v| v.as_str()) == Some("on");
+        let reserve_on = ctx.cf.cache_reserve.as_ref().and_then(|v| v.as_str()) == Some("on");
         if tiered_on {
             item(
                 "cache_settings",
@@ -1570,7 +1664,8 @@ fn eval_cloudflare(ctx: &Ctx) -> Vec<Item> {
             |v| v.as_bool() == Some(true),
             |v| {
                 if v.as_bool() == Some(true) {
-                    "Always Online is on; Cloudflare serves a cached copy if the origin is down.".into()
+                    "Always Online is on; Cloudflare serves a cached copy if the origin is down."
+                        .into()
                 } else {
                     "Always Online is off.".into()
                 }
@@ -1986,7 +2081,13 @@ fn eval_incident(st: &AppState, ctx: &Ctx) -> Vec<Item> {
         .store
         .request_logs_window_stats(ctx.now - 86400)
         .unwrap_or((0, 0));
-    let rate = |e: i64, t: i64| if t > 0 { e as f64 / t as f64 * 100.0 } else { 0.0 };
+    let rate = |e: i64, t: i64| {
+        if t > 0 {
+            e as f64 / t as f64 * 100.0
+        } else {
+            0.0
+        }
+    };
     let (r1, r24) = (rate(errors_1h, total_1h), rate(errors_24h, total_24h));
     let ddos = crate::ddos::status();
     let bans = ddos["active_bans"].as_array().map(|a| a.len()).unwrap_or(0);
@@ -2041,18 +2142,14 @@ fn eval_incident(st: &AppState, ctx: &Ctx) -> Vec<Item> {
             item(
                 "error_rate_spike",
                 "warn",
-                format!(
-                    "5xx rate is {r1:.1}% in the last hour ({errors_1h}/{total_1h})."
-                ),
+                format!("5xx rate is {r1:.1}% in the last hour ({errors_1h}/{total_1h})."),
                 false,
             )
         } else {
             item(
                 "error_rate_spike",
                 "pass",
-                format!(
-                    "5xx rate is {r1:.1}% in the last hour ({errors_1h}/{total_1h})."
-                ),
+                format!("5xx rate is {r1:.1}% in the last hour ({errors_1h}/{total_1h})."),
                 false,
             )
         },
@@ -2137,7 +2234,9 @@ fn eval_incident(st: &AppState, ctx: &Ctx) -> Vec<Item> {
             item(
                 "recent_failed_logins",
                 "info",
-                format!("{failed_logins} failed two-factor/step-up attempt(s) in the last 24 hours."),
+                format!(
+                    "{failed_logins} failed two-factor/step-up attempt(s) in the last 24 hours."
+                ),
                 false,
             )
         },
@@ -2148,10 +2247,7 @@ fn eval_incident(st: &AppState, ctx: &Ctx) -> Vec<Item> {
 
 type ApiErr = (StatusCode, Json<Value>);
 
-fn resolve_domain(
-    cat: &Category,
-    domain: Option<&str>,
-) -> Result<Option<String>, ApiErr> {
+fn resolve_domain(cat: &Category, domain: Option<&str>) -> Result<Option<String>, ApiErr> {
     if !cat.domain_scoped {
         return Ok(None);
     }
@@ -2175,7 +2271,7 @@ pub async fn evaluate(
     let work = async {
         let ctx = build_ctx(st, cat, domain.clone()).await;
         let items = match cat.id {
-            "security" => eval_security(&ctx),
+            "security" => eval_security(st, &ctx),
             "performance" => eval_performance(st, &ctx),
             "ssl" => eval_ssl(st, &ctx),
             "dns" => eval_dns(st, &ctx).await,
@@ -2217,32 +2313,36 @@ pub async fn evaluate(
 
 /// Set one boolean flag on the domain's proxy host through the same
 /// validated update path as the REST API.
-fn fix_host_flag(
-    st: &AppState,
-    ctx: &Ctx,
-    field: &str,
-    value: Value,
-) -> Result<String, String> {
+fn fix_host_flag(st: &AppState, ctx: &Ctx, field: &str, value: Value) -> Result<String, String> {
     let host = ctx
         .host
         .as_ref()
         .ok_or_else(|| "no proxy host serves this domain".to_string())?;
-    let existing = st
-        .store
-        .get(Kind::ProxyHosts, host.id)?
-        .ok_or_else(|| "proxy host no longer exists".to_string())?;
-    let mut doc = existing.clone();
-    doc[field] = value;
-    let prepared = prepare(
-        Kind::ProxyHosts,
-        doc,
-        Some(&existing),
-        allow_private_upstreams(st),
-    )?;
-    let enabled = prepared["enabled"].as_bool().unwrap_or(true);
-    st.store.update(Kind::ProxyHosts, host.id, &prepared, enabled)?;
-    st.store.write_snapshot()?;
-    Ok(format!("Set {field} on proxy host #{}.", host.id))
+    for _attempt in 0..4 {
+        let existing = st
+            .store
+            .get(Kind::ProxyHosts, host.id)?
+            .ok_or_else(|| "proxy host no longer exists".to_string())?;
+        let mut doc = existing.clone();
+        doc[field] = value.clone();
+        let mut prepared = prepare(
+            Kind::ProxyHosts,
+            doc,
+            Some(&existing),
+            allow_private_upstreams(st),
+        )?;
+        reconcile_pending_after_host_edit(st, &mut prepared);
+        let enabled = prepared["enabled"].as_bool().unwrap_or(true);
+        let _guard = st.store.lock_mutations();
+        if st
+            .store
+            .update_cas(Kind::ProxyHosts, host.id, &existing, &prepared, enabled)?
+        {
+            st.store.write_snapshot()?;
+            return Ok(format!("Set {field} on proxy host #{}.", host.id));
+        }
+    }
+    Err("proxy host changed concurrently; retry".to_string())
 }
 
 async fn fix_cf_setting(
@@ -2273,28 +2373,41 @@ async fn apply_one(
 ) -> Result<String, String> {
     match (category_id, item_id) {
         ("security" | "onboarding", "ssl_forced") => {
-            fix_host_flag(st, ctx, "ssl_forced", json!(true))
+            // Never force HTTPS onto a host with no certificate
+            // attached: that redirects visitors to a broken TLS
+            // endpoint. One-click SSL attaches first, then forces.
+            match ctx.host.as_ref() {
+                Some(host)
+                    if crate::certs::usable_for(
+                        &st.store.data_dir,
+                        host.certificate_id,
+                        ctx.domain.as_deref().unwrap_or_default(),
+                    ) =>
+                {
+                    fix_host_flag(st, ctx, "ssl_forced", json!(true))
+                }
+                _ => Err(
+                    "no usable certificate attached yet; request one-click SSL first; Force SSL applies after successful issuance"
+                        .to_string(),
+                ),
+            }
         }
-        ("security" | "onboarding", "hsts") => {
-            fix_host_flag(st, ctx, "hsts_enabled", json!(true))
-        }
-        ("security", "block_exploits") => {
-            fix_host_flag(st, ctx, "block_exploits", json!(true))
-        }
-        ("security", "cf_ssl_strict") => {
-            fix_cf_setting(st, ctx, "ssl", json!("strict")).await
-        }
+        ("security" | "onboarding", "hsts") => fix_host_flag(st, ctx, "hsts_enabled", json!(true)),
+        ("security", "block_exploits") => fix_host_flag(st, ctx, "block_exploits", json!(true)),
+        ("security", "cf_ssl_strict") => fix_cf_setting(st, ctx, "ssl", json!("strict")).await,
         ("security", "cf_always_https") => {
             fix_cf_setting(st, ctx, "always_use_https", json!(true)).await
         }
         ("security", "cf_min_tls") => {
             fix_cf_setting(st, ctx, "min_tls_version", json!("1.2")).await
         }
-        ("performance", "http2") => {
-            fix_host_flag(st, ctx, "http2_support", json!(true))
+        ("performance", "http2") => fix_host_flag(st, ctx, "http2_support", json!(true)),
+        ("performance", "error_pages_on") => fix_host_flag(st, ctx, "error_pages", json!(true)),
+        ("performance", "compression_on") => {
+            fix_host_flag(st, ctx, "compression_enabled", json!(true))
         }
-        ("performance", "error_pages_on") => {
-            fix_host_flag(st, ctx, "error_pages", json!(true))
+        ("performance", "cache_headers_on") => {
+            fix_host_flag(st, ctx, "cache_headers_enabled", json!(true))
         }
         ("performance", "cf_cache_level") => {
             fix_cf_setting(st, ctx, "cache_level", json!("aggressive")).await
@@ -2305,26 +2418,31 @@ async fn apply_one(
                 .as_ref()
                 .ok_or_else(|| "no certificate covers this domain".to_string())?;
             if cert.provider == "custom" {
-                return Err(
-                    "custom certificates cannot auto-renew".to_string()
-                );
+                return Err("custom certificates cannot auto-renew".to_string());
             }
-            let existing = st
-                .store
-                .get(Kind::Certificates, cert.id)?
-                .ok_or_else(|| "certificate no longer exists".to_string())?;
-            let mut doc = existing.clone();
-            doc["auto_renew"] = json!(true);
-            let prepared = prepare(
-                Kind::Certificates,
-                doc,
-                Some(&existing),
-                allow_private_upstreams(st),
-            )?;
-            st.store
-                .update(Kind::Certificates, cert.id, &prepared, true)?;
-            st.store.write_snapshot()?;
-            Ok(format!("Enabled auto-renew on certificate #{}.", cert.id))
+            for _attempt in 0..4 {
+                let existing = st
+                    .store
+                    .get(Kind::Certificates, cert.id)?
+                    .ok_or_else(|| "certificate no longer exists".to_string())?;
+                let mut doc = existing.clone();
+                doc["auto_renew"] = json!(true);
+                let prepared = prepare(
+                    Kind::Certificates,
+                    doc,
+                    Some(&existing),
+                    allow_private_upstreams(st),
+                )?;
+                let _guard = st.store.lock_mutations();
+                if st
+                    .store
+                    .update_cas(Kind::Certificates, cert.id, &existing, &prepared, true)?
+                {
+                    st.store.write_snapshot()?;
+                    return Ok(format!("Enabled auto-renew on certificate #{}.", cert.id));
+                }
+            }
+            Err("certificate changed concurrently; retry".to_string())
         }
         ("availability", "health_check_on") => {
             let host = ctx
@@ -2337,23 +2455,18 @@ async fn apply_one(
                         .to_string(),
                 );
             }
-            let mut hc = serde_json::to_value(&host.health_check)
-                .unwrap_or_else(|_| json!({}));
+            let mut hc = serde_json::to_value(&host.health_check).unwrap_or_else(|_| json!({}));
             hc["enabled"] = json!(true);
             fix_host_flag(st, ctx, "health_check", hc)
         }
         ("availability", "ddos_protection_on") => {
             fix_host_flag(st, ctx, "ddos_protection", json!(true))
         }
-        ("cloudflare", "ssl_mode") => {
-            fix_cf_setting(st, ctx, "ssl", json!("strict")).await
-        }
+        ("cloudflare", "ssl_mode") => fix_cf_setting(st, ctx, "ssl", json!("strict")).await,
         ("cloudflare", "always_online") => {
             fix_cf_setting(st, ctx, "always_online", json!(true)).await
         }
-        ("cloudflare", "http3") => {
-            fix_cf_setting(st, ctx, "http3", json!(true)).await
-        }
+        ("cloudflare", "http3") => fix_cf_setting(st, ctx, "http3", json!(true)).await,
         ("cloudflare", "cache_settings") => {
             let token = crate::cloudflare::stored_token(&st.store)
                 .ok_or_else(|| "Cloudflare is not connected".to_string())?;
@@ -2375,14 +2488,12 @@ async fn apply_one(
             ))
         }
         ("panel", "ddos_enabled") => {
-            let mut doc = st.store.settings_get()?;
-            if !doc.is_object() {
-                doc = json!({});
-            }
-            doc.as_object_mut()
-                .expect("settings doc checked as object")
-                .insert("ddos_enabled".to_string(), json!(true));
-            st.store.settings_put(&doc)?;
+            let doc = st.store.settings_mutate(|doc| {
+                doc.as_object_mut()
+                    .expect("settings doc is an object")
+                    .insert("ddos_enabled".to_string(), json!(true));
+                Ok(())
+            })?;
             crate::ddos::apply_settings(&doc);
             Ok("Enabled global DDoS rate limiting.".into())
         }
@@ -2427,10 +2538,7 @@ pub async fn apply(
 
 // ---------- HTTP handlers (admin-only) ----------
 
-pub async fn list_h(
-    State(_st): State<Arc<AppState>>,
-    auth: AuthUser,
-) -> ApiResult {
+pub async fn list_h(State(_st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
     require_admin(&auth)?;
     Ok(Json(categories_json()))
 }
@@ -2496,7 +2604,7 @@ mod tests {
         )
     }
 
-    /// Seed an admin, a proxy host for example.com (all hardening
+    /// Seed an admin, a proxy host for a.example.com (all hardening
     /// flags off) and a Let's Encrypt certificate with auto-renew
     /// off. Returns (admin_id, host_id, cert_id).
     fn seed(st: &AppState) -> (i64, i64, i64) {
@@ -2511,7 +2619,7 @@ mod tests {
         let cert_doc = prepare(
             Kind::Certificates,
             json!({
-                "domain_names": ["example.com"],
+                "domain_names": ["a.example.com"],
                 "provider": "letsencrypt",
                 "expires_at": "2099-01-01T00:00:00Z",
                 "auto_renew": false,
@@ -2520,12 +2628,28 @@ mod tests {
             true,
         )
         .unwrap();
-        let cert_id = st.store.insert(Kind::Certificates, &cert_doc, true).unwrap();
+        let cert_id = st
+            .store
+            .insert(Kind::Certificates, &cert_doc, true)
+            .unwrap();
         st.store.patch_id(Kind::Certificates, cert_id).unwrap();
+        // Real usable pair (fixture A covers a.example.com) so
+        // readiness-based checks see a valid certificate.
+        std::fs::create_dir_all(st.store.data_dir.join("certs")).unwrap();
+        std::fs::write(
+            st.store.data_dir.join(format!("certs/{cert_id}.crt")),
+            crate::fixtures::CERT_A,
+        )
+        .unwrap();
+        std::fs::write(
+            st.store.data_dir.join(format!("certs/{cert_id}.key")),
+            crate::fixtures::KEY_A,
+        )
+        .unwrap();
         let host_doc = prepare(
             Kind::ProxyHosts,
             json!({
-                "domain_names": ["example.com"],
+                "domain_names": ["a.example.com"],
                 "forward_scheme": "http",
                 "forward_host": "127.0.0.1",
                 "forward_port": 8080,
@@ -2552,8 +2676,7 @@ mod tests {
             .unwrap()
             .iter()
             .find(|i| i["id"] == id)
-            .unwrap_or_else(|| panic!("item {id} missing"))
-            ["status"]
+            .unwrap_or_else(|| panic!("item {id} missing"))["status"]
             .as_str()
             .unwrap()
             .to_string()
@@ -2565,8 +2688,7 @@ mod tests {
             .unwrap()
             .iter()
             .find(|i| i["id"] == id)
-            .unwrap_or_else(|| panic!("item {id} missing"))
-            ["fixable"]
+            .unwrap_or_else(|| panic!("item {id} missing"))["fixable"]
             .as_bool()
             .unwrap()
     }
@@ -2610,11 +2732,11 @@ mod tests {
         let (st, dir) = test_state("security");
         let (admin_id, host_id, _cert_id) = seed(&st);
 
-        let report = evaluate(&st, admin_id, "security", Some("example.com"))
+        let report = evaluate(&st, admin_id, "security", Some("a.example.com"))
             .await
             .unwrap();
         assert_eq!(report["category"], "security");
-        assert_eq!(report["domain"], "example.com");
+        assert_eq!(report["domain"], "a.example.com");
         assert_eq!(report["items"].as_array().unwrap().len(), 8);
         assert_eq!(status_of(&report, "ssl_forced"), "warn");
         assert!(fixable_of(&report, "ssl_forced"));
@@ -2635,7 +2757,7 @@ mod tests {
             &st,
             admin_id,
             "security",
-            Some("example.com"),
+            Some("a.example.com"),
             &["ssl_forced".to_string()],
         )
         .await
@@ -2645,7 +2767,7 @@ mod tests {
         assert_eq!(host["ssl_forced"], json!(true));
 
         // Re-evaluation now passes and is no longer fixable.
-        let report = evaluate(&st, admin_id, "security", Some("example.com"))
+        let report = evaluate(&st, admin_id, "security", Some("a.example.com"))
             .await
             .unwrap();
         assert_eq!(status_of(&report, "ssl_forced"), "pass");
@@ -2653,9 +2775,7 @@ mod tests {
 
         // Audit row written.
         let audit = st.store.audit_list(10).unwrap();
-        assert!(audit
-            .iter()
-            .any(|a| a["action"] == "checklist_apply"));
+        assert!(audit.iter().any(|a| a["action"] == "checklist_apply"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2667,7 +2787,7 @@ mod tests {
             &st,
             admin_id,
             "security",
-            Some("example.com"),
+            Some("a.example.com"),
             &[
                 "cert_valid".to_string(),
                 "nope".to_string(),
@@ -2695,7 +2815,7 @@ mod tests {
         let (st, dir) = test_state("ssl-panel");
         let (admin_id, _host_id, cert_id) = seed(&st);
 
-        let report = evaluate(&st, admin_id, "ssl", Some("example.com"))
+        let report = evaluate(&st, admin_id, "ssl", Some("a.example.com"))
             .await
             .unwrap();
         assert_eq!(status_of(&report, "cert_present"), "pass");
@@ -2706,17 +2826,13 @@ mod tests {
             &st,
             admin_id,
             "ssl",
-            Some("example.com"),
+            Some("a.example.com"),
             &["auto_renew_on".to_string()],
         )
         .await
         .unwrap();
         assert_eq!(applied["results"][0]["ok"], json!(true));
-        let cert = st
-            .store
-            .get(Kind::Certificates, cert_id)
-            .unwrap()
-            .unwrap();
+        let cert = st.store.get(Kind::Certificates, cert_id).unwrap().unwrap();
         assert_eq!(cert["auto_renew"], json!(true));
 
         // Panel: disable DDoS in settings, evaluate, fix.
@@ -2728,15 +2844,9 @@ mod tests {
         assert_eq!(status_of(&report, "ddos_enabled"), "warn");
         assert!(fixable_of(&report, "ddos_enabled"));
         assert_eq!(status_of(&report, "admin_2fa"), "fail");
-        let applied = apply(
-            &st,
-            admin_id,
-            "panel",
-            None,
-            &["ddos_enabled".to_string()],
-        )
-        .await
-        .unwrap();
+        let applied = apply(&st, admin_id, "panel", None, &["ddos_enabled".to_string()])
+            .await
+            .unwrap();
         assert_eq!(applied["results"][0]["ok"], json!(true));
         assert_eq!(
             st.store.settings_get().unwrap()["ddos_enabled"],
@@ -2766,7 +2876,7 @@ mod tests {
             );
         }
         // Onboarding sees the seeded host/cert.
-        let report = evaluate(&st, admin_id, "onboarding", Some("example.com"))
+        let report = evaluate(&st, admin_id, "onboarding", Some("a.example.com"))
             .await
             .unwrap();
         assert_eq!(status_of(&report, "host_exists"), "pass");

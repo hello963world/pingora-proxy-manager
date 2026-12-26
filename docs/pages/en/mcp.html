@@ -1,5 +1,5 @@
 <h1>MCP Server — Connecting Models to the Panel</h1>
-<p>The <code>ppm</code> binary has a built-in <a href="https://modelcontextprotocol.io">Model Context Protocol</a> server that exposes the panel's core capabilities — state, resources, and Cloudflare — as "tools" to MCP clients (language models and compatible tools). The server runs over <code>stdio</code>, connects to the same panel API, and uses the same CLI configuration — with no extra network port and no separate service.</p>
+<p>The <code>ppm</code> binary has a built-in <a href="https://modelcontextprotocol.io">Model Context Protocol</a> server that exposes the panel's capabilities — state, resources, Cloudflare, and operations — as "tools" to MCP clients (language models and compatible tools). The server runs over <code>stdio</code>, connects to the same panel API, and uses the same CLI configuration — with no extra network port and no separate service.</p>
 
 <h2>Running It</h2>
 <pre><code>ppm mcp</code></pre>
@@ -30,7 +30,7 @@
 <table>
 <thead><tr><th>Item</th><th>Server Behavior</th></tr></thead>
 <tbody>
-<tr><td>Protocol version</td><td>The <code>initialize</code> response reports the value <code>2024-11-05</code>; server info: <code>{"name": "ppm", "version": "0.1.0"}</code> and the <code>tools</code> capability</td></tr>
+<tr><td>Protocol version</td><td>The <code>initialize</code> response reports the value <code>2024-11-05</code>; server info: <code>{"name": "ppm", "version": "0.1.1"}</code> and the <code>tools</code> capability</td></tr>
 <tr><td><code>initialize</code></td><td>The response includes <code>protocolVersion</code>, <code>capabilities</code>, and <code>serverInfo</code></td></tr>
 <tr><td><code>notifications/*</code></td><td>Notifications (including <code>notifications/initialized</code>) are processed without a response</td></tr>
 <tr><td><code>ping</code></td><td>An empty <code>{}</code> response</td></tr>
@@ -50,7 +50,7 @@
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ppm_proxy_hosts_create","arguments":{"data":{"domain_names":["shop.example.com"],"forward_scheme":"http","forward_host":"127.0.0.1","forward_port":8080}}}}</code></pre>
 
-<h2>Complete Tool List — 72 Tools</h2>
+<h2>Complete Tool List — 94 Tools</h2>
 <p>This list is taken from the live <code>tools/list</code> output of this same version.</p>
 
 <h3>Core, System, and Account</h3>
@@ -80,6 +80,7 @@
 <tr><td><code>ppm_proxy_hosts_update</code></td><td>Updates a proxy host; merges <code>data</code> onto the stored document and saves it in full</td></tr>
 <tr><td><code>ppm_proxy_hosts_delete</code></td><td>Deletes a proxy host</td></tr>
 <tr><td><code>ppm_proxy_hosts_toggle</code></td><td>Toggles a proxy host between enabled and disabled</td></tr>
+<tr><td><code>ppm_proxy_hosts_ssl</code></td><td>One-click SSL: queues Let's Encrypt issuance; the certificate attaches with Force SSL only after successful issuance (already-valid attaches immediately, no renewal queued)</td></tr>
 </tbody>
 </table>
 
@@ -192,9 +193,36 @@
 <tr><td><code>ppm_cloudflare_purge</code></td><td>Purges the zone cache: everything, or a specific list of URLs</td></tr>
 <tr><td><code>ppm_cloudflare_cache_get</code></td><td>The zone's Tiered Cache and Cache Reserve settings (the values are null when the plan does not include the feature)</td></tr>
 <tr><td><code>ppm_cloudflare_cache_set</code></td><td>Changes the zone's Tiered Cache and/or Cache Reserve and returns the final cache settings</td></tr>
+<tr><td><code>ppm_cloudflare_origin_certs_list</code></td><td>Lists Cloudflare Origin CA certificates for a zone (valid only behind the Cloudflare proxy)</td></tr>
+<tr><td><code>ppm_cloudflare_origin_certs_create</code></td><td>Creates a Cloudflare Origin CA certificate; with <code>install=true</code> it is stored as a panel custom certificate, otherwise the certificate and private key are returned once and must be saved immediately</td></tr>
+<tr><td><code>ppm_cloudflare_origin_certs_revoke</code></td><td>Revokes a Cloudflare Origin CA certificate by ID</td></tr>
 </tbody>
 </table>
-<div class="callout"><p>Delete and modify tools run without interactive confirmation, and all 72 tools are available with any valid token. If you connect the MCP server to a model, create a separate user with a separate token for it and do not put the main admin token in the client config.</p></div>
+<h3>Operations, Security, and Account</h3>
+<table>
+<thead><tr><th>Tool</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>ppm_ddos_status</code></td><td>DDoS protection status: settings, active bans, recent events, and hourly counters</td></tr>
+<tr><td><code>ppm_ddos_unban</code></td><td>Lifts a DDoS ban for one IP address</td></tr>
+<tr><td><code>ppm_geoip_status</code></td><td>GeoIP country database status (loaded, source, updated_at)</td></tr>
+<tr><td><code>ppm_geoip_update</code></td><td>Downloads the latest GeoIP country database and returns its status</td></tr>
+<tr><td><code>ppm_checklists_list</code></td><td>Lists checklist categories with domain scope and item counts</td></tr>
+<tr><td><code>ppm_checklists_evaluate</code></td><td>Evaluates one checklist category against live state; domain is required for domain-scoped categories</td></tr>
+<tr><td><code>ppm_checklists_apply</code></td><td>Applies fixable checklist items by ID; evaluate first to see which items are fixable</td></tr>
+<tr><td><code>ppm_perf_test</code></td><td>Runs a performance test against a proxy host or an SSRF-guarded URL</td></tr>
+<tr><td><code>ppm_perf_runs</code></td><td>Lists past performance test runs, newest first</td></tr>
+<tr><td><code>ppm_security_checks</code></td><td>Runs the panel's live security checks with status, detail, and remediation</td></tr>
+<tr><td><code>ppm_bot_status</code></td><td>Bot-protection status, databases, allowlists, and 24-hour counters</td></tr>
+<tr><td><code>ppm_bot_update</code></td><td>Refreshes the ASN database and good-bot IP ranges, then returns bot status</td></tr>
+<tr><td><code>ppm_cache_clear</code></td><td>Clears the panel's in-memory caches</td></tr>
+<tr><td><code>ppm_ai_providers</code></td><td>Lists AI assistant providers; API keys are never returned</td></tr>
+<tr><td><code>ppm_ai_conversations</code></td><td>Lists AI assistant conversations without message bodies</td></tr>
+<tr><td><code>ppm_profile_update</code></td><td>Updates the current account's name and/or email</td></tr>
+<tr><td><code>ppm_profile_2fa_status</code></td><td>Two-factor and step-up status of the current account</td></tr>
+<tr><td><code>ppm_setup</code></td><td>Creates the first admin on a fresh panel; refused once any user exists</td></tr>
+</tbody>
+</table>
+<div class="callout"><p>Delete and modify tools run without interactive confirmation, and all 94 tools are available with any valid token. If you connect the MCP server to a model, create a separate user with a separate token for it and do not put the main admin token in the client config.</p></div>
 
 <h2>Step-Up and Coverage Gaps</h2>
-<p>Tools that perform sensitive operations obey the same server-side OTP step-up gate as the panel: when the account has two-factor authentication and is not stepped up, the tool returns an error instructing the operator to run <code dir="ltr">ppm step-up</code> in a terminal first. Coverage note: the 72 tools cover core state, resources, and Cloudflare; DDoS, GeoDNS, checklists, performance tests, Origin CA, and load-balancer/geo editing are not MCP tools yet — use the panel, the assistant, or the REST API for those.</p>
+<p>Tools that perform sensitive operations obey the same server-side OTP step-up gate as the panel: when the account has two-factor authentication and is not stepped up, the tool returns an error instructing the operator to run <code dir="ltr">ppm step-up</code> in a terminal first. Coverage note: the 94 tools cover core state, resources, Cloudflare (including Origin CA), DDoS, GeoIP, checklists, performance tests, security and bot operations, cache clearing, AI provider/conversation metadata, profile status, and first-admin setup. Load-balancer and geo-rule fields are edited through the proxy-host create/update tools. Operations outside this registry remain available in the panel, the assistant, or the REST API.</p>

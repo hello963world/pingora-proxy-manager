@@ -1,6 +1,6 @@
-import type { Dict } from "./fa";
+import type { PartialDict } from "./fa";
 
-export const es: Dict = {
+export const es: PartialDict = {
 	appName: "Pingora Proxy Manager",
 	dashboard: "Panel",
 	proxyHosts: "Hosts proxy",
@@ -18,7 +18,6 @@ export const es: Dict = {
 	setup: "Configuración inicial",
 	setupPreamble: "Crear el primer usuario administrador",
 	name: "Nombre",
-	nickname: "Apodo",
 	email: "Correo electrónico",
 	password: "Contraseña",
 	newPassword: "Nueva contraseña (vacío = sin cambios)",
@@ -80,7 +79,6 @@ export const es: Dict = {
 	udp: "UDP",
 	provider: "Proveedor",
 	expires: "Caduca",
-	niceName: "Nombre descriptivo",
 	letsencrypt: "Let's Encrypt",
 	customCert: "Certificado personalizado",
 	certPem: "Certificado (PEM)",

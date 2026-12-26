@@ -5,17 +5,31 @@
 #
 # Optional: PPM_ACME_EMAIL=you@example.com (Let's Encrypt account email),
 #           PPM_INSTALL_DIR=/opt/pingora-proxy-manager (clone target).
-# Flags:    --dry-run  print every command instead of running it.
+# Flags:    --dry-run     print every command instead of running it.
+#           --from-source accepted for compatibility (source build is
+#                         the only installer path; see below).
 #
 # What it does: checks Docker, clones the repository (unless run inside a
-# checkout), builds the web panel, builds the image, starts the container
-# with a named data volume, and waits for the panel to answer.
+# checkout), builds the web panel, builds the image
+# pingora-proxy-manager:0.1.1 from this checkout, starts it via
+# docker-compose.yml (which references that exact tag with
+# pull_policy: never and has no build: section), and waits for the
+# panel to answer. Re-running after `git pull` is the upgrade path:
+# the image is rebuilt and the container recreated on the same
+# ppm-data volume. (Prebuilt release tarballs in releases/ are
+# still 0.1.0 and are NOT used by this installer.)
 set -eu
 
 REPO_URL="https://github.com/hello963world/pingora-proxy-manager.git"
 INSTALL_DIR="${PPM_INSTALL_DIR:-pingora-proxy-manager}"
 DRY_RUN="${PPM_DRY_RUN:-0}"
-[ "${1:-}" = "--dry-run" ] && DRY_RUN=1
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run) DRY_RUN=1 ;;
+        --from-source) ;; # the only path; accepted for compatibility
+        *) printf 'error: unknown flag: %s\n' "$arg" >&2; exit 1 ;;
+    esac
+done
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -73,9 +87,11 @@ else
 fi
 
 # --- build and start -------------------------------------------------------
-say "Building the image and starting Pingora Proxy Manager"
+say "Building image pingora-proxy-manager:0.1.1 from source"
+run docker build -t pingora-proxy-manager:0.1.1 .
+say "Starting Pingora Proxy Manager"
 # shellcheck disable=SC2086
-run $COMPOSE up -d --build
+run $COMPOSE up -d
 
 # --- wait for the panel ----------------------------------------------------
 if [ "$DRY_RUN" != "1" ]; then

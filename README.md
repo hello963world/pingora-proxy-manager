@@ -72,18 +72,18 @@ Cloudflare control and an AI assistant — in one self-hosted panel:
 
 | Area | What you get |
 |---|---|
-| **Proxy** | Proxy, redirection and 404 hosts; TCP streams; per-path locations; WebSocket; Force SSL and HSTS per host; common-exploit blocking; branded error pages for 19 status codes (English/Persian, suppressed behind the Cloudflare CDN where Cloudflare serves its own) |
+| **Proxy** | Proxy, redirection and 404 hosts; TCP streams; per-path locations; WebSocket; Force SSL and HSTS per host; common-exploit blocking plus an opt-in strict scanner block (*.php*/*.asp*/*.cgi*/wp-* → 403); per-host Brotli/gzip upstream compression and cache headers; optional per-host branding (static files + HTML title/icon rewriting); branded error pages for 19 status codes (English/Persian, suppressed behind the Cloudflare CDN where Cloudflare serves its own) |
 | **Load balancing** | Multiple weighted upstreams per host — round-robin, weighted, least-connections, IP-hash — with passive failure marking, active health probes and failover |
 | **Geo routing** | Country → upstream rules per host, backed by a GeoIP database that downloads and refreshes itself; a GeoDNS page shows every rule and the database status |
-| **TLS** | Let's Encrypt via built-in ACME (HTTP-01, queued issuance, automatic renewal); custom certificate upload; Cloudflare Origin CA certificates issued and installed from the panel; per-SNI certificate store |
+| **TLS** | Let's Encrypt via built-in ACME (HTTP-01, queued issuance, automatic renewal) with one-click SSL per proxy host — the certificate attaches and Force SSL applies only after successful issuance, so a pending/failed issuance never takes the site down; custom certificate upload; Cloudflare Origin CA certificates issued and installed from the panel; per-SNI certificate store |
 | **Panel domain** | Give the panel its own domain and it provisions the proxy host, certificate and HTTPS redirect itself |
 | **Cloudflare** | DNS record management, zone settings (SSL mode, TLS, cache, speed), cache purge and cache settings, Origin CA — without opening the Cloudflare dashboard |
 | **DDoS & bot protection** | Per-IP and per-host rate limiting with burst allowance, connection caps, automatic bans and sound alerts, IP whitelist; optional datacenter-IP bot challenge (proof-of-work plus puzzle) with verified Google/Bing/Cloudflare bot allowlist |
-| **Checklists** | 10 guided checklists — security, performance, SSL, DNS health, availability, Cloudflare, new-domain onboarding, panel hygiene, backup, incident response — 64 items evaluated against live state, with one-click fixes |
-| **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; 60 tools that read live panel state and propose changes that apply only after you confirm in chat; navigates the panel on request, archives every conversation, prompt-injection defenses fence tool data as untrusted |
+| **Checklists** | 10 guided checklists — security, performance, SSL, DNS health, availability, Cloudflare, new-domain onboarding, panel hygiene, backup, incident response — 66 items evaluated against live state, with one-click fixes |
+| **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; 63 tools that read live panel state and propose changes that apply only after you confirm in chat; navigates the panel on request, archives every conversation, prompt-injection defenses fence tool data as untrusted |
 | **Operations** | Dashboard with live resource gauges and traffic chart; monitoring (host/container CPU, memory, disk, network) with 1-minute to 1-week ranges; request-log monitor with filters and retention; performance test page (latency percentiles, TTFB, history); audit log; notifications with sound |
 | **Security** | 30 live security checks with remediation; access lists (IP allow/deny + Basic Auth); TOTP two-factor authentication with recovery codes and OTP step-up for sensitive operations; AES-256-GCM encryption at rest with per-message HMAC integrity; CSP and security headers; SSRF guard on upstreams; optional secret panel path with decoy redirect; role-based users |
-| **Interfaces** | Web panel (English/Persian, light/dark), `ppm` CLI, MCP server with 93 tools, REST API |
+| **Interfaces** | Web panel (English/Persian, light/dark), `ppm` CLI, MCP server with 94 tools, REST API |
 
 <br>
 
@@ -105,7 +105,7 @@ Cloudflare control and an AI assistant — in one self-hosted panel:
 <img src="docs/assets/screenshots/checklists.png" alt="Pingora Proxy Manager checklists page — guided security, performance, SSL, DNS and onboarding checklists evaluated against live state with one-click fixes" width="920">
 
 <br>
-<sub>Checklists — 10 categories, 64 items, evaluated live with one-click fixes</sub>
+<sub>Checklists — 10 categories, 66 items, evaluated live with one-click fixes</sub>
 
 </div>
 
@@ -167,6 +167,8 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
+(The prebuilt tarballs are still the 0.1.0 release; the current source
+version is 0.1.1 — build from source until a 0.1.1 tarball is published.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -175,7 +177,8 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm install && npm run build && cd ..
-docker compose up -d --build
+docker build -t pingora-proxy-manager:0.1.1 .
+docker compose up -d
 ```
 
 <br>
@@ -197,12 +200,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.1.0 .
+docker build -t pingora-proxy-manager:0.1.1 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.1.0
+  pingora-proxy-manager:0.1.1
 ```
 
 ## CLI and MCP
@@ -219,6 +222,7 @@ ppm dashboard
 ppm proxy-hosts create --domain app.example.com \
   --scheme http --host 127.0.0.1 --port 3000 --ssl-forced --websocket
 ppm proxy-hosts list
+ppm proxy-hosts ssl 4                  # one-click Let's Encrypt (attaches after issuance)
 ppm cloudflare zones   # find the zone ID first
 ppm cloudflare dns list --zone <zone-id>
 ppm logs requests --status 5xx
@@ -226,8 +230,8 @@ ppm step-up                            # OTP confirmation for sensitive operatio
 ppm --json system                      # machine-readable output everywhere
 ```
 
-`ppm mcp` starts an MCP server over stdio with 93 tools — hosts,
-certificates, Cloudflare, logs, settings — so an MCP client can operate
+`ppm mcp` starts an MCP server over stdio with 94 tools — hosts,
+certificates, Cloudflare, logs, settings, checklists, performance and security operations — so an MCP client can operate
 the panel directly:
 
 ```json
@@ -241,6 +245,38 @@ the panel directly:
   }
 }
 ```
+
+## Per-host performance, strict blocking and branding
+
+Each proxy host carries `compression_enabled` and
+`cache_headers_enabled` (both default on): upstream responses are
+compressed with Brotli/gzip per `Accept-Encoding` (never
+`text/event-stream`, Range, HEAD, `no-transform` or already-encoded
+bodies; body digests are stripped), and cache headers are injected
+only when the upstream sent none — a one-year `immutable` policy
+only for filenames that really carry a content hash, `no-cache` for
+HTML, and never under `/api/` or on Cookie/Authorization/Set-Cookie
+responses. An upstream `Cache-Control` is never overridden.
+
+Two opt-in per-host switches default off:
+
+- `exploit_block_strict` — scanner probes (`*.php*`, `*.asp*`,
+  `*.cgi*`, `wp-*`, xmlrpc/phpMyAdmin/.env-style paths) get 403
+  before the upstream. Enable it only on hosts that do not run
+  PHP/WordPress applications.
+- `branding_enabled` — serves `/logo.svg`, `/favicon.ico`,
+  `/apple-touch-icon.png`, `/site.webmanifest` and `/nastaro/*`
+  from `<data>/branding/<host-id>/` (missing files fall through to
+  the upstream), and rewrites HTML outside API/JMAP/auth paths:
+  the configured `branding_title_from` → `branding_title_to` title,
+  favicon/apple-touch-icon/manifest links to `/nastaro/...`
+  (integrity dropped), and `/nastaro/branding.js` injected before
+  `</body>`. Rewriting is bounded (2 MiB) and fail-safe: oversized
+  or non-UTF-8 HTML streams through untouched.
+
+Force SSL is exactly `ssl_forced`: attaching a certificate alone
+never redirects HTTP, and `force_ssl: false` in one-click SSL
+applies immediately.
 
 ## Configuration
 

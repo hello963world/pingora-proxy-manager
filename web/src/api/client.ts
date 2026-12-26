@@ -516,13 +516,19 @@ export const api = {
 				body: JSON.stringify(domain ? { domain, items } : { items }),
 			}),
 		),
-	/** One-click SSL: find/create a Let's Encrypt cert for the host,
-	    attach it, force SSL and queue issuance (NPM-style). */
+	/** One-click SSL: find/create a Let's Encrypt cert for the host
+	    and queue issuance; it attaches (and Force SSL applies) only
+	    after successful issuance. An already-valid cert attaches
+	    immediately with status "active" and no renewal queued. */
 	requestHostSsl: (hostId: number, forceSsl = true) =>
-		request<{ certificate_id: number; status: string }>(`/proxy-hosts/${hostId}/ssl`, {
+		request<import("./types").HostSslResult>(`/proxy-hosts/${hostId}/ssl`, {
 			method: "POST",
 			body: JSON.stringify({ force_ssl: forceSsl }),
 		}),
+	/** Latest ACME issuance state for one certificate (poll target
+	    after requestHostSsl returns queued). */
+	certAcmeStatus: (certId: number) =>
+		request<import("./types").CertAcmeStatus>(`/certificates/${certId}/acme`),
 	geoipStatus: () => request<GeoIpStatus>("/geoip/status"),
 	geoipUpdate: () => request<GeoIpStatus>("/geoip/update", { method: "POST" }),
 	ddosStatus: () => request<DdosStatus>("/ddos/status"),

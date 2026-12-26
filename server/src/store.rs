@@ -8,7 +8,8 @@ use crate::model::Snapshot;
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::thread::ThreadId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -51,6 +52,61 @@ pub struct Store {
     conn: Mutex<Connection>,
     pub data_dir: PathBuf,
     crypto: Crypto,
+    /// Serializes compound read-modify-write mutations (host edit vs
+    /// one-click SSL vs ACME publish vs settings merge). Reentrant
+    /// per thread: helpers such as `write_snapshot` re-acquire it
+    /// while a caller already holds it. The SQLite connection mutex
+    /// alone only serializes single statements, which is exactly how
+    /// whole-document updates used to lose each other's changes.
+    mutation: (Mutex<MutationState>, Condvar),
+    /// Serializes snapshot file writes (unique tmp + rename below).
+    snapshot_lock: Mutex<()>,
+}
+
+#[derive(Default)]
+struct MutationState {
+    owner: Option<ThreadId>,
+    depth: usize,
+}
+
+/// RAII guard for `Store::lock_mutations`.
+pub struct MutationGuard<'a> {
+    store: &'a Store,
+}
+
+impl Drop for MutationGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &self.store.mutation;
+        let mut state = lock.lock().unwrap();
+        debug_assert_eq!(state.owner, Some(std::thread::current().id()));
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth == 0 {
+            state.owner = None;
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Unique tmp-file suffix for atomic writes: pid + a process-wide
+/// counter + wall-clock nanos, so concurrent writers never share a
+/// tmp path (a shared `snapshot.json.tmp` let two writers rename
+/// each other's half-written file).
+pub fn unique_tmp_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{n}-{nanos}", std::process::id())
+}
+
+/// fsync a directory so a rename inside it is durable.
+pub fn sync_dir(dir: &Path) {
+    if let Ok(f) = std::fs::File::open(dir) {
+        let _ = f.sync_all();
+    }
 }
 
 /// Settings-document keys for day-based log retention (the settings UI
@@ -264,7 +320,6 @@ impl UserRow {
     }
 }
 
-
 /// One configured AI provider (see ai.rs). `api_key` is server-side
 /// only: API responses expose just a masked form.
 #[derive(Debug, Clone)]
@@ -428,7 +483,6 @@ CREATE TABLE IF NOT EXISTS perf_runs (
     created_at INTEGER NOT NULL DEFAULT 0
 );
 ";
-
 
 // ---- Wave J at-rest encryption (see crypto.rs) ----
 
@@ -624,12 +678,8 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
                         }
                         None => {
                             crypto.decrypt(CTX_CF_TOKEN, &token)?;
-                            let tag = crypto
-                                .hmac(CTX_CF_TOKEN, &[&id_part(0), token.as_bytes()]);
-                            obj.insert(
-                                SETTINGS_CF_TOKEN_HMAC_KEY.to_string(),
-                                Value::String(tag),
-                            );
+                            let tag = crypto.hmac(CTX_CF_TOKEN, &[&id_part(0), token.as_bytes()]);
+                            obj.insert(SETTINGS_CF_TOKEN_HMAC_KEY.to_string(), Value::String(tag));
                         }
                     }
                 } else {
@@ -692,31 +742,20 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
                     )
                     .map_err(|e| e.to_string())?;
                 }
-                Some(secret) if Crypto::is_encrypted(&secret) => {
-                    match tag {
-                        Some(tag) => {
-                            decrypt_secret(
-                                crypto,
-                                CTX_TOTP_SECRET,
-                                id,
-                                &secret,
-                                Some(&tag),
-                            )?;
-                        }
-                        None => {
-                            crypto.decrypt(CTX_TOTP_SECRET, &secret)?;
-                            let tag = crypto.hmac(
-                                CTX_TOTP_SECRET,
-                                &[&id_part(id), secret.as_bytes()],
-                            );
-                            tx.execute(
-                                "UPDATE users SET totp_secret_hmac = ?1 WHERE id = ?2",
-                                params![tag, id],
-                            )
-                            .map_err(|e| e.to_string())?;
-                        }
+                Some(secret) if Crypto::is_encrypted(&secret) => match tag {
+                    Some(tag) => {
+                        decrypt_secret(crypto, CTX_TOTP_SECRET, id, &secret, Some(&tag))?;
                     }
-                }
+                    None => {
+                        crypto.decrypt(CTX_TOTP_SECRET, &secret)?;
+                        let tag = crypto.hmac(CTX_TOTP_SECRET, &[&id_part(id), secret.as_bytes()]);
+                        tx.execute(
+                            "UPDATE users SET totp_secret_hmac = ?1 WHERE id = ?2",
+                            params![tag, id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                },
                 Some(secret) => {
                     let (cipher, tag) = encrypt_secret(crypto, CTX_TOTP_SECRET, id, &secret)?;
                     tx.execute(
@@ -761,8 +800,7 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
                     }
                     None => {
                         crypto.decrypt(CTX_PROVIDER_KEY, &key)?;
-                        let tag =
-                            crypto.hmac(CTX_PROVIDER_KEY, &[&id_part(id), key.as_bytes()]);
+                        let tag = crypto.hmac(CTX_PROVIDER_KEY, &[&id_part(id), key.as_bytes()]);
                         tx.execute(
                             "UPDATE ai_providers SET api_key_hmac = ?1 WHERE id = ?2",
                             params![tag, id],
@@ -808,10 +846,8 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
                     continue;
                 }
                 if tag.is_none() && crypto.decrypt(CTX_CONVERSATION_TITLE, &title).is_ok() {
-                    let tag = crypto.hmac(
-                        CTX_CONVERSATION_TITLE,
-                        &[&id_part(id), title.as_bytes()],
-                    );
+                    let tag =
+                        crypto.hmac(CTX_CONVERSATION_TITLE, &[&id_part(id), title.as_bytes()]);
                     tx.execute(
                         "UPDATE ai_conversations SET title_hmac = ?1 WHERE id = ?2",
                         params![tag, id],
@@ -826,10 +862,7 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
                 // Titles encrypt even when empty so "is it migrated?"
                 // is never ambiguous.
                 let cipher = crypto.encrypt(CTX_CONVERSATION_TITLE, &title)?;
-                let tag = crypto.hmac(
-                    CTX_CONVERSATION_TITLE,
-                    &[&id_part(id), cipher.as_bytes()],
-                );
+                let tag = crypto.hmac(CTX_CONVERSATION_TITLE, &[&id_part(id), cipher.as_bytes()]);
                 tx.execute(
                     "UPDATE ai_conversations SET title = ?1, title_hmac = ?2 WHERE id = ?3",
                     params![cipher, tag, id],
@@ -842,7 +875,15 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
     // Messages: content + meta (meta carries pending-action args,
     // which can contain passwords and keys).
     {
-        type Row = (i64, i64, String, String, Option<String>, i64, Option<String>);
+        type Row = (
+            i64,
+            i64,
+            String,
+            String,
+            Option<String>,
+            i64,
+            Option<String>,
+        );
         let rows: Vec<Row> = {
             let mut stmt = tx
                 .prepare(
@@ -894,9 +935,7 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
                 }
                 // Tagged but partly plaintext cannot happen through the
                 // store; treat as tampering rather than laundering it.
-                log::warn!(
-                    "ai message {id}: tagged row holds plaintext; leaving row flagged"
-                );
+                log::warn!("ai message {id}: tagged row holds plaintext; leaving row flagged");
                 continue;
             }
             if content_enc && meta_enc {
@@ -923,9 +962,7 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
                     )
                     .map_err(|e| e.to_string())?;
                 } else {
-                    log::warn!(
-                        "ai message {id}: cannot decrypt at boot; leaving row flagged"
-                    );
+                    log::warn!("ai message {id}: cannot decrypt at boot; leaving row flagged");
                 }
                 continue;
             }
@@ -934,9 +971,7 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
             let plain_content = match crypto.decrypt_or_legacy(CTX_MESSAGE_CONTENT, &content) {
                 Ok(v) => v,
                 Err(_) => {
-                    log::warn!(
-                        "ai message {id}: cannot decrypt at boot; leaving row flagged"
-                    );
+                    log::warn!("ai message {id}: cannot decrypt at boot; leaving row flagged");
                     continue;
                 }
             };
@@ -978,16 +1013,12 @@ fn migrate_encryption(conn: &mut Connection, crypto: &Crypto) -> Result<(), Stri
     tx.commit().map_err(|e| e.to_string())
 }
 
-
 /// Decrypt the Cloudflare token from a raw settings document for
 /// readers that hold no Store handle (the data plane's error-page
 /// suppression reads SQLite read-only). Returns `Ok(None)` when no
 /// token is configured; any integrity/key problem is an error so the
 /// caller keeps its last known state instead of trusting garbage.
-pub fn decrypt_stored_cf_token(
-    data_dir: &Path,
-    doc: &Value,
-) -> Result<Option<String>, String> {
+pub fn decrypt_stored_cf_token(data_dir: &Path, doc: &Value) -> Result<Option<String>, String> {
     let Some(token) = doc
         .get(SETTINGS_CF_TOKEN_KEY)
         .and_then(|v| v.as_str())
@@ -999,16 +1030,8 @@ pub fn decrypt_stored_cf_token(
     let crypto = Crypto::load_existing(data_dir)?.ok_or_else(|| {
         "encryption key is missing but a Cloudflare token is stored encrypted".to_string()
     })?;
-    let tag = doc
-        .get(SETTINGS_CF_TOKEN_HMAC_KEY)
-        .and_then(|v| v.as_str());
-    Ok(Some(decrypt_secret(
-        &crypto,
-        CTX_CF_TOKEN,
-        0,
-        &token,
-        tag,
-    )?))
+    let tag = doc.get(SETTINGS_CF_TOKEN_HMAC_KEY).and_then(|v| v.as_str());
+    Ok(Some(decrypt_secret(&crypto, CTX_CF_TOKEN, 0, &token, tag)?))
 }
 
 /// Canonical email form: trimmed + lowercased. Applied on every
@@ -1022,8 +1045,8 @@ impl Store {
     pub fn open(data_dir: &Path) -> Result<Store, String> {
         std::fs::create_dir_all(data_dir.join("certs")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(data_dir.join("logs")).map_err(|e| e.to_string())?;
-        let mut conn = Connection::open(data_dir.join("database.sqlite"))
-            .map_err(|e| e.to_string())?;
+        let mut conn =
+            Connection::open(data_dir.join("database.sqlite")).map_err(|e| e.to_string())?;
         // WAL: readers (snapshot poller, CLI) never block the writer;
         // busy_timeout rides out brief external locks instead of
         // failing instantly; secure_delete zeroes freed pages so
@@ -1143,6 +1166,8 @@ impl Store {
             conn: Mutex::new(conn),
             data_dir: data_dir.to_path_buf(),
             crypto,
+            mutation: (Mutex::new(MutationState::default()), Condvar::new()),
+            snapshot_lock: Mutex::new(()),
         })
     }
 
@@ -1192,8 +1217,96 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    /// Hold across a compound read-modify-write so no other mutation
+    /// (host edit, one-click SSL, ACME publish, settings merge) can
+    /// interleave and be silently overwritten. Reentrant on the same
+    /// thread. Never hold across an `.await` or a network call.
+    pub fn lock_mutations(&self) -> MutationGuard<'_> {
+        let (lock, cvar) = &self.mutation;
+        let me = std::thread::current().id();
+        let mut state = lock.lock().unwrap();
+        loop {
+            match state.owner {
+                None => {
+                    state.owner = Some(me);
+                    state.depth = 1;
+                    break;
+                }
+                Some(owner) if owner == me => {
+                    state.depth += 1;
+                    break;
+                }
+                Some(_) => {
+                    state = cvar.wait(state).unwrap();
+                }
+            }
+        }
+        MutationGuard { store: self }
+    }
+
+    /// Insert and stamp the assigned id into the stored doc under one
+    /// connection-lock hold: no reader can observe the placeholder
+    /// id, and no concurrent update can be clobbered by `patch_id`.
+    pub fn insert_with_id(&self, kind: Kind, doc: &Value, enabled: bool) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            &format!(
+                "INSERT INTO {} (doc, enabled) VALUES (?1, ?2)",
+                kind.table()
+            ),
+            params![doc.to_string(), enabled as i64],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        let mut stored = doc.clone();
+        stored["id"] = Value::from(id);
+        conn.execute(
+            &format!("UPDATE {} SET doc = ?1 WHERE id = ?2", kind.table()),
+            params![stored.to_string(), id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
     pub fn update(&self, kind: Kind, id: i64, doc: &Value, enabled: bool) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                &format!(
+                    "UPDATE {} SET doc = ?1, enabled = ?2 WHERE id = ?3",
+                    kind.table()
+                ),
+                params![doc.to_string(), enabled as i64, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    /// Compare-and-swap update: writes only when the stored document
+    /// still equals `expected` (the value the caller read and based
+    /// its edit on). Returns false on a concurrent change, so the
+    /// caller can re-read and retry instead of losing that change.
+    pub fn update_cas(
+        &self,
+        kind: Kind,
+        id: i64,
+        expected: &Value,
+        doc: &Value,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                &format!("SELECT doc FROM {} WHERE id = ?1", kind.table()),
+                params![id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(raw) = raw else { return Ok(false) };
+        let current: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if &current != expected {
+            return Ok(false);
+        }
         let n = conn
             .execute(
                 &format!(
@@ -1229,24 +1342,37 @@ impl Store {
     }
 
     pub fn toggle(&self, kind: Kind, id: i64) -> Result<Option<bool>, String> {
-        let mut doc = match self.get(kind, id)? {
-            Some(d) => d,
-            None => return Ok(None),
-        };
+        // Read-modify-write under one connection-lock hold: two
+        // concurrent toggles flip twice, never read the same state.
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                &format!("SELECT doc FROM {} WHERE id = ?1", kind.table()),
+                params![id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(raw) = raw else { return Ok(None) };
+        let mut doc: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         let new_state = !doc["enabled"].as_bool().unwrap_or(true);
         doc["enabled"] = Value::from(new_state);
         doc["updated_at"] = Value::from(now_unix());
-        self.update(kind, id, &doc, new_state)?;
+        conn.execute(
+            &format!(
+                "UPDATE {} SET doc = ?1, enabled = ?2 WHERE id = ?3",
+                kind.table()
+            ),
+            params![doc.to_string(), new_state as i64, id],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(Some(new_state))
     }
 
     pub fn count(&self, kind: Kind) -> Result<i64, String> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            &format!("SELECT COUNT(*) FROM {}", kind.table()),
-            [],
-            |r| r.get(0),
-        )
+        conn.query_row(&format!("SELECT COUNT(*) FROM {}", kind.table()), [], |r| {
+            r.get(0)
+        })
         .map_err(|e| e.to_string())
     }
 
@@ -1496,9 +1622,11 @@ impl Store {
     pub fn toggle_user(&self, id: i64) -> Result<Option<bool>, String> {
         let conn = self.conn.lock().unwrap();
         let cur: Option<i64> = conn
-            .query_row("SELECT enabled FROM users WHERE id = ?1", params![id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT enabled FROM users WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
             .ok();
         match cur {
             None => Ok(None),
@@ -1518,12 +1646,7 @@ impl Store {
 
     /// Update the user's own name/email. Email uniqueness is enforced by
     /// the UNIQUE column constraint; the API maps that error to 409.
-    pub fn update_profile(
-        &self,
-        id: i64,
-        name: &str,
-        email: &str,
-    ) -> Result<bool, String> {
+    pub fn update_profile(&self, id: i64, name: &str, email: &str) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap();
         let n = conn
             .execute(
@@ -1607,7 +1730,7 @@ impl Store {
         match self.conn.lock() {
             Ok(conn) => {
                 if let Err(e) = conn.execute(
-                "INSERT INTO audit_log (user_id, action, resource, resource_id, created_at)
+                    "INSERT INTO audit_log (user_id, action, resource, resource_id, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![user_id, action, resource, resource_id, now_unix()],
                 ) {
@@ -1696,10 +1819,7 @@ impl Store {
 
     /// Batch-insert captured requests in one transaction. Called only
     /// by the reqlog writer task.
-    pub fn request_logs_insert(
-        &self,
-        rows: &[crate::reqlog::RequestLog],
-    ) -> Result<(), String> {
+    pub fn request_logs_insert(&self, rows: &[crate::reqlog::RequestLog]) -> Result<(), String> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -2019,12 +2139,14 @@ impl Store {
     /// (The API layer additionally strips the token itself.)
     pub fn settings_get(&self) -> Result<Value, String> {
         let conn = self.conn.lock().unwrap();
+        self.settings_get_locked(&conn)
+    }
+
+    fn settings_get_locked(&self, conn: &Connection) -> Result<Value, String> {
         let v: Option<String> = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'main'",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT value FROM settings WHERE key = 'main'", [], |r| {
+                r.get(0)
+            })
             .ok();
         let mut doc = match v {
             None => return Ok(serde_json::json!({})),
@@ -2038,17 +2160,9 @@ impl Store {
             if let Some(token) = obj.get(SETTINGS_CF_TOKEN_KEY).cloned() {
                 match token.as_str() {
                     Some(token) if !token.is_empty() => {
-                        let plain = decrypt_secret(
-                            &self.crypto,
-                            CTX_CF_TOKEN,
-                            0,
-                            token,
-                            tag.as_deref(),
-                        )?;
-                        obj.insert(
-                            SETTINGS_CF_TOKEN_KEY.to_string(),
-                            Value::String(plain),
-                        );
+                        let plain =
+                            decrypt_secret(&self.crypto, CTX_CF_TOKEN, 0, token, tag.as_deref())?;
+                        obj.insert(SETTINGS_CF_TOKEN_KEY.to_string(), Value::String(plain));
                     }
                     Some(_) => {
                         obj.remove(SETTINGS_CF_TOKEN_KEY);
@@ -2070,6 +2184,31 @@ impl Store {
     /// and preserving the encryption key-check across the
     /// get-modify-put cycle every caller uses.
     pub fn settings_put(&self, value: &Value) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        self.settings_put_locked(&conn, value)
+    }
+
+    /// Atomic settings read-modify-write: `f` edits the decrypted
+    /// document and the result is persisted, all under one
+    /// connection-lock hold, so concurrent merges (panel domain,
+    /// Cloudflare token, session revocation, assistant) cannot lose
+    /// each other's keys. `f` must only edit the document — calling
+    /// other Store methods inside it would deadlock.
+    pub fn settings_mutate<F>(&self, f: F) -> Result<Value, String>
+    where
+        F: FnOnce(&mut Value) -> Result<(), String>,
+    {
+        let conn = self.conn.lock().unwrap();
+        let mut doc = self.settings_get_locked(&conn)?;
+        if !doc.is_object() {
+            doc = serde_json::json!({});
+        }
+        f(&mut doc)?;
+        self.settings_put_locked(&conn, &doc)?;
+        self.settings_get_locked(&conn)
+    }
+
+    fn settings_put_locked(&self, conn: &Connection, value: &Value) -> Result<(), String> {
         let mut doc = value.clone();
         let obj = doc
             .as_object_mut()
@@ -2097,16 +2236,14 @@ impl Store {
                 return Err("settings cf_api_token must be a string".to_string());
             }
         }
-        let conn = self.conn.lock().unwrap();
-        let existing = raw_settings_doc(&conn);
+        let existing = raw_settings_doc(conn);
         if let Some(check) = existing
             .get(SETTINGS_KEY_CHECK_KEY)
             .and_then(|v| v.as_str())
         {
             if !self.crypto.verify_key_check(check) {
                 return Err(
-                    "encryption key does not match this database (key-check failed)"
-                        .to_string(),
+                    "encryption key does not match this database (key-check failed)".to_string(),
                 );
             }
         }
@@ -2598,8 +2735,15 @@ impl Store {
     #[allow(clippy::type_complexity)]
     fn row_to_raw_ai_message(
         row: &rusqlite::Row,
-    ) -> rusqlite::Result<(i64, i64, String, String, Option<String>, i64, Option<String>)>
-    {
+    ) -> rusqlite::Result<(
+        i64,
+        i64,
+        String,
+        String,
+        Option<String>,
+        i64,
+        Option<String>,
+    )> {
         Ok((
             row.get(0)?,
             row.get(1)?,
@@ -2617,7 +2761,15 @@ impl Store {
     /// the model and tampered pending actions can never execute.
     fn decode_ai_message(
         &self,
-        raw: (i64, i64, String, String, Option<String>, i64, Option<String>),
+        raw: (
+            i64,
+            i64,
+            String,
+            String,
+            Option<String>,
+            i64,
+            Option<String>,
+        ),
     ) -> AiMessageRow {
         let (id, conversation_id, role, content_cipher, meta_cipher, created_at, tag) = raw;
         let verified = message_hmac_valid(
@@ -2634,14 +2786,11 @@ impl Store {
             let content = self.crypto.decrypt(CTX_MESSAGE_CONTENT, &content_cipher);
             let meta = match &meta_cipher {
                 None => Ok(None),
-                Some(m) => self
-                    .crypto
-                    .decrypt(CTX_MESSAGE_META, m)
-                    .and_then(|plain| {
-                        serde_json::from_str(&plain)
-                            .map(Some)
-                            .map_err(|e| format!("ai message meta is not valid JSON: {e}"))
-                    }),
+                Some(m) => self.crypto.decrypt(CTX_MESSAGE_META, m).and_then(|plain| {
+                    serde_json::from_str(&plain)
+                        .map(Some)
+                        .map_err(|e| format!("ai message meta is not valid JSON: {e}"))
+                }),
             };
             match (content, meta) {
                 (Ok(content), Ok(meta)) => Some((content, meta)),
@@ -2736,10 +2885,7 @@ impl Store {
     /// Messages carrying unresolved confirmation actions. Kept
     /// separate from history pagination so a pending action remains
     /// confirmable even when its message is outside the loaded page.
-    pub fn ai_messages_pending(
-        &self,
-        conversation_id: i64,
-    ) -> Result<Vec<AiMessageRow>, String> {
+    pub fn ai_messages_pending(&self, conversation_id: i64) -> Result<Vec<AiMessageRow>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
@@ -2786,12 +2932,11 @@ impl Store {
             params![id],
             Self::row_to_raw_ai_message,
         );
-        let (id, conversation_id, role, content_cipher, meta_cipher, created_at, tag) =
-            match raw {
-                Ok(raw) => raw,
-                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
-                Err(e) => return Err(e.to_string()),
-            };
+        let (id, conversation_id, role, content_cipher, meta_cipher, created_at, tag) = match raw {
+            Ok(raw) => raw,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
         // Never re-tag a row that does not verify: that would launder
         // tampering into trusted state.
         if !message_hmac_valid(
@@ -2912,6 +3057,64 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    /// Enqueue unless a request for this certificate is already in
+    /// flight — check and insert under one lock hold, so two
+    /// simultaneous one-click/renew/panel clicks create exactly one
+    /// issuance. Returns (request id, created).
+    pub fn acme_enqueue_unique(
+        &self,
+        certificate_id: i64,
+        action: &str,
+        detail: &str,
+    ) -> Result<(i64, bool), String> {
+        self.acme_enqueue_at_unique(certificate_id, action, detail, 0)
+    }
+
+    pub fn acme_enqueue_at_unique(
+        &self,
+        certificate_id: i64,
+        action: &str,
+        detail: &str,
+        next_attempt_at: i64,
+    ) -> Result<(i64, bool), String> {
+        let conn = self.conn.lock().unwrap();
+        let active: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM acme_requests
+                 WHERE certificate_id = ?1
+                   AND status IN ('queued', 'processing', 'retry')
+                 ORDER BY id LIMIT 1",
+                params![certificate_id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(id) = active {
+            return Ok((id, false));
+        }
+        let now = now_unix();
+        conn.execute(
+            "INSERT INTO acme_requests (certificate_id, action, status, detail, attempts, next_attempt_at, created_at, updated_at)
+             VALUES (?1, ?2, 'queued', ?3, 0, ?4, ?5, ?5)",
+            params![certificate_id, action, detail, next_attempt_at, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((conn.last_insert_rowid(), true))
+    }
+
+    /// Delete a still-queued request (compensation when the mutation
+    /// that queued it is rolled back). Processing/retry/done/failed
+    /// rows are never deleted here.
+    pub fn acme_delete_queued(&self, id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "DELETE FROM acme_requests WHERE id = ?1 AND status = 'queued'",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
     /// Claim the oldest due request: a fresh `queued` row whose scheduled
     /// time has arrived, or a `retry` row whose backoff has elapsed. The
     /// row is flipped to `processing` and its attempt counter incremented
@@ -2931,21 +3134,21 @@ impl Store {
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
-        conn.execute(
-            "UPDATE acme_requests
-             SET status = 'processing', attempts = attempts + 1, updated_at = ?2
-             WHERE id = ?1",
-            params![id, now],
-        )
-        .map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE acme_requests
+                 SET status = 'processing', attempts = attempts + 1, updated_at = ?2
+                 WHERE id = ?1 AND status IN ('queued', 'retry')",
+                params![id, now],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(None);
+        }
         self.acme_get_locked(&conn, id)
     }
 
-    fn acme_get_locked(
-        &self,
-        conn: &Connection,
-        id: i64,
-    ) -> Result<Option<AcmeRequest>, String> {
+    fn acme_get_locked(&self, conn: &Connection, id: i64) -> Result<Option<AcmeRequest>, String> {
         let r = conn.query_row(
             "SELECT id, certificate_id, action, status, detail, attempts, next_attempt_at, created_at, updated_at
              FROM acme_requests WHERE id = ?1",
@@ -2992,6 +3195,22 @@ impl Store {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Boot recovery: requests a previous process left in
+    /// `processing` become due retries (attempt count preserved).
+    pub fn acme_requeue_processing(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE acme_requests
+                 SET status = 'retry', next_attempt_at = ?1, updated_at = ?1,
+                     detail = 'interrupted by restart; requeued'
+                 WHERE status = 'processing'",
+                params![now_unix()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n)
     }
 
     /// True while any request for this certificate is still in flight
@@ -3058,6 +3277,9 @@ impl Store {
     }
 
     pub fn build_snapshot(&self) -> Snapshot {
+        // Consistent cut: no compound mutation may interleave with
+        // the per-kind reads below (reentrant when already held).
+        let _guard = self.lock_mutations();
         // The SSRF opt-in travels inside the snapshot so the data plane
         // (which only ever sees this document) enforces the same setting
         // as the API. Missing/invalid setting -> false (deny by default).
@@ -3069,6 +3291,17 @@ impl Store {
         // data plane can exempt exactly that host's loopback upstream
         // from the connect-time SSRF guard (panel domain feature).
         let panel_proxy_host_id = settings["panel_proxy_host_id"].as_i64();
+        // During a panel-domain change the previous managed host
+        // keeps serving until the new certificate is attached, so
+        // both ids get the loopback-upstream exemption.
+        let mut panel_proxy_host_ids: Vec<i64> = Vec::new();
+        for key in ["panel_proxy_host_id", "panel_previous_proxy_host_id"] {
+            if let Some(id) = settings[key].as_i64() {
+                if !panel_proxy_host_ids.contains(&id) {
+                    panel_proxy_host_ids.push(id);
+                }
+            }
+        }
         Snapshot {
             proxy_hosts: self.docs_as(Kind::ProxyHosts),
             redirection_hosts: self.docs_as(Kind::RedirectionHosts),
@@ -3077,20 +3310,35 @@ impl Store {
             access_lists: self.docs_as(Kind::AccessLists),
             allow_private_upstreams: allow_private,
             panel_proxy_host_id,
+            panel_proxy_host_ids,
         }
     }
 
-    /// Regenerate /data/snapshot.json atomically (tmp file + rename).
-    /// The document carries access-list bcrypt hashes, so it is written
-    /// with mode 600 (SECURITY-REVIEW #14).
+    /// Regenerate /data/snapshot.json atomically (unique tmp file in
+    /// the same directory + fsync + rename + directory fsync). The
+    /// document carries access-list bcrypt hashes, so it is written
+    /// with mode 600 (SECURITY-REVIEW #14). Serialized against other
+    /// snapshot writes and compound mutations, so the file always
+    /// holds one consistent, complete cut of the database.
     pub fn write_snapshot(&self) -> Result<(), String> {
+        let _mutation = self.lock_mutations();
+        let _snapshot = self.snapshot_lock.lock().unwrap();
         let snap = self.build_snapshot();
         let body = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
-        let tmp = self.data_dir.join("snapshot.json.tmp");
-        write_file_0600(&tmp, body.as_bytes())?;
-        std::fs::rename(&tmp, self.data_dir.join("snapshot.json"))
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        let tmp = self
+            .data_dir
+            .join(format!("snapshot.json.tmp-{}", unique_tmp_suffix()));
+        let result = (|| -> Result<(), String> {
+            write_file_0600(&tmp, body.as_bytes())?;
+            std::fs::rename(&tmp, self.data_dir.join("snapshot.json"))
+                .map_err(|e| e.to_string())?;
+            sync_dir(&self.data_dir);
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 }
 
@@ -3131,6 +3379,7 @@ pub fn write_file_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .open(path)
             .map_err(|e| e.to_string())?;
         f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
         drop(f);
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
@@ -3170,11 +3419,8 @@ mod tests {
     use super::*;
 
     fn temp_store(tag: &str) -> (Store, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "ppm-store-test-{}-{}",
-            tag,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ppm-store-test-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (Store::open(&dir).unwrap(), dir)
@@ -3353,6 +3599,14 @@ mod tests {
             conn: Mutex::new(conn),
             data_dir: std::env::temp_dir(),
             crypto: Crypto::from_master([7u8; 32]),
+            mutation: (
+                Mutex::new(MutationState {
+                    owner: None,
+                    depth: 0,
+                }),
+                Condvar::new(),
+            ),
+            snapshot_lock: Mutex::new(()),
         }
     }
 
@@ -3376,11 +3630,21 @@ mod tests {
         // Three samples in bucket [base, base+60), one in the next
         // 60s bucket (same 300s bucket), one in the next 300s bucket,
         // and one with no container memory limit (NULL pct).
-        store.system_sample_insert(&sample(base, 10.0, 100)).unwrap();
-        store.system_sample_insert(&sample(base + 10, 20.0, 200)).unwrap();
-        store.system_sample_insert(&sample(base + 20, 30.0, 300)).unwrap();
-        store.system_sample_insert(&sample(base + 70, 40.0, 400)).unwrap();
-        store.system_sample_insert(&sample(base + 310, 50.0, 500)).unwrap();
+        store
+            .system_sample_insert(&sample(base, 10.0, 100))
+            .unwrap();
+        store
+            .system_sample_insert(&sample(base + 10, 20.0, 200))
+            .unwrap();
+        store
+            .system_sample_insert(&sample(base + 20, 30.0, 300))
+            .unwrap();
+        store
+            .system_sample_insert(&sample(base + 70, 40.0, 400))
+            .unwrap();
+        store
+            .system_sample_insert(&sample(base + 310, 50.0, 500))
+            .unwrap();
         let mut no_limit = sample(base + 620, 60.0, 600);
         no_limit.cont_mem_pct = None;
         store.system_sample_insert(&no_limit).unwrap();
@@ -3586,7 +3850,9 @@ mod tests {
         let user_id = store
             .create_user("a@example.com", "A", "hash", &["admin".to_string()])
             .unwrap();
-        store.user_set_totp_pending(user_id, "JBSWY3DPEHPK3PXP").unwrap();
+        store
+            .user_set_totp_pending(user_id, "JBSWY3DPEHPK3PXP")
+            .unwrap();
         let provider_id = store
             .ai_provider_insert(
                 "Mock",
@@ -3631,14 +3897,18 @@ mod tests {
             assert!(raw.starts_with("enc:v1:"), "{label} not encrypted: {raw}");
             assert!(!raw.contains("secret"), "{label} leaks plaintext");
         }
-        let settings_raw = raw_column(&dir, "SELECT value FROM settings WHERE key='main'")
-            .unwrap();
+        let settings_raw = raw_column(&dir, "SELECT value FROM settings WHERE key='main'").unwrap();
         assert!(settings_raw.contains("enc:v1:"), "cf token not encrypted");
         assert!(!settings_raw.contains("cf-secret-token"));
 
         // Reads decrypt transparently.
         assert_eq!(
-            store.user_by_id(user_id).unwrap().unwrap().totp_secret.as_deref(),
+            store
+                .user_by_id(user_id)
+                .unwrap()
+                .unwrap()
+                .totp_secret
+                .as_deref(),
             Some("JBSWY3DPEHPK3PXP")
         );
         assert_eq!(
@@ -3682,19 +3952,35 @@ mod tests {
 
     #[test]
     fn legacy_plaintext_migration_is_idempotent() {
-        let dir = std::env::temp_dir().join(format!(
-            "ppm-store-test-enc-legacy-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ppm-store-test-enc-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // Build a pre-Wave-J database: schema + plaintext rows, no key.
         {
             let conn = Connection::open(dir.join("database.sqlite")).unwrap();
             conn.execute_batch(MIGRATION).unwrap();
-            ensure_column(&conn, "users", "totp_secret", "ALTER TABLE users ADD COLUMN totp_secret TEXT").unwrap();
-            ensure_column(&conn, "users", "totp_enabled", "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0").unwrap();
-            ensure_column(&conn, "users", "recovery_codes", "ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]'").unwrap();
+            ensure_column(
+                &conn,
+                "users",
+                "totp_secret",
+                "ALTER TABLE users ADD COLUMN totp_secret TEXT",
+            )
+            .unwrap();
+            ensure_column(
+                &conn,
+                "users",
+                "totp_enabled",
+                "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0",
+            )
+            .unwrap();
+            ensure_column(
+                &conn,
+                "users",
+                "recovery_codes",
+                "ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]'",
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO users (email, name, password_hash, roles, enabled, created_at, updated_at, totp_secret, totp_enabled) \
                  VALUES ('a@example.com', 'A', 'hash', '[\"admin\"]', 1, 1, 1, 'JBSWY3DPEHPK3PXP', 1)",
@@ -3727,7 +4013,12 @@ mod tests {
         }
         let store = Store::open(&dir).unwrap();
         assert_eq!(
-            store.user_by_email("a@example.com").unwrap().unwrap().totp_secret.as_deref(),
+            store
+                .user_by_email("a@example.com")
+                .unwrap()
+                .unwrap()
+                .totp_secret
+                .as_deref(),
             Some("JBSWY3DPEHPK3PXP")
         );
         assert_eq!(store.ai_providers_list().unwrap()[0].api_key, "sk-legacy");
@@ -3763,6 +4054,49 @@ mod tests {
         let err = Store::open(&dir).err().expect("missing key must fail");
         assert!(err.contains("missing"), "unexpected error: {err}");
         assert!(!dir.join("encryption.key").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_unique_enqueue_creates_one_issuance() {
+        let (store, dir) = temp_store("unique-enqueue");
+        let store = std::sync::Arc::new(store);
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                store
+                    .acme_enqueue_unique(42, "renew", "double click")
+                    .unwrap()
+            }));
+        }
+        let results: Vec<(i64, bool)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|(_, created)| *created).count(), 1);
+        assert!(results.iter().all(|(id, _)| *id == results[0].0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cas_rejects_stale_expected_and_keeps_concurrent_change() {
+        let (store, dir) = temp_store("cas");
+        let doc = serde_json::json!({"id": 0, "domain_names": ["a.example.com"], "enabled": true});
+        let id = store.insert_with_id(Kind::ProxyHosts, &doc, true).unwrap();
+        let read = store.get(Kind::ProxyHosts, id).unwrap().unwrap();
+        // Concurrent publish/one-click change lands first.
+        let mut concurrent = read.clone();
+        concurrent["pending_certificate_id"] = serde_json::json!(7);
+        assert!(store
+            .update_cas(Kind::ProxyHosts, id, &read, &concurrent, true)
+            .unwrap());
+        // A host edit based on the stale read must not overwrite it.
+        let mut stale_edit = read.clone();
+        stale_edit["forward_port"] = serde_json::json!(9999);
+        assert!(!store
+            .update_cas(Kind::ProxyHosts, id, &read, &stale_edit, true)
+            .unwrap());
+        let saved = store.get(Kind::ProxyHosts, id).unwrap().unwrap();
+        assert_eq!(saved["pending_certificate_id"], serde_json::json!(7));
+        assert!(saved.get("forward_port").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

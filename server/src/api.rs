@@ -4,9 +4,14 @@
 //! and never returned.
 
 use crate::auth::{
-    hash_password, issue_challenge, issue_token, now_unix, verify_challenge,
-    verify_dummy_password, verify_password, verify_token,
+    hash_password, issue_challenge, issue_token, now_unix, verify_challenge, verify_dummy_password,
+    verify_password, verify_token,
 };
+#[cfg(test)]
+pub(crate) use crate::certs::asn1_print_to_unix;
+#[allow(unused_imports)]
+pub use crate::certs::{civil_from_days, days_from_civil};
+pub(crate) use crate::certs::{inspect_certificate, iso_from_unix};
 use crate::model::*;
 use crate::store::{write_file_0600, Kind, Store};
 use crate::totp;
@@ -570,8 +575,7 @@ pub(crate) fn prepare(
                 validate::scheme(&loc.forward_scheme)?;
                 validate::forward_host(&loc.forward_host)?;
                 validate::port(loc.forward_port as u32)?;
-                if let Some(e) = validate::forward_target_error(&loc.forward_host, allow_private)
-                {
+                if let Some(e) = validate::forward_target_error(&loc.forward_host, allow_private) {
                     return Err(e);
                 }
             }
@@ -595,12 +599,10 @@ pub(crate) fn prepare(
                 .contains(&h.lb_algorithm.as_str())
             {
                 return Err(
-                    "lb_algorithm: must be round_robin/least_connections/weighted/ip_hash"
-                        .into(),
+                    "lb_algorithm: must be round_robin/least_connections/weighted/ip_hash".into(),
                 );
             }
-            h.health_check.interval_seconds =
-                h.health_check.interval_seconds.clamp(5, 600);
+            h.health_check.interval_seconds = h.health_check.interval_seconds.clamp(5, 600);
             if h.health_check.path.is_empty() {
                 h.health_check.path = "/".to_string();
             }
@@ -611,6 +613,36 @@ pub(crate) fn prepare(
                 && !(100..=599).contains(&h.health_check.expected_status)
             {
                 return Err("health_check.expected_status: must be 0 or 100-599".into());
+            }
+            // Pending one-click SSL intent is server-managed: keep
+            // the stored value, ignore whatever the client sent.
+            match existing {
+                Some(e) => {
+                    h.pending_certificate_id = e["pending_certificate_id"].as_i64();
+                    h.pending_ssl_forced = e["pending_ssl_forced"].as_bool();
+                    h.pending_ssl_error = e["pending_ssl_error"].as_str().map(str::to_string);
+                }
+                None => {
+                    h.pending_certificate_id = None;
+                    h.pending_ssl_forced = None;
+                    h.pending_ssl_error = None;
+                }
+            }
+            // Branding titles are plain text injected into <title>:
+            // bounded, no markup.
+            for (field, value) in [
+                ("branding_title_from", &h.branding_title_from),
+                ("branding_title_to", &h.branding_title_to),
+            ] {
+                if value.chars().count() > 200
+                    || value
+                        .chars()
+                        .any(|c| c == '<' || c == '>' || c.is_control())
+                {
+                    return Err(format!(
+                        "{field}: at most 200 chars of plain text (no markup)"
+                    ));
+                }
             }
             // Per-host DDoS rate override (Wave I): 0/absent = the
             // global per-host rate; clamp absurd values.
@@ -631,9 +663,7 @@ pub(crate) fn prepare(
                 for c in rule.countries.iter_mut() {
                     *c = c.trim().to_uppercase();
                     if c.len() != 2 || !c.chars().all(|ch| ch.is_ascii_alphabetic()) {
-                        return Err(
-                            "geo_rules: countries must be ISO alpha-2 codes".into()
-                        );
+                        return Err("geo_rules: countries must be ISO alpha-2 codes".into());
                     }
                 }
                 validate::forward_host(&rule.host)?;
@@ -691,7 +721,7 @@ pub(crate) fn prepare(
             // leaf's NotAfter, via the same inspection the validate
             // endpoint uses, instead of leaving it null until someone
             // runs validate. An unparseable PEM is ignored here —
-            // write_cert_files reports the precise error right after.
+            // the certificate write plan reports the precise error.
             if c.provider == "custom" {
                 if let Some(pem) = c.cert_pem.as_deref().filter(|p| !p.is_empty()) {
                     if let Ok(report) = inspect_certificate(pem, None) {
@@ -738,10 +768,7 @@ pub(crate) fn prepare(
                     match existing_hashes.get(&item.username) {
                         Some(h) => item.password = h.clone(),
                         None => {
-                            return Err(format!(
-                                "auth item {}: password required",
-                                item.username
-                            ))
+                            return Err(format!("auth item {}: password required", item.username))
                         }
                     }
                 } else if item.password.starts_with("$2") {
@@ -768,6 +795,55 @@ pub(crate) fn prepare(
     }
 }
 
+/// After a proxy-host edit: a pending one-click intent whose
+/// certificate no longer covers the (edited) domains is terminally
+/// cancelled with a visible error, instead of sitting "pending"
+/// until an issuance that can never attach completes. A pending
+/// certificate that vanished is cancelled the same way.
+pub(crate) fn reconcile_pending_after_host_edit(st: &AppState, doc: &mut Value) {
+    let Some(cert_id) = doc["pending_certificate_id"].as_i64() else {
+        return;
+    };
+    let domains: Vec<String> = doc["domain_names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| d.as_str().map(|d| d.to_ascii_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let covers = st
+        .store
+        .get(Kind::Certificates, cert_id)
+        .ok()
+        .flatten()
+        .is_some_and(|cert| {
+            let have: Vec<String> = cert["domain_names"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|d| d.as_str().map(|d| d.to_ascii_lowercase()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            !domains.is_empty() && domains.iter().all(|d| have.contains(d))
+        });
+    if covers {
+        return;
+    }
+    if let Some(obj) = doc.as_object_mut() {
+        obj.remove("pending_certificate_id");
+        obj.remove("pending_ssl_forced");
+        obj.insert(
+            "pending_ssl_error".to_string(),
+            json!("domains changed while SSL issuance was pending; request SSL again"),
+        );
+    }
+    if doc["certificate_id"].is_null() {
+        doc["ssl_forced"] = json!(false);
+    }
+}
+
 // ---------- generic CRUD handlers ----------
 
 /// The SSRF opt-in from settings (`allow_private_upstreams`, default
@@ -780,11 +856,7 @@ pub(crate) fn allow_private_upstreams(st: &AppState) -> bool {
         .unwrap_or(false)
 }
 
-async fn list_h(
-    State(st): State<Arc<AppState>>,
-    _auth: AuthUser,
-    kind: Kind,
-) -> ApiResult {
+async fn list_h(State(st): State<Arc<AppState>>, _auth: AuthUser, kind: Kind) -> ApiResult {
     let items = st.store.list(kind).map_err(|e| bad(&e))?;
     let items: Vec<Value> = items
         .into_iter()
@@ -813,30 +885,62 @@ async fn create_h(
 ) -> ApiResult {
     require_admin(&auth)?;
     let allow_private = allow_private_upstreams(&st);
-    let doc = prepare(kind, body.clone(), None, allow_private).map_err(|e| bad(&e))?;
+    let mut doc = prepare(kind, body.clone(), None, allow_private).map_err(|e| bad(&e))?;
+    // Validate certificate side effects (PEM pair / ACME contact)
+    // before anything is created.
+    let cert_plan = if kind == Kind::Certificates {
+        Some(
+            plan_certificate_write(&st, None, None, &doc, &body)
+                .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &e))?,
+        )
+    } else {
+        None
+    };
+    if kind == Kind::ProxyHosts {
+        reconcile_pending_after_host_edit(&st, &mut doc);
+    }
     let enabled = doc["enabled"].as_bool().unwrap_or(true);
-    let id = st.store.insert(kind, &doc, enabled).map_err(|e| bad(&e))?;
-    st.store.patch_id(kind, id).map_err(|e| bad(&e))?;
-    if kind == Kind::Certificates {
-        write_cert_files(&st, id, &body).map_err(|e| bad(&e))?;
-        // A fresh Let's Encrypt record has no files yet: queue
-        // issuance immediately instead of waiting for a manual
-        // renew click (the scheduler only renews issued certs).
-        if doc["provider"].as_str() == Some("letsencrypt") {
-            let _ = st.store.acme_enqueue(
-                id,
-                "renew",
-                "initial issuance requested from admin panel",
-            );
+    // Compound mutation under the mutation lock: insert + side
+    // effects + snapshot are one cut; a side-effect failure rolls
+    // the created record (and any files) back instead of leaving a
+    // half-created certificate behind.
+    let _guard = st.store.lock_mutations();
+    let id = st
+        .store
+        .insert_with_id(kind, &doc, enabled)
+        .map_err(|e| bad(&e))?;
+    let mut extra = json!({});
+    if let Some(plan) = &cert_plan {
+        match apply_certificate_write(&st, id, plan, "initial issuance requested from admin panel")
+        {
+            Ok(queued) => {
+                if let Some((req_id, created)) = queued {
+                    extra["acme_request_id"] = json!(req_id);
+                    extra["acme_queued"] = json!(created);
+                }
+                if let Some(warning) = &plan.renewal_warning {
+                    extra["renewal_warning"] = json!(warning);
+                }
+            }
+            Err(e) => {
+                let _ = st.store.delete(kind, id);
+                let _ = std::fs::remove_file(st.store.data_dir.join(format!("certs/{id}.crt")));
+                let _ = std::fs::remove_file(st.store.data_dir.join(format!("certs/{id}.key")));
+                let _ = st.store.write_snapshot();
+                return Err(bad(&e));
+            }
         }
     }
     st.store.write_snapshot().map_err(|e| bad(&e))?;
     st.store.audit(auth.id, "create", kind.name(), id);
     let saved = st.store.get(kind, id).map_err(|e| bad(&e))?;
-    Ok(Json(sanitize_for_output(
-        kind,
-        saved.unwrap_or(Value::Null),
-    )))
+    let mut out = sanitize_for_output(kind, saved.unwrap_or(Value::Null));
+    if let (Some(obj), Some(extra_obj)) = (out.as_object_mut(), extra.as_object()) {
+        for (k, v) in extra_obj {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(Json(out))
 }
 
 async fn update_h(
@@ -847,28 +951,85 @@ async fn update_h(
     Json(body): Json<Value>,
 ) -> ApiResult {
     require_admin(&auth)?;
-    let existing = st
-        .store
-        .get(kind, id)
-        .map_err(|e| bad(&e))?
-        .ok_or_else(not_found)?;
-    let mut body = body;
-    body["id"] = json!(id);
-    let allow_private = allow_private_upstreams(&st);
-    let doc = prepare(kind, body.clone(), Some(&existing), allow_private)
-        .map_err(|e| bad(&e))?;
-    let enabled = doc["enabled"].as_bool().unwrap_or(true);
-    st.store.update(kind, id, &doc, enabled).map_err(|e| bad(&e))?;
-    if kind == Kind::Certificates {
-        write_cert_files(&st, id, &body).map_err(|e| bad(&e))?;
+    // CAS loop: prepare (which may resolve DNS / hash passwords)
+    // runs outside the mutation lock; the write itself only lands
+    // when the stored document is still the one the edit was based
+    // on. A concurrent one-click/publish/toggle therefore triggers
+    // a re-read + re-prepare instead of being silently overwritten.
+    for _attempt in 0..4 {
+        let existing = st
+            .store
+            .get(kind, id)
+            .map_err(|e| bad(&e))?
+            .ok_or_else(not_found)?;
+        let mut body = body.clone();
+        body["id"] = json!(id);
+        let allow_private = allow_private_upstreams(&st);
+        let mut doc =
+            prepare(kind, body.clone(), Some(&existing), allow_private).map_err(|e| bad(&e))?;
+        if kind == Kind::ProxyHosts {
+            reconcile_pending_after_host_edit(&st, &mut doc);
+        }
+        let cert_plan = if kind == Kind::Certificates {
+            Some(
+                plan_certificate_write(&st, Some(id), Some(&existing), &doc, &body)
+                    .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &e))?,
+            )
+        } else {
+            None
+        };
+        let enabled = doc["enabled"].as_bool().unwrap_or(true);
+        let _guard = st.store.lock_mutations();
+        let swapped = st
+            .store
+            .update_cas(kind, id, &existing, &doc, enabled)
+            .map_err(|e| bad(&e))?;
+        if !swapped {
+            continue; // concurrent change: re-read and retry
+        }
+        let mut extra = json!({});
+        if let Some(plan) = &cert_plan {
+            match apply_certificate_write(
+                &st,
+                id,
+                plan,
+                "issuance requested from admin panel (certificate updated)",
+            ) {
+                Ok(queued) => {
+                    if let Some((req_id, created)) = queued {
+                        extra["acme_request_id"] = json!(req_id);
+                        extra["acme_queued"] = json!(created);
+                    }
+                    if let Some(warning) = &plan.renewal_warning {
+                        extra["renewal_warning"] = json!(warning);
+                    }
+                }
+                Err(e) => {
+                    // Roll the record back to the pre-edit document;
+                    // the file pair was already restored atomically
+                    // by write_cert_pair_atomic on its own failure.
+                    let old_enabled = existing["enabled"].as_bool().unwrap_or(true);
+                    let _ = st.store.update(kind, id, &existing, old_enabled);
+                    let _ = st.store.write_snapshot();
+                    return Err(bad(&e));
+                }
+            }
+        }
+        st.store.write_snapshot().map_err(|e| bad(&e))?;
+        st.store.audit(auth.id, "update", kind.name(), id);
+        let saved = st.store.get(kind, id).map_err(|e| bad(&e))?;
+        let mut out = sanitize_for_output(kind, saved.unwrap_or(Value::Null));
+        if let (Some(obj), Some(extra_obj)) = (out.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra_obj {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        return Ok(Json(out));
     }
-    st.store.write_snapshot().map_err(|e| bad(&e))?;
-    st.store.audit(auth.id, "update", kind.name(), id);
-    let saved = st.store.get(kind, id).map_err(|e| bad(&e))?;
-    Ok(Json(sanitize_for_output(
-        kind,
-        saved.unwrap_or(Value::Null),
-    )))
+    Err(err(
+        StatusCode::CONFLICT,
+        "resource changed concurrently; reload and retry",
+    ))
 }
 
 async fn delete_h(
@@ -878,6 +1039,9 @@ async fn delete_h(
     Path(id): Path<i64>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    // Reference checks + delete + files + snapshot under one lock:
+    // a host cannot attach the certificate between check and delete.
+    let _guard = st.store.lock_mutations();
     if kind == Kind::Certificates {
         // Guard (live find, 2026-12-11): a certificate was deleted from the
         // panel while a proxy host still referenced it; the host kept
@@ -889,13 +1053,24 @@ async fn delete_h(
                 .list(host_kind)
                 .map_err(|e| bad(&e))?
                 .iter()
-                .any(|h| h["certificate_id"].as_i64() == Some(id));
+                .any(|h| {
+                    h["certificate_id"].as_i64() == Some(id)
+                        || h["pending_certificate_id"].as_i64() == Some(id)
+                });
             if in_use {
                 return Err(err(
                     StatusCode::CONFLICT,
                     "certificate is in use by a host; detach it first",
                 ));
             }
+        }
+        // The panel-managed certificate is likewise in use.
+        let panel = crate::panel::read_panel_settings(&st.store);
+        if panel.certificate_id == Some(id) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "certificate is the panel-domain certificate; remove the panel domain first",
+            ));
         }
     }
     if kind == Kind::AccessLists {
@@ -939,6 +1114,7 @@ async fn toggle_h(
     if !kind.toggleable() {
         return Err(bad("this resource cannot be toggled"));
     }
+    let _guard = st.store.lock_mutations();
     match st.store.toggle(kind, id).map_err(|e| bad(&e))? {
         Some(enabled) => {
             st.store.write_snapshot().map_err(|e| bad(&e))?;
@@ -949,49 +1125,249 @@ async fn toggle_h(
     }
 }
 
-/// For provider=custom certificates: validate the PEM pair and write it to
-/// /data/certs/<id>.crt|.key (key mode 600). PEM bodies never enter the DB
-/// doc and are never logged.
-pub(crate) fn write_cert_files(st: &AppState, id: i64, body: &Value) -> Result<(), String> {
-    let provider = body["provider"].as_str().unwrap_or("");
-    if provider != "custom" {
-        return Ok(());
+/// Atomically publish a certificate/key pair: both files are first
+/// written to unique tmp names in the certs directory (key 0600,
+/// fsynced), the previous pair is moved aside as backup, then the
+/// new pair is renamed into place. Any failure restores the backup
+/// pair (or removes the half-published new one), so the data plane
+/// can never observe a new certificate with the old key (or the
+/// reverse) as the settled state.
+pub(crate) fn write_cert_pair_atomic(
+    data_dir: &std::path::Path,
+    id: i64,
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    let dir = data_dir.join("certs");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let suffix = crate::store::unique_tmp_suffix();
+    let crt = dir.join(format!("{id}.crt"));
+    let key = dir.join(format!("{id}.key"));
+    let tmp_crt = dir.join(format!("{id}.crt.tmp-{suffix}"));
+    let tmp_key = dir.join(format!("{id}.key.tmp-{suffix}"));
+    let bak_crt = dir.join(format!("{id}.crt.bak-{suffix}"));
+    let bak_key = dir.join(format!("{id}.key.bak-{suffix}"));
+    let write_crt = |path: &std::path::Path| -> Result<(), String> {
+        let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        f.write_all(cert_pem.as_bytes())
+            .map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+        }
+        Ok(())
+    };
+    let cleanup_tmp = |tmp_crt: &std::path::Path, tmp_key: &std::path::Path| {
+        let _ = std::fs::remove_file(tmp_crt);
+        let _ = std::fs::remove_file(tmp_key);
+    };
+    if let Err(e) = write_crt(&tmp_crt).and_then(|()| write_file_0600(&tmp_key, key_pem.as_bytes()))
+    {
+        cleanup_tmp(&tmp_crt, &tmp_key);
+        return Err(e);
     }
+    // Move the old pair aside (each may be absent on first publish).
+    let had_crt = crt.exists();
+    let had_key = key.exists();
+    let mut backed_up = false;
+    let publish = (|| -> Result<(), String> {
+        if had_crt {
+            std::fs::rename(&crt, &bak_crt).map_err(|e| e.to_string())?;
+        }
+        if had_key {
+            std::fs::rename(&key, &bak_key).map_err(|e| e.to_string())?;
+        }
+        backed_up = true;
+        std::fs::rename(&tmp_crt, &crt).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp_key, &key).map_err(|e| e.to_string())?;
+        crate::store::sync_dir(&dir);
+        Ok(())
+    })();
+    match publish {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&bak_crt);
+            let _ = std::fs::remove_file(&bak_key);
+            crate::store::sync_dir(&dir);
+            Ok(())
+        }
+        Err(e) => {
+            // Roll back to the previous pair exactly.
+            cleanup_tmp(&tmp_crt, &tmp_key);
+            let _ = std::fs::remove_file(&crt);
+            let _ = std::fs::remove_file(&key);
+            if backed_up || had_crt {
+                let _ = std::fs::rename(&bak_crt, &crt);
+            }
+            if backed_up || had_key {
+                let _ = std::fs::rename(&bak_key, &key);
+            }
+            crate::store::sync_dir(&dir);
+            Err(e)
+        }
+    }
+}
+
+/// Validate a custom PEM pair from a request body. `Ok(None)` = no
+/// PEMs supplied and existing files may be kept (update path);
+/// an error when PEMs are required but missing/invalid/mismatched.
+/// PEM bodies never enter the DB doc and are never logged.
+fn validate_custom_pem(
+    st: &AppState,
+    id: Option<i64>,
+    body: &Value,
+) -> Result<Option<(String, String)>, String> {
     let cert_pem = body["cert_pem"].as_str().unwrap_or("");
     let key_pem = body["key_pem"].as_str().unwrap_or("");
-    if cert_pem.is_empty() || key_pem.is_empty() {
-        // On update, omitting the PEMs keeps the existing files.
-        if st.store.data_dir.join(format!("certs/{id}.crt")).exists() {
-            return Ok(());
+    if cert_pem.is_empty() && key_pem.is_empty() {
+        if let Some(id) = id {
+            if st.store.data_dir.join(format!("certs/{id}.crt")).exists()
+                && st.store.data_dir.join(format!("certs/{id}.key")).exists()
+            {
+                return Ok(None);
+            }
         }
         return Err("custom certificate requires cert_pem and key_pem".into());
     }
-    use pingora::tls::{pkey::PKey, x509::X509};
-    let chain = X509::stack_from_pem(cert_pem.as_bytes())
-        .map_err(|_| "cert_pem: invalid PEM certificate".to_string())?;
-    if chain.is_empty() {
-        return Err("cert_pem: empty chain".into());
+    if cert_pem.is_empty() || key_pem.is_empty() {
+        return Err("custom certificate requires both cert_pem and key_pem".into());
     }
-    let pkey = PKey::private_key_from_pem(key_pem.as_bytes())
-        .map_err(|_| "key_pem: invalid PEM private key".to_string())?;
-    // The key must belong to the leaf certificate (SECURITY-REVIEW #15):
-    // a mismatched pair would silently break TLS for the host.
-    let leaf_der = chain[0]
-        .public_key()
-        .and_then(|p| p.public_key_to_der())
-        .map_err(|_| "cert_pem: could not extract leaf public key".to_string())?;
-    let key_der = pkey
-        .public_key_to_der()
-        .map_err(|_| "key_pem: could not extract key public part".to_string())?;
-    if leaf_der != key_der {
+    // Full inspection: parse, validity window is reported but an
+    // expired upload is still stored (the operator may be staging
+    // it; readiness gates attachment/Force SSL). Chain signatures,
+    // purpose and key match must hold.
+    let report = inspect_certificate(cert_pem, Some(key_pem))
+        .map_err(|e| format!("cert_pem/key_pem: {e}"))?;
+    if report["checks"]["key_match"].as_bool() != Some(true) {
         return Err("key_pem: private key does not match cert_pem".into());
     }
-    let crt_path = st.store.data_dir.join(format!("certs/{id}.crt"));
-    let key_path = st.store.data_dir.join(format!("certs/{id}.key"));
-    std::fs::write(&crt_path, cert_pem).map_err(|e| e.to_string())?;
-    // Private key: mode 0600 from creation, never write-then-chmod (#9).
-    write_file_0600(&key_path, key_pem.as_bytes())?;
-    Ok(())
+    if report["checks"]["chain_signatures"].as_bool() != Some(true) {
+        return Err("cert_pem: certificate chain signatures do not verify".into());
+    }
+    if report["checks"]["server_purpose"].as_bool() != Some(true) {
+        return Err(
+            "cert_pem: leaf extended-key-usage does not allow server authentication".into(),
+        );
+    }
+    Ok(Some((cert_pem.to_string(), key_pem.to_string())))
+}
+
+/// Side-effect plan for a certificate create/update, validated
+/// BEFORE the record is mutated so a refusal leaves state untouched.
+pub(crate) struct CertWritePlan {
+    pem_pair: Option<(String, String)>,
+    queue_issuance: bool,
+    /// Valid-but-due certificate whose renewal could not be queued
+    /// (no ACME contact): the write succeeds, this explains why no
+    /// renewal is in flight.
+    pub renewal_warning: Option<String>,
+}
+
+pub(crate) fn plan_certificate_write(
+    st: &AppState,
+    id: Option<i64>,
+    existing: Option<&Value>,
+    doc: &Value,
+    body: &Value,
+) -> Result<CertWritePlan, String> {
+    match doc["provider"].as_str().unwrap_or("") {
+        "custom" => Ok(CertWritePlan {
+            pem_pair: validate_custom_pem(st, id, body)?,
+            queue_issuance: false,
+            renewal_warning: None,
+        }),
+        "letsencrypt" => {
+            let domains: Vec<String> = doc["domain_names"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|d| d.as_str().map(|d| d.to_ascii_lowercase()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let readiness = id.map(|cid| {
+                crate::certs::readiness(
+                    &st.store.data_dir,
+                    cid,
+                    &domains,
+                    crate::acme::RENEWAL_WINDOW_SECS,
+                )
+            });
+            let provider_changed =
+                existing.is_some_and(|e| e["provider"].as_str() != Some("letsencrypt"));
+            let domains_changed = existing.is_some_and(|e| {
+                let old: Vec<String> = e["domain_names"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|d| d.as_str().map(|d| d.to_ascii_lowercase()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                old != domains
+            });
+            let queue = existing.is_none()
+                || provider_changed
+                || domains_changed
+                || matches!(
+                    readiness,
+                    Some(
+                        crate::certs::CertReadiness::NotValid
+                            | crate::certs::CertReadiness::ValidDue { .. }
+                    )
+                );
+            let mut renewal_warning = None;
+            if queue {
+                match crate::acme::configured_email(&st.store) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        // A certificate that is valid today (inside
+                        // the renewal window) must not make the
+                        // whole write fail for a missing contact:
+                        // keep it, skip the renewal, say so.
+                        if matches!(
+                            readiness,
+                            Some(crate::certs::CertReadiness::ValidDue { .. })
+                        ) {
+                            renewal_warning = Some(format!(
+                                "certificate is valid but inside the renewal window; \
+                                 renewal was not queued: {e}"
+                            ));
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            Ok(CertWritePlan {
+                pem_pair: None,
+                queue_issuance: queue && renewal_warning.is_none(),
+                renewal_warning,
+            })
+        }
+        _ => Err("unknown certificate provider".into()),
+    }
+}
+
+/// Execute a validated certificate write plan after the record has
+/// been inserted/updated. Returns (acme_request_id, created) when
+/// issuance was queued/deduped.
+pub(crate) fn apply_certificate_write(
+    st: &AppState,
+    id: i64,
+    plan: &CertWritePlan,
+    detail: &str,
+) -> Result<Option<(i64, bool)>, String> {
+    if let Some((cert_pem, key_pem)) = &plan.pem_pair {
+        write_cert_pair_atomic(&st.store.data_dir, id, cert_pem, key_pem)?;
+    }
+    if plan.queue_issuance {
+        let queued = st.store.acme_enqueue_unique(id, "renew", detail)?;
+        return Ok(Some(queued));
+    }
+    Ok(None)
 }
 
 // ---------- auth / setup / dashboard ----------
@@ -1061,7 +1437,9 @@ async fn setup_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Ap
     st.store.audit(id, "setup", "users", id);
     let token = issue_token(&st.jwt_secret, id, email, 0).map_err(|e| bad(&e))?;
     let user = st.store.user_by_id(id).map_err(|e| bad(&e))?;
-    Ok(Json(json!({ "token": token, "user": user.map(|u| u.to_json()) })))
+    Ok(Json(
+        json!({ "token": token, "user": user.map(|u| u.to_json()) }),
+    ))
 }
 
 async fn login_h(
@@ -1087,7 +1465,9 @@ async fn login_h(
     // panel (audit S4 anti-DoS design).
     if st.login_limiter.is_ip_banned(ip, exempt, now_unix())
         || (!exempt && st.login_limiter.is_locked(&limit_key, now_unix()))
-        || st.login_limiter.is_account_locked(email, exempt, now_unix())
+        || st
+            .login_limiter
+            .is_account_locked(email, exempt, now_unix())
     {
         return Err(err(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1114,10 +1494,8 @@ async fn login_h(
         let account_failures = st.login_limiter.record_account_failure(email, now_unix());
         // Progressive delay: online guessing gets slower with every
         // failure; a single typo costs 100ms on top of bcrypt.
-        tokio::time::sleep(
-            login_failure_delay(failures) + account_failure_delay(account_failures),
-        )
-        .await;
+        tokio::time::sleep(login_failure_delay(failures) + account_failure_delay(account_failures))
+            .await;
         return Err(err(StatusCode::UNAUTHORIZED, "invalid credentials"));
     }
     st.login_limiter.record_success(&limit_key);
@@ -1128,7 +1506,9 @@ async fn login_h(
     // The client gets a short-lived, purpose-bound challenge JWT instead.
     if user.totp_enabled {
         let challenge = issue_challenge(&st.jwt_secret, user.id).map_err(|e| bad(&e))?;
-        return Ok(Json(json!({ "requires_2fa": true, "challenge": challenge })));
+        return Ok(Json(
+            json!({ "requires_2fa": true, "challenge": challenge }),
+        ));
     }
     let version = crate::stepup::session_version(&st.store, user.id);
     let token = issue_token(&st.jwt_secret, user.id, &user.email, version).map_err(|e| bad(&e))?;
@@ -1173,20 +1553,23 @@ async fn login_2fa_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
         claims.jti.clone()
     };
     if st.totp_limiter.challenge_consumed(&jti, now_unix()) {
-        st.store.audit(user_id, "login_2fa_failed", "users", user_id);
+        st.store
+            .audit(user_id, "login_2fa_failed", "users", user_id);
         return Err(err(StatusCode::UNAUTHORIZED, "invalid_challenge"));
     }
     let ok = verify_second_factor(&st, &user, code)?;
     if !ok {
         st.totp_limiter.record_failure(user_id, now_unix());
-        st.store.audit(user_id, "login_2fa_failed", "users", user_id);
+        st.store
+            .audit(user_id, "login_2fa_failed", "users", user_id);
         return Err(err(StatusCode::UNAUTHORIZED, "invalid_code"));
     }
     if !st
         .totp_limiter
         .consume_challenge(&jti, claims.exp, now_unix())
     {
-        st.store.audit(user_id, "login_2fa_failed", "users", user_id);
+        st.store
+            .audit(user_id, "login_2fa_failed", "users", user_id);
         return Err(err(StatusCode::UNAUTHORIZED, "invalid_challenge"));
     }
     st.totp_limiter.record_success(user_id);
@@ -1200,7 +1583,11 @@ async fn login_2fa_h(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
 /// recovery code (consumed on use). Returns Ok(false) for a bad code.
 /// The pending secret of an unfinished setup is never consulted here —
 /// callers gate on `totp_enabled` before calling.
-fn verify_second_factor(st: &AppState, user: &crate::store::UserRow, code: &str) -> Result<bool, (StatusCode, Json<Value>)> {
+fn verify_second_factor(
+    st: &AppState,
+    user: &crate::store::UserRow,
+    code: &str,
+) -> Result<bool, (StatusCode, Json<Value>)> {
     if let Some(secret) = &user.totp_secret {
         if let Some(counter) = totp::verify_counter(secret, code, now_unix()) {
             // Replay rejection (audit S5): each time-step code works
@@ -1324,23 +1711,25 @@ async fn profile_update_h(
             }
         }
     }
+    st.store.update_profile(auth.id, name, email).map_err(|e| {
+        if e.contains("UNIQUE constraint") {
+            err(StatusCode::CONFLICT, "email already in use")
+        } else {
+            bad(&e)
+        }
+    })?;
     st.store
-        .update_profile(auth.id, name, email)
-        .map_err(|e| {
-            if e.contains("UNIQUE constraint") {
-                err(StatusCode::CONFLICT, "email already in use")
-            } else {
-                bad(&e)
-            }
-        })?;
-    st.store.audit(auth.id, "user.profile_update", "users", auth.id);
+        .audit(auth.id, "user.profile_update", "users", auth.id);
     let user = st.store.user_by_id(auth.id).map_err(|e| bad(&e))?;
     Ok(Json(user.map(|u| u.to_json()).unwrap_or(Value::Null)))
 }
 
 /// Revoke all existing sessions for a user and mint a fresh token
 /// for the current one (password / 2FA changes).
-fn revoke_and_reissue(st: &AppState, user: &crate::store::UserRow) -> Result<String, (StatusCode, Json<Value>)> {
+fn revoke_and_reissue(
+    st: &AppState,
+    user: &crate::store::UserRow,
+) -> Result<String, (StatusCode, Json<Value>)> {
     let version = crate::stepup::revoke_sessions(&st.store, user.id).map_err(|e| bad(&e))?;
     st.step_up.clear(user.id);
     issue_token(&st.jwt_secret, user.id, &user.email, version).map_err(|e| bad(&e))
@@ -1374,8 +1763,7 @@ async fn password_change_h(
     let budget_key = format!("pw|{}", auth.id);
     verify_budget_check(&st, &budget_key)?;
     if !verify_password(current, &user.password_hash) {
-        st.totp_limiter
-            .record_failure_key(&budget_key, now_unix());
+        st.totp_limiter.record_failure_key(&budget_key, now_unix());
         // Distinct machine-readable text: the frontend maps it to the
         // "current password is wrong" field error.
         return Err(bad("current_password_incorrect"));
@@ -1391,7 +1779,8 @@ async fn password_change_h(
     // it) and any live step-up window. A fresh token at the new
     // version is returned so the current session can continue.
     let token = revoke_and_reissue(&st, &user)?;
-    st.store.audit(auth.id, "user.password_change", "users", auth.id);
+    st.store
+        .audit(auth.id, "user.password_change", "users", auth.id);
     Ok(Json(json!({ "ok": true, "token": token })))
 }
 
@@ -1416,7 +1805,9 @@ async fn twofa_setup_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiRe
         .map_err(|e| bad(&e))?;
     let url = totp::otpauth_url(totp::ISSUER, &user.email, &secret);
     let qr = totp::qr_svg(&url).map_err(|e| bad(&e))?;
-    Ok(Json(json!({ "secret": secret, "otpauth_url": url, "qr_svg": qr })))
+    Ok(Json(
+        json!({ "secret": secret, "otpauth_url": url, "qr_svg": qr }),
+    ))
 }
 
 /// POST /api/auth/2fa/enable — prove possession of the pending secret,
@@ -1446,8 +1837,7 @@ async fn twofa_enable_h(
     verify_budget_check(&st, &budget_key)?;
     let counter = totp::verify_counter(&secret, code, now_unix());
     if counter.is_none() {
-        st.totp_limiter
-            .record_failure_key(&budget_key, now_unix());
+        st.totp_limiter.record_failure_key(&budget_key, now_unix());
         return Err(bad("invalid_code"));
     }
     st.totp_limiter.record_success_key(&budget_key);
@@ -1487,13 +1877,13 @@ async fn twofa_disable_h(
     let budget_key = format!("2fa-disable|{}", auth.id);
     verify_budget_check(&st, &budget_key)?;
     if !verify_second_factor(&st, &user, code)? {
-        st.totp_limiter
-            .record_failure_key(&budget_key, now_unix());
+        st.totp_limiter.record_failure_key(&budget_key, now_unix());
         return Err(bad("invalid_code"));
     }
     st.totp_limiter.record_success_key(&budget_key);
     st.store.user_disable_totp(auth.id).map_err(|e| bad(&e))?;
-    st.store.audit(auth.id, "user.2fa_disable", "users", auth.id);
+    st.store
+        .audit(auth.id, "user.2fa_disable", "users", auth.id);
     let token = revoke_and_reissue(&st, &user)?;
     Ok(Json(json!({ "ok": true, "token": token })))
 }
@@ -1524,8 +1914,7 @@ async fn twofa_recovery_regenerate_h(
         .map(|c| st.totp_limiter.check_and_record_totp_counter(auth.id, c))
         .unwrap_or(false);
     if !totp_ok {
-        st.totp_limiter
-            .record_failure_key(&budget_key, now_unix());
+        st.totp_limiter.record_failure_key(&budget_key, now_unix());
         return Err(bad("invalid_code"));
     }
     st.totp_limiter.record_success_key(&budget_key);
@@ -1546,10 +1935,8 @@ async fn health_h(State(st): State<Arc<AppState>>) -> ApiResult {
     // must not fail the health of the data plane / API themselves.
     let mut acme = crate::acme::status_snapshot();
     if let Ok(counts) = st.store.acme_status_counts() {
-        let map: serde_json::Map<String, Value> = counts
-            .into_iter()
-            .map(|(s, n)| (s, json!(n)))
-            .collect();
+        let map: serde_json::Map<String, Value> =
+            counts.into_iter().map(|(s, n)| (s, json!(n))).collect();
         acme["requests"] = Value::Object(map);
     }
     if !st.store.health_check() {
@@ -1573,18 +1960,6 @@ async fn health_h(State(st): State<Arc<AppState>>) -> ApiResult {
 /// Days since the unix epoch for today (UTC).
 fn today_days() -> i64 {
     now_unix() / 86400
-}
-
-/// Convert a civil date (y, m, d) to days since the unix epoch
-/// (Howard Hinnant's algorithm).
-pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
 }
 
 fn iso_date_days(s: &str) -> Option<i64> {
@@ -1874,8 +2249,7 @@ pub(crate) mod sysstat {
         if let Some(c) = read("/sys/fs/cgroup/memory.max") {
             return parse_cgroup_limit(&c);
         }
-        read("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-            .and_then(|c| parse_cgroup_limit(&c))
+        read("/sys/fs/cgroup/memory/memory.limit_in_bytes").and_then(|c| parse_cgroup_limit(&c))
     }
 
     /// (total, used) bytes of the filesystem mounted at `/` via statvfs.
@@ -1919,8 +2293,7 @@ pub(crate) mod sysstat {
                     host_cpu_percent =
                         (cur.host_busy.saturating_sub(prev.host_busy) as f64) / dt * 100.0;
                     // Docker-stats semantics: 100% = one full core.
-                    proc_cpu_percent = (cur.proc_ticks.saturating_sub(prev.proc_ticks) as f64)
-                        / dt
+                    proc_cpu_percent = (cur.proc_ticks.saturating_sub(prev.proc_ticks) as f64) / dt
                         * cores as f64
                         * 100.0;
                 }
@@ -1941,11 +2314,11 @@ pub(crate) mod sysstat {
         let swap_used = mem.swap_total.saturating_sub(mem.swap_free);
 
         // --- uptimes ---
-        let host_uptime = read("/proc/uptime").map(|c| parse_uptime(&c)).unwrap_or(0.0);
+        let host_uptime = read("/proc/uptime")
+            .map(|c| parse_uptime(&c))
+            .unwrap_or(0.0);
         let proc_uptime = self_stat
-            .map(|(_, _, start)| {
-                (host_uptime - (start as f64 / HERTZ as f64)).max(0.0) as u64
-            })
+            .map(|(_, _, start)| (host_uptime - (start as f64 / HERTZ as f64)).max(0.0) as u64)
             .unwrap_or(0);
 
         // --- container memory ---
@@ -2056,7 +2429,10 @@ pub(crate) mod sysstat {
 async fn users_list_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
     require_admin(&auth)?;
     let users = st.store.list_users().map_err(|e| bad(&e))?;
-    Ok(Json(json!(users.iter().map(|u| u.to_json()).collect::<Vec<_>>())))
+    Ok(Json(json!(users
+        .iter()
+        .map(|u| u.to_json())
+        .collect::<Vec<_>>())))
 }
 
 async fn user_get_h(
@@ -2258,160 +2634,13 @@ fn cert_doc(st: &AppState, id: i64) -> Result<Value, (StatusCode, Json<Value>)> 
         .ok_or_else(not_found)
 }
 
-/// Inverse of days_from_civil (Howard Hinnant's civil_from_days).
-pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-fn iso_from_unix(ts: i64) -> String {
-    let days = ts.div_euclid(86400);
-    let secs = ts.rem_euclid(86400);
-    let (y, m, d) = civil_from_days(days);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60
-    )
-}
-
-/// Parse the BoringSSL ASN1_TIME_print form ("Mar  9 00:00:00 2027 GMT")
-/// into a unix timestamp.
-fn asn1_print_to_unix(s: &str) -> Option<i64> {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if parts.len() < 4 {
-        return None;
-    }
-    let month = match parts[0] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let day: i64 = parts[1].parse().ok()?;
-    let mut t = parts[2].split(':');
-    let hh: i64 = t.next()?.parse().ok()?;
-    let mm: i64 = t.next()?.parse().ok()?;
-    let ss: i64 = t.next()?.parse().ok()?;
-    let year: i64 = parts[3].parse().ok()?;
-    Some(days_from_civil(year, month, day) * 86400 + hh * 3600 + mm * 60 + ss)
-}
-
-/// Real X.509 inspection: parse the chain, check every certificate's
-/// validity window, verify each link's signature against the next
-/// certificate's public key, and (when a key is supplied) that the key
-/// matches the leaf. Returns a JSON report; `expires_at` is the leaf's
-/// notAfter extracted from the certificate itself.
-pub(crate) fn inspect_certificate(cert_pem: &str, key_pem: Option<&str>) -> Result<Value, String> {
-    use pingora::tls::{pkey::PKey, x509::X509};
-    let chain = X509::stack_from_pem(cert_pem.as_bytes())
-        .map_err(|_| "certificate file: invalid PEM".to_string())?;
-    if chain.is_empty() {
-        return Err("certificate file: empty chain".into());
-    }
-    let now = now_unix();
-    let leaf = &chain[0];
-    let not_before = asn1_print_to_unix(&leaf.not_before().to_string());
-    let not_after = asn1_print_to_unix(&leaf.not_after().to_string());
-
-    let mut all_within_validity = true;
-    for cert in chain.iter() {
-        let nb = asn1_print_to_unix(&cert.not_before().to_string());
-        let na = asn1_print_to_unix(&cert.not_after().to_string());
-        match (nb, na) {
-            (Some(nb), Some(na)) if now >= nb && now <= na => {}
-            _ => all_within_validity = false,
-        }
-    }
-
-    // Chain signatures: cert[i] must verify against cert[i+1]'s key. The
-    // last certificate is checked for self-signedness as information only
-    // (a public root is normally not shipped in the file at all).
-    let mut chain_signatures_ok = true;
-    for i in 0..chain.len().saturating_sub(1) {
-        match chain[i + 1].public_key() {
-            Ok(issuer_key) => match chain[i].verify(&issuer_key) {
-                Ok(true) => {}
-                _ => chain_signatures_ok = false,
-            },
-            Err(_) => chain_signatures_ok = false,
-        }
-    }
-    let self_signed = match leaf.public_key() {
-        Ok(own) => leaf.verify(&own).unwrap_or(false),
-        Err(_) => false,
-    };
-
-    let key_match = match key_pem {
-        Some(kp) if !kp.is_empty() => {
-            let parsed = PKey::private_key_from_pem(kp.as_bytes())
-                .map_err(|_| "key file: invalid PEM private key".to_string())?;
-            let leaf_der = leaf
-                .public_key()
-                .and_then(|p| p.public_key_to_der())
-                .map_err(|_| "could not extract leaf public key".to_string())?;
-            let key_der = parsed
-                .public_key_to_der()
-                .map_err(|_| "could not extract key public part".to_string())?;
-            Some(leaf_der == key_der)
-        }
-        _ => None,
-    };
-
-    let sans: Vec<String> = leaf
-        .subject_alt_names()
-        .map(|stack| {
-            stack
-                .iter()
-                .filter_map(|n| n.dnsname().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let expires_at = not_after.map(iso_from_unix);
-    let valid = all_within_validity && chain_signatures_ok && key_match != Some(false);
-    Ok(json!({
-        "valid": valid,
-        "expires_at": expires_at,
-        "not_before": not_before.map(iso_from_unix),
-        "not_after": not_after.map(iso_from_unix),
-        "days_remaining": not_after.map(|na| (na - now) / 86400),
-        "chain_length": chain.len(),
-        "self_signed": self_signed,
-        "subject_alt_names": sans,
-        "checks": {
-            "parsed": true,
-            "within_validity_window": all_within_validity,
-            "chain_signatures": chain_signatures_ok,
-            "key_match": key_match,
-        },
-    }))
-}
-
 async fn cert_validate_h(
     State(st): State<Arc<AppState>>,
     auth: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    let _guard = st.store.lock_mutations();
     let doc = cert_doc(&st, id)?;
     let crt_path = st.store.data_dir.join(format!("certs/{id}.crt"));
     let cert_pem = std::fs::read_to_string(&crt_path).map_err(|_| {
@@ -2422,17 +2651,20 @@ async fn cert_validate_h(
     })?;
     let key_pem = std::fs::read_to_string(st.store.data_dir.join(format!("certs/{id}.key"))).ok();
     let report = inspect_certificate(&cert_pem, key_pem.as_deref()).map_err(|e| bad(&e))?;
-    // Close the old deviation: expires_at now comes from the certificate
-    // itself, not from client input. Persist it when it changed.
+    // expires_at comes from the certificate itself, not client
+    // input. Persist it when it changed (CAS against the read doc).
     if let Some(exp) = report["expires_at"].as_str() {
         if doc["expires_at"].as_str() != Some(exp) {
-            let mut doc = doc.clone();
-            doc["expires_at"] = json!(exp);
-            let enabled = doc["enabled"].as_bool().unwrap_or(true);
-            st.store
-                .update(Kind::Certificates, id, &doc, enabled)
-                .map_err(|e| bad(&e))?;
-            st.store.write_snapshot().map_err(|e| bad(&e))?;
+            let mut updated = doc.clone();
+            updated["expires_at"] = json!(exp);
+            let enabled = updated["enabled"].as_bool().unwrap_or(true);
+            if st
+                .store
+                .update_cas(Kind::Certificates, id, &doc, &updated, enabled)
+                .map_err(|e| bad(&e))?
+            {
+                st.store.write_snapshot().map_err(|e| bad(&e))?;
+            }
         }
     }
     st.store.audit(auth.id, "validate", "certificates", id);
@@ -2445,6 +2677,7 @@ async fn cert_renew_h(
     Path(id): Path<i64>,
 ) -> ApiResult {
     require_admin(&auth)?;
+    let _guard = st.store.lock_mutations();
     let doc = cert_doc(&st, id)?;
     match doc["provider"].as_str().unwrap_or("") {
         "custom" => Err(err(
@@ -2452,15 +2685,20 @@ async fn cert_renew_h(
             "custom certificates cannot be renewed automatically; upload a replacement certificate instead",
         )),
         "letsencrypt" => {
-            let req_id = st
+            // Fail before queueing when no valid ACME contact exists.
+            crate::acme::configured_email(&st.store)
+                .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+            // Deduped: a second renew click joins the in-flight
+            // request instead of stacking a duplicate issuance.
+            let (req_id, created) = st
                 .store
-                .acme_enqueue(id, "renew", "manual renew requested from admin panel")
+                .acme_enqueue_unique(id, "renew", "manual renew requested from admin panel")
                 .map_err(|e| bad(&e))?;
             st.store.audit(auth.id, "renew", "certificates", id);
             let latest = st.store.acme_latest(id).map_err(|e| bad(&e))?;
             Ok(Json(json!({
                 "id": id,
-                "status": "queued",
+                "status": if created { "queued" } else { "already-queued" },
                 "acme_request_id": req_id,
                 "request": latest,
                 "detail": "renewal request queued; the ACME worker (see ACME.md) processes the queue in the background and updates this request's status as it goes",
@@ -2489,30 +2727,59 @@ async fn cert_acme_h(
     })))
 }
 
-/// One-click SSL for a proxy host (NPM-style): find or create a
-/// Let's Encrypt certificate covering the host's domains, attach it,
-/// optionally force SSL, and queue issuance/renewal — one call, no
-/// separate Certificates-page dance. Body: `{"force_ssl": bool}`
-/// (default true). Wildcard domains are refused: HTTP-01 cannot
-/// validate them. Issuance itself is the existing ACME worker; this
-/// endpoint only wires records and enqueues, then reports the queue
-/// state so the panel can poll GET /api/certificates/{id}/acme.
-async fn proxy_host_ssl_h(
-    State(st): State<Arc<AppState>>,
-    auth: AuthUser,
-    Path(id): Path<i64>,
-    body: Option<Json<Value>>,
-) -> ApiResult {
-    require_admin(&auth)?;
-    let force_ssl = body
-        .as_ref()
-        .and_then(|Json(b)| b["force_ssl"].as_bool())
-        .unwrap_or(true);
-    let mut host = st
+use crate::certs::CertReadiness;
+
+fn cert_readiness(st: &AppState, cert_id: i64, domains: &[String]) -> CertReadiness {
+    crate::certs::readiness(
+        &st.store.data_dir,
+        cert_id,
+        domains,
+        crate::acme::RENEWAL_WINDOW_SECS,
+    )
+}
+
+/// One-click SSL for a proxy host (NPM-style), fail-safe:
+///
+/// - A covering Let's Encrypt certificate that is already valid
+///   and outside the renewal window is attached immediately and
+///   NO renewal is queued (`status: "active"`).
+/// - Valid but inside the renewal window: attached now (it works
+///   today) and a renewal is queued when an ACME contact exists;
+///   without one it still attaches and the response carries a
+///   clear `renewal_warning` instead of failing.
+/// - Missing/expired/broken certificate: the host is NOT attached
+///   and Force SSL is NOT enabled before issuance succeeds. The
+///   intent is stored as pending_certificate_id/pending_ssl_forced
+///   and the ACME publish hook attaches it after a successful
+///   issuance; HTTP keeps serving meanwhile. `force_ssl: false`
+///   is applied to the live host immediately in every branch.
+/// - The ACME contact email is validated before anything is
+///   created, queued or mutated when issuance is actually needed;
+///   without a valid one the request fails with 422 and the host
+///   is untouched.
+/// - The whole operation runs under the mutation lock with a
+///   deduped queue insert; if queueing fails after the pending
+///   intent was written, the host (and any created certificate)
+///   is rolled back, so a pending intent without a queue entry
+///   can never be left behind. Two simultaneous clicks produce
+///   exactly one certificate and one issuance.
+///
+/// Body: `{"force_ssl": bool}` (default true). Wildcard domains
+/// are refused: HTTP-01 cannot validate them. Poll
+/// GET /api/certificates/{certificate_id}/acme for issuance state.
+pub(crate) fn request_proxy_host_ssl(
+    st: &AppState,
+    auth_id: i64,
+    id: i64,
+    force_ssl: bool,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let _guard = st.store.lock_mutations();
+    let original_host = st
         .store
         .get(Kind::ProxyHosts, id)
         .map_err(|e| bad(&e))?
         .ok_or_else(not_found)?;
+    let mut host = original_host.clone();
     let domains: Vec<String> = host["domain_names"]
         .as_array()
         .map(|a| {
@@ -2530,8 +2797,10 @@ async fn proxy_host_ssl_h(
             "wildcard domains cannot be validated over HTTP-01; use a custom certificate",
         ));
     }
-    // Reuse: the attached cert when it is Let's Encrypt and covers
-    // every domain, else any LE cert with the same domain set.
+    // Reuse: the pending cert, else the attached cert, else any LE
+    // cert covering every domain (record-level coverage; file-level
+    // readiness is checked separately below). Among covering
+    // records prefer one whose files are actually valid.
     let covers = |doc: &Value| {
         doc["provider"].as_str() == Some("letsencrypt")
             && doc["domain_names"].as_array().is_some_and(|a| {
@@ -2542,21 +2811,72 @@ async fn proxy_host_ssl_h(
                 domains.iter().all(|d| have.contains(d))
             })
     };
-    let mut cert_id = host["certificate_id"].as_i64().filter(|cid| {
-        st.store
-            .get(Kind::Certificates, *cid)
-            .ok()
-            .flatten()
-            .is_some_and(|doc| covers(&doc))
-    });
-    if cert_id.is_none() {
-        cert_id = st
-            .store
-            .list(Kind::Certificates)
-            .map_err(|e| bad(&e))?
-            .into_iter()
-            .find(|doc| covers(doc))
-            .and_then(|doc| doc["id"].as_i64());
+    let mut candidates: Vec<i64> = Vec::new();
+    for cid in [
+        host["pending_certificate_id"].as_i64(),
+        host["certificate_id"].as_i64(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !candidates.contains(&cid)
+            && st
+                .store
+                .get(Kind::Certificates, cid)
+                .ok()
+                .flatten()
+                .is_some_and(|doc| covers(&doc))
+        {
+            candidates.push(cid);
+        }
+    }
+    for doc in st.store.list(Kind::Certificates).map_err(|e| bad(&e))? {
+        if covers(&doc) {
+            if let Some(cid) = doc["id"].as_i64() {
+                if !candidates.contains(&cid) {
+                    candidates.push(cid);
+                }
+            }
+        }
+    }
+    let mut cert_id = None;
+    let mut readiness = None;
+    for cid in &candidates {
+        let r = cert_readiness(st, *cid, &domains);
+        let better = match (&readiness, &r) {
+            (None, _) => true,
+            (Some(CertReadiness::NotValid), r) => r.is_valid_now(),
+            (Some(CertReadiness::ValidDue { .. }), CertReadiness::Ready { .. }) => true,
+            _ => false,
+        };
+        if better {
+            cert_id = Some(*cid);
+            readiness = Some(r);
+            if matches!(readiness, Some(CertReadiness::Ready { .. })) {
+                break;
+            }
+        }
+    }
+    let valid_due = matches!(readiness, Some(CertReadiness::ValidDue { .. }));
+    let not_valid = !matches!(
+        readiness,
+        Some(CertReadiness::Ready { .. }) | Some(CertReadiness::ValidDue { .. })
+    );
+    // Email gate: issuance from scratch requires a contact, checked
+    // before creating/queueing/mutating anything. A valid-but-due
+    // certificate attaches regardless; only its renewal is skipped
+    // (with a clear warning) when no contact exists.
+    let mut renewal_warning: Option<String> = None;
+    if not_valid {
+        crate::acme::configured_email(&st.store)
+            .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+    } else if valid_due {
+        if let Err(e) = crate::acme::configured_email(&st.store) {
+            renewal_warning = Some(format!(
+                "certificate is valid and attached, but inside the renewal window; \
+                 renewal was not queued: {e}"
+            ));
+        }
     }
     let created = cert_id.is_none();
     let cert_id = match cert_id {
@@ -2572,48 +2892,162 @@ async fn proxy_host_ssl_h(
                 "created_at": now,
                 "updated_at": now,
             });
-            let cid = st
-                .store
-                .insert(Kind::Certificates, &doc, true)
-                .map_err(|e| bad(&e))?;
-            st.store.patch_id(Kind::Certificates, cid).map_err(|e| bad(&e))?;
-            cid
+            st.store
+                .insert_with_id(Kind::Certificates, &doc, true)
+                .map_err(|e| bad(&e))?
         }
     };
-    // Attach + force SSL on the host record.
-    host["certificate_id"] = json!(cert_id);
-    host["ssl_forced"] = json!(force_ssl);
+    // A fresh request supersedes any recorded terminal failure.
+    if let Some(obj) = host.as_object_mut() {
+        obj.remove("pending_ssl_error");
+    }
+    let (mut status, attached, expires_at) = match readiness {
+        Some(CertReadiness::Ready { expires_at }) => {
+            host["certificate_id"] = json!(cert_id);
+            host["ssl_forced"] = json!(force_ssl);
+            if let Some(obj) = host.as_object_mut() {
+                obj.remove("pending_certificate_id");
+                obj.remove("pending_ssl_forced");
+            }
+            ("active", true, expires_at)
+        }
+        Some(CertReadiness::ValidDue { expires_at }) => {
+            host["certificate_id"] = json!(cert_id);
+            host["ssl_forced"] = json!(force_ssl);
+            if let Some(obj) = host.as_object_mut() {
+                obj.remove("pending_certificate_id");
+                obj.remove("pending_ssl_forced");
+            }
+            (
+                if renewal_warning.is_some() {
+                    "active"
+                } else {
+                    "queued"
+                },
+                true,
+                expires_at,
+            )
+        }
+        _ => {
+            // Not valid yet: record intent only. If this same
+            // broken certificate was attached, detach it and drop
+            // Force SSL so plain HTTP serves again until issuance
+            // succeeds. A different attached certificate stays (the
+            // data plane additionally refuses to force-redirect
+            // onto a certificate that is not really usable).
+            if host["certificate_id"].as_i64() == Some(cert_id) {
+                host["certificate_id"] = Value::Null;
+                host["ssl_forced"] = json!(false);
+            } else if host["certificate_id"].is_null() {
+                host["ssl_forced"] = json!(false);
+            }
+            if !force_ssl {
+                host["ssl_forced"] = json!(false);
+            }
+            host["pending_certificate_id"] = json!(cert_id);
+            host["pending_ssl_forced"] = json!(force_ssl);
+            ("queued", false, None)
+        }
+    };
     host["updated_at"] = json!(now_unix());
     let enabled = host["enabled"].as_bool().unwrap_or(true);
-    st.store
-        .update(Kind::ProxyHosts, id, &host, enabled)
-        .map_err(|e| bad(&e))?;
-    // Queue issuance/renewal unless one is already in flight.
-    let queued = if st.store.acme_has_active(cert_id).map_err(|e| bad(&e))? {
-        false
-    } else {
-        st.store
-            .acme_enqueue(
-                cert_id,
-                "renew",
-                "one-click SSL requested from admin panel",
-            )
-            .map_err(|e| bad(&e))?;
-        true
+    let rollback = |st: &AppState| {
+        let old_enabled = original_host["enabled"].as_bool().unwrap_or(true);
+        let _ = st
+            .store
+            .update(Kind::ProxyHosts, id, &original_host, old_enabled);
+        if created {
+            let _ = st.store.delete(Kind::Certificates, cert_id);
+        }
+        let _ = st.store.write_snapshot();
     };
+    match st
+        .store
+        .update_cas(Kind::ProxyHosts, id, &original_host, &host, enabled)
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            if created {
+                let _ = st.store.delete(Kind::Certificates, cert_id);
+            }
+            return Err(err(
+                StatusCode::CONFLICT,
+                "host changed concurrently; reload and retry",
+            ));
+        }
+        Err(e) => {
+            if created {
+                let _ = st.store.delete(Kind::Certificates, cert_id);
+            }
+            return Err(bad(&e));
+        }
+    }
+    // Queue issuance/renewal (deduped) unless already valid-and-fresh
+    // or the renewal was skipped for a missing contact. On queue
+    // failure, compensate: no pending-without-queue state survives.
+    let needs_queue = not_valid || (valid_due && renewal_warning.is_none());
+    if needs_queue {
+        match st.store.acme_enqueue_unique(
+            cert_id,
+            "renew",
+            "one-click SSL requested from admin panel",
+        ) {
+            Ok((_req_id, created_req)) => {
+                if !created_req {
+                    status = "already-queued";
+                }
+            }
+            Err(e) => {
+                rollback(st);
+                return Err(bad(&format!(
+                    "could not queue certificate issuance ({e}); host left unchanged"
+                )));
+            }
+        }
+    }
     st.store.write_snapshot().map_err(|e| bad(&e))?;
-    st.store.audit(auth.id, "ssl", "proxy-hosts", id);
+    st.store.audit(auth_id, "ssl", "proxy-hosts", id);
     let latest = st.store.acme_latest(cert_id).map_err(|e| bad(&e))?;
-    Ok(Json(json!({
+    let saved = st
+        .store
+        .get(Kind::ProxyHosts, id)
+        .map_err(|e| bad(&e))?
+        .unwrap_or(Value::Null);
+    Ok(json!({
         "id": id,
         "certificate_id": cert_id,
         "certificate_created": created,
-        "ssl_forced": force_ssl,
-        "status": if queued { "queued" } else { "already-queued" },
+        "attached": attached,
+        "ssl_forced": saved["ssl_forced"].as_bool().unwrap_or(false),
+        "pending_certificate_id": saved["pending_certificate_id"],
+        "pending_ssl_forced": saved["pending_ssl_forced"],
+        "pending_ssl_error": saved["pending_ssl_error"],
+        "expires_at": expires_at,
+        "status": status,
         "request": latest,
+        "renewal_warning": renewal_warning,
         "acme": crate::acme::status_snapshot(),
-        "detail": "Let's Encrypt issuance queued; the ACME worker validates over HTTP-01 and publishes the certificate when ready",
-    })))
+        "detail": match status {
+            "active" if renewal_warning.is_some() => "certificate is valid and attached; renewal was not queued (see renewal_warning)",
+            "active" => "certificate is already valid; attached without queueing a renewal",
+            _ if attached => "certificate is valid and attached; renewal queued",
+            _ => "issuance queued; the certificate attaches and Force SSL applies only after successful issuance, HTTP keeps serving meanwhile",
+        },
+    }))
+}
+
+async fn proxy_host_ssl_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+    body: Option<Json<Value>>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let force_ssl = body
+        .as_ref()
+        .and_then(|Json(b)| b["force_ssl"].as_bool())
+        .unwrap_or(true);
+    Ok(Json(request_proxy_host_ssl(&st, auth.id, id, force_ssl)?))
 }
 
 /// One plain-HTTP reachability probe for a domain (port 80, 6s timeout).
@@ -2634,9 +3068,7 @@ async fn http_probe(domain: &str, allow_private: bool) -> Value {
             return Err("dns lookup returned no addresses".to_string());
         }
         if !allow_private && addrs.iter().any(|a| validate::ip_is_blocked(a.ip())) {
-            return Err(
-                "blocked: resolves to a loopback/private/link-local address".to_string(),
-            );
+            return Err("blocked: resolves to a loopback/private/link-local address".to_string());
         }
         addrs.sort_by_key(|a| !a.is_ipv4());
         let mut last_err = String::new();
@@ -2657,24 +3089,20 @@ async fn http_probe(domain: &str, allow_private: bool) -> Value {
             }
         }
         let mut stream = connected.ok_or(last_err)?;
-        let req = format!("GET / HTTP/1.0\r\nHost: {host}\r\nUser-Agent: pingora-proxy-manager-probe\r\n\r\n");
+        let req = format!(
+            "GET / HTTP/1.0\r\nHost: {host}\r\nUser-Agent: pingora-proxy-manager-probe\r\n\r\n"
+        );
         stream
             .write_all(req.as_bytes())
             .await
             .map_err(|e| format!("write failed: {e}"))?;
         let mut buf = [0u8; 512];
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(6),
-            stream.read(&mut buf),
-        )
-        .await
-        .map_err(|_| "read timed out".to_string())?
-        .map_err(|e| format!("read failed: {e}"))?;
+        let n = tokio::time::timeout(std::time::Duration::from_secs(6), stream.read(&mut buf))
+            .await
+            .map_err(|_| "read timed out".to_string())?
+            .map_err(|e| format!("read failed: {e}"))?;
         let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-        let status: Option<u16> = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok());
+        let status: Option<u16> = text.split_whitespace().nth(1).and_then(|s| s.parse().ok());
         Ok::<(bool, Option<u16>), String>((text.starts_with("HTTP/"), status))
     }
     .await;
@@ -2830,10 +3258,7 @@ async fn request_logs_h(
 ) -> ApiResult {
     require_admin(&auth)?;
     let query = crate::reqlog::RequestLogQuery::from_params(&q);
-    let (items, total) = st
-        .store
-        .request_logs_query(&query)
-        .map_err(|e| bad(&e))?;
+    let (items, total) = st.store.request_logs_query(&query).map_err(|e| bad(&e))?;
     Ok(Json(json!({
         "items": items,
         "total": total,
@@ -2842,10 +3267,7 @@ async fn request_logs_h(
     })))
 }
 
-async fn request_logs_stats_h(
-    State(st): State<Arc<AppState>>,
-    auth: AuthUser,
-) -> ApiResult {
+async fn request_logs_stats_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
     require_admin(&auth)?;
     // "today" = since the current UTC day boundary (unix midnight).
     let now = now_unix();
@@ -2899,6 +3321,9 @@ async fn settings_put_h(
     if !body.is_object() {
         return Err(bad("settings must be a JSON object"));
     }
+    // Whole merge under the mutation lock: a concurrent panel-domain
+    // setup / token store / session revocation cannot be lost.
+    let _guard = st.store.lock_mutations();
     // Preserve the stored Cloudflare token across settings saves and
     // ignore any token sent here — it is set only via
     // /api/cloudflare/token after live verification.
@@ -2962,9 +3387,7 @@ async fn settings_put_h(
                     obj.insert(key.to_string(), json!(days));
                 }
                 None => {
-                    return Err(bad(&format!(
-                        "{key} must be an integer number of days"
-                    )));
+                    return Err(bad(&format!("{key} must be an integer number of days")));
                 }
             },
         }
@@ -3029,6 +3452,26 @@ async fn settings_put_h(
                 merged_obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
             }
         }
+        // Panel-domain keys are server-owned (managed by
+        // panel.rs): a settings save can neither forge nor delete
+        // them.
+        for k in [
+            "panel_domain",
+            "panel_proxy_host_id",
+            "panel_certificate_id",
+            "panel_previous_domain",
+            "panel_previous_proxy_host_id",
+            "panel_previous_certificate_id",
+        ] {
+            match existing_doc.get(k) {
+                Some(v) => {
+                    merged_obj.insert(k.to_string(), v.clone());
+                }
+                None => {
+                    merged_obj.remove(k);
+                }
+            }
+        }
         // Internal companion keys are preserved untouched.
         for k in ["cf_api_token_hmac", "__encryption_key_check"] {
             if let Some(v) = existing_doc.get(k) {
@@ -3074,7 +3517,8 @@ async fn panel_domain_put_h(
     let domain = body["domain"].as_str().unwrap_or("");
     match crate::panel::setup_panel_domain(&st.store, domain) {
         Ok(_) => {
-            st.store.audit(auth.id, "panel_domain.set", "panel_domain", 0);
+            st.store
+                .audit(auth.id, "panel_domain.set", "panel_domain", 0);
             Ok(Json(crate::panel::panel_domain_status(&st.store)))
         }
         Err(crate::panel::SetupError::InvalidDomain) => {
@@ -3083,6 +3527,9 @@ async fn panel_domain_put_h(
         Err(crate::panel::SetupError::DomainInUse) => {
             Err(err(StatusCode::CONFLICT, "domain_in_use"))
         }
+        Err(crate::panel::SetupError::AcmeEmail(e)) => {
+            Err(err(StatusCode::UNPROCESSABLE_ENTITY, &e))
+        }
         Err(crate::panel::SetupError::Store(e)) => Err(bad(&e)),
     }
 }
@@ -3090,7 +3537,8 @@ async fn panel_domain_put_h(
 async fn panel_domain_delete_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
     require_admin(&auth)?;
     crate::panel::remove_panel_domain(&st.store).map_err(|e| bad(&e))?;
-    st.store.audit(auth.id, "panel_domain.remove", "panel_domain", 0);
+    st.store
+        .audit(auth.id, "panel_domain.remove", "panel_domain", 0);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -3178,6 +3626,9 @@ pub(crate) mod security_checks {
         failed_logins_24h: i64,
         version: &'static str,
         now: i64,
+        /// Data dir for judging certificate readiness from the real
+        /// files; None only in unit tests of unrelated checks.
+        data_dir: Option<std::path::PathBuf>,
     }
 
     fn check(
@@ -3339,11 +3790,7 @@ pub(crate) mod security_checks {
             .iter()
             .filter(|h| h.enabled && h.certificate_id.is_some())
         {
-            if let Some(domain) = host
-                .domain_names
-                .iter()
-                .find(|d| !d.starts_with("*."))
-            {
+            if let Some(domain) = host.domain_names.iter().find(|d| !d.starts_with("*.")) {
                 let domain = domain.to_ascii_lowercase();
                 if !domains.contains(&domain) {
                     domains.push(domain);
@@ -3393,7 +3840,8 @@ pub(crate) mod security_checks {
                                 .map(|csp| csp.to_ascii_lowercase().contains("frame-ancestors"))
                                 .unwrap_or(false);
                         if !frame_protected {
-                            missing.push("frame protection (X-Frame-Options or CSP frame-ancestors)");
+                            missing
+                                .push("frame protection (X-Frame-Options or CSP frame-ancestors)");
                         }
                         if !headers.contains_key("referrer-policy") {
                             missing.push("Referrer-Policy");
@@ -3436,19 +3884,10 @@ pub(crate) mod security_checks {
             })
             .collect();
         let mut malformed_docs = 0;
-        let proxy_hosts = parse_docs(
-            st.store.list(Kind::ProxyHosts)?,
-            &mut malformed_docs,
-        );
-        let certificates = parse_docs(
-            st.store.list(Kind::Certificates)?,
-            &mut malformed_docs,
-        );
+        let proxy_hosts = parse_docs(st.store.list(Kind::ProxyHosts)?, &mut malformed_docs);
+        let certificates = parse_docs(st.store.list(Kind::Certificates)?, &mut malformed_docs);
         let streams = parse_docs(st.store.list(Kind::Streams)?, &mut malformed_docs);
-        let access_lists = parse_docs(
-            st.store.list(Kind::AccessLists)?,
-            &mut malformed_docs,
-        );
+        let access_lists = parse_docs(st.store.list(Kind::AccessLists)?, &mut malformed_docs);
 
         let jwt_path = st.store.data_dir.join("jwt.secret");
         let (jwt_secret_mode, jwt_secret_error) = match file_mode(&jwt_path) {
@@ -3503,6 +3942,7 @@ pub(crate) mod security_checks {
             failed_logins_24h,
             version: env!("CARGO_PKG_VERSION"),
             now,
+            data_dir: Some(st.store.data_dir.clone()),
         }))
     }
 
@@ -3547,7 +3987,10 @@ pub(crate) mod security_checks {
                         enabled_admins.len(),
                         unprotected.join(", ")
                     ),
-                    Some("Enable TOTP two-factor authentication for every administrator account.".into()),
+                    Some(
+                        "Enable TOTP two-factor authentication for every administrator account."
+                            .into(),
+                    ),
                 )
             } else {
                 (
@@ -3650,22 +4093,50 @@ pub(crate) mod security_checks {
             });
         }
 
-        // 4. Explicit Force SSL on certificated proxy hosts. The data
-        // plane also redirects certificated hosts, which the detail
-        // states so this remains an explicit-configuration warning,
-        // not a false claim that HTTP is currently served.
+        // 4. Explicit Force SSL on hosts whose attached certificate
+        // is really usable (files parse, valid, key matches, SAN
+        // covers, purpose allows server auth). A host with
+        // ssl_forced on but a broken/expired certificate is a fail:
+        // the data plane refuses to redirect onto broken TLS, so
+        // the setting is not actually in effect.
+        let host_cert_usable = |h: &ProxyHost| -> bool {
+            match &input.data_dir {
+                Some(dir) => h
+                    .domain_names
+                    .iter()
+                    .any(|d| crate::certs::usable_for(dir, h.certificate_id, d)),
+                None => h.certificate_id.is_some(),
+            }
+        };
         {
-            let affected: Vec<String> = enabled_hosts
+            let broken_forced: Vec<String> = enabled_hosts
                 .iter()
-                .filter(|h| h.certificate_id.is_some() && !h.ssl_forced)
+                .filter(|h| h.ssl_forced && !host_cert_usable(h))
                 .map(|h| host_label(h))
                 .collect();
-            checks.push(if affected.is_empty() {
+            let affected: Vec<String> = enabled_hosts
+                .iter()
+                .filter(|h| host_cert_usable(h) && !h.ssl_forced)
+                .map(|h| host_label(h))
+                .collect();
+            checks.push(if !broken_forced.is_empty() {
+                check(
+                    "ssl_forced",
+                    "fail",
+                    "Force SSL",
+                    format!(
+                        "{} enabled proxy host(s) have Force SSL on but no usable certificate (missing, expired or broken): {}. HTTP is not redirected onto broken TLS; fix or re-issue the certificate.",
+                        broken_forced.len(),
+                        broken_forced.join("; ")
+                    ),
+                    Some("Request one-click SSL or upload a valid certificate for each listed host.".into()),
+                )
+            } else if affected.is_empty() {
                 check(
                     "ssl_forced",
                     "pass",
                     "Force SSL",
-                    "Every enabled proxy host with a certificate has Force SSL enabled.".into(),
+                    "Every enabled proxy host with a usable certificate has Force SSL enabled.".into(),
                     None,
                 )
             } else {
@@ -3674,7 +4145,7 @@ pub(crate) mod security_checks {
                     "warn",
                     "Force SSL",
                     format!(
-                        "{} enabled certificated proxy host(s) have Force SSL disabled: {}. HTTP still redirects because a certificate is attached, but the explicit setting is off.",
+                        "{} enabled proxy host(s) with a usable certificate have Force SSL disabled: {}.",
                         affected.len(),
                         affected.join("; ")
                     ),
@@ -3683,11 +4154,11 @@ pub(crate) mod security_checks {
             });
         }
 
-        // 5. HSTS on certificated proxy hosts.
+        // 5. HSTS on hosts with a usable certificate.
         {
             let affected: Vec<String> = enabled_hosts
                 .iter()
-                .filter(|h| h.certificate_id.is_some() && !h.hsts_enabled)
+                .filter(|h| host_cert_usable(h) && !h.hsts_enabled)
                 .map(|h| host_label(h))
                 .collect();
             checks.push(if affected.is_empty() {
@@ -3695,7 +4166,7 @@ pub(crate) mod security_checks {
                     "hsts",
                     "pass",
                     "HSTS",
-                    "Every enabled proxy host with a certificate has HSTS enabled.".into(),
+                    "Every enabled proxy host with a usable certificate has HSTS enabled.".into(),
                     None,
                 )
             } else {
@@ -3704,7 +4175,7 @@ pub(crate) mod security_checks {
                     "warn",
                     "HSTS",
                     format!(
-                        "{} enabled certificated proxy host(s) have HSTS disabled: {}.",
+                        "{} enabled proxy host(s) with a usable certificate have HSTS disabled: {}.",
                         affected.len(),
                         affected.join("; ")
                     ),
@@ -3720,7 +4191,11 @@ pub(crate) mod security_checks {
             let mut unknown = Vec::new();
             let mut parsed: Vec<(&Certificate, i64)> = Vec::new();
             for cert in &input.certificates {
-                match cert.expires_at.as_deref().and_then(crate::acme::iso_to_unix) {
+                match cert
+                    .expires_at
+                    .as_deref()
+                    .and_then(crate::acme::iso_to_unix)
+                {
                     Some(expires) => {
                         parsed.push((cert, expires));
                         if expires <= input.now {
@@ -4082,7 +4557,9 @@ pub(crate) mod security_checks {
                 match host.access_list_id {
                     None => unassigned.push(host_label(host)),
                     Some(list_id) => match input.access_lists.iter().find(|l| l.id == list_id) {
-                        None => dangling.push(format!("{} (missing list #{list_id})", host_label(host))),
+                        None => {
+                            dangling.push(format!("{} (missing list #{list_id})", host_label(host)))
+                        }
                         Some(list) if list.clients.is_empty() && list.auth_items.is_empty() => {
                             empty.push(format!("{} (empty list '{}')", host_label(host), list.name))
                         }
@@ -4209,8 +4686,11 @@ pub(crate) mod security_checks {
         // 18. Security response headers (bounded live probe of the
         // operator's own certificated hosts; see probe_security_headers).
         {
-            let probed: Vec<&HeaderProbe> =
-                input.header_probes.iter().filter(|p| p.error.is_none()).collect();
+            let probed: Vec<&HeaderProbe> = input
+                .header_probes
+                .iter()
+                .filter(|p| p.error.is_none())
+                .collect();
             let failed: Vec<String> = input
                 .header_probes
                 .iter()
@@ -4423,11 +4903,7 @@ pub(crate) mod security_checks {
                 }
             }
             let (status, detail, remediation) = if custom == 0 {
-                (
-                    "pass",
-                    "No custom certificates are stored.".into(),
-                    None,
-                )
+                ("pass", "No custom certificates are stored.".into(), None)
             } else if !leaf_only.is_empty() || !unreadable.is_empty() {
                 (
                     "warn",
@@ -4444,9 +4920,7 @@ pub(crate) mod security_checks {
             } else {
                 (
                     "pass",
-                    format!(
-                        "All {custom} custom certificate(s) include an intermediate chain."
-                    ),
+                    format!("All {custom} custom certificate(s) include an intermediate chain."),
                     None,
                 )
             };
@@ -4535,7 +5009,10 @@ pub(crate) mod security_checks {
                 (
                     "warn",
                     format!("Root filesystem is {:.1}% full.", input.disk_percent),
-                    Some("Free disk space and review log retention settings before the disk fills.".into()),
+                    Some(
+                        "Free disk space and review log retention settings before the disk fills."
+                            .into(),
+                    ),
                 )
             } else {
                 (
@@ -4544,7 +5021,13 @@ pub(crate) mod security_checks {
                     None,
                 )
             };
-            checks.push(check("disk_usage", status, "Disk usage", detail, remediation));
+            checks.push(check(
+                "disk_usage",
+                status,
+                "Disk usage",
+                detail,
+                remediation,
+            ));
         }
 
         // 24. Container memory pressure against its cgroup limit.
@@ -4754,6 +5237,13 @@ pub(crate) mod security_checks {
                 forward_port: 8080,
                 certificate_id: Some(1),
                 ssl_forced: true,
+                pending_certificate_id: None,
+                pending_ssl_forced: None,
+                pending_ssl_error: None,
+                exploit_block_strict: false,
+                branding_enabled: false,
+                branding_title_from: String::new(),
+                branding_title_to: String::new(),
                 http2_support: true,
                 hsts_enabled: true,
                 block_exploits: true,
@@ -4765,8 +5255,8 @@ pub(crate) mod security_checks {
                 lb_algorithm: "round_robin".into(),
                 health_check: Default::default(),
                 geo_rules: Vec::new(),
-            ddos_protection: true,
-            ddos_rate_per_minute: None,
+                ddos_protection: true,
+                ddos_rate_per_minute: None,
                 bot_protection: false,
                 compression_enabled: true,
                 cache_headers_enabled: true,
@@ -4844,8 +5334,9 @@ pub(crate) mod security_checks {
                 requests_24h: 1000,
                 errors_5xx_24h: 10,
                 failed_logins_24h: 0,
-                version: "0.1.0",
+                version: "0.1.1",
                 now,
+                data_dir: None,
             }
         }
 
@@ -5079,9 +5570,7 @@ pub(crate) mod security_checks {
 async fn security_checks_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiResult {
     require_admin(&auth)?;
     Ok(Json(
-        security_checks::collect(&st)
-            .await
-            .map_err(|e| bad(&e))?,
+        security_checks::collect(&st).await.map_err(|e| bad(&e))?,
     ))
 }
 
@@ -5179,7 +5668,11 @@ fn origin_allowed(req: &Request) -> bool {
         return false; // includes the opaque "null" origin
     };
     let authority = authority.trim_end_matches('/');
-    match req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+    match req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
         Some(host) => authority.eq_ignore_ascii_case(host),
         None => false,
     }
@@ -5235,19 +5728,11 @@ async fn sanitize_error_response(resp: Response) -> Response {
     if resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
         // Normalize the body-limit extractor's plain-text rejection
         // to the API's JSON error shape.
-        return err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body too large",
-        )
-        .into_response();
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
     }
     let (parts, body) = resp.into_parts();
     let Ok(bytes) = to_bytes(body, 64 * 1024).await else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal error",
-        )
-        .into_response();
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
     };
     let leaks = serde_json::from_slice::<Value>(&bytes)
         .ok()
@@ -5264,10 +5749,7 @@ async fn sanitize_error_response(resp: Response) -> Response {
 /// runs. Invalid/absent tokens pass through so the handler's own
 /// 401 stays authoritative; users without TOTP are never gated
 /// (they cannot be locked out — the security check flags them).
-async fn step_up_gate(
-    st: &Arc<AppState>,
-    req: Request,
-) -> Result<Request, Response> {
+async fn step_up_gate(st: &Arc<AppState>, req: Request) -> Result<Request, Response> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let ai_confirm = crate::stepup::is_ai_confirm_route(&method, &path);
@@ -5281,11 +5763,9 @@ async fn step_up_gate(
         let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
             Ok(b) => b,
             Err(_) => {
-                return Err(err(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body too large",
+                return Err(
+                    err(StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response()
                 )
-                .into_response())
             }
         };
         if !crate::stepup::ai_confirm_approves(&bytes) {
@@ -5301,9 +5781,7 @@ async fn step_up_gate(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .and_then(|t| verify_token(&st.jwt_secret, t).ok())
-        .filter(|claims| {
-            claims.ver == crate::stepup::session_version(&st.store, claims.sub)
-        })
+        .filter(|claims| claims.ver == crate::stepup::session_version(&st.store, claims.sub))
         .map(|claims| claims.sub)
     else {
         return Ok(req); // handler will 401
@@ -5344,14 +5822,10 @@ async fn security_middleware(
     } else {
         match step_up_gate(&st, req).await {
             Err(resp) => resp,
-            Ok(req) => {
-                match tokio::time::timeout(request_timeout(&path), next.run(req)).await {
-                    Ok(resp) => sanitize_error_response(resp).await,
-                    Err(_) => {
-                        err(StatusCode::GATEWAY_TIMEOUT, "request timed out").into_response()
-                    }
-                }
-            }
+            Ok(req) => match tokio::time::timeout(request_timeout(&path), next.run(req)).await {
+                Ok(resp) => sanitize_error_response(resp).await,
+                Err(_) => err(StatusCode::GATEWAY_TIMEOUT, "request timed out").into_response(),
+            },
         }
     };
     add_security_headers(&mut resp, is_api, https);
@@ -5403,10 +5877,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/setup", get(setup_status_h).post(setup_h))
         .route("/api/auth/login", post(login_h))
         .route("/api/auth/login/2fa", post(login_2fa_h))
-        .route(
-            "/api/auth/step-up",
-            get(step_up_status_h).post(step_up_h),
-        )
+        .route("/api/auth/step-up", get(step_up_status_h).post(step_up_h))
         .route("/api/auth/me", get(me_h))
         .route("/api/auth/profile", put(profile_update_h))
         .route("/api/auth/password", put(password_change_h))
@@ -5687,8 +6158,7 @@ async fn static_fallback(uri: Uri, headers: HeaderMap) -> Response {
     if path.starts_with("/api/") {
         return err(StatusCode::NOT_FOUND, "not found").into_response();
     }
-    let web_dir =
-        std::env::var("PPM_WEB_DIR").unwrap_or_else(|_| "/app/frontend".to_string());
+    let web_dir = std::env::var("PPM_WEB_DIR").unwrap_or_else(|_| "/app/frontend".to_string());
     let root = std::path::Path::new(&web_dir);
     let rel = path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
@@ -5956,9 +6426,7 @@ mod tests {
         assert!(out.contains("href=\"/x7k2-panel/favicon.ico\""));
         assert!(out.contains("href=\"/x7k2-panel/fonts/x.woff2\""));
         assert!(out.contains("src=\"/x7k2-panel/assets/index-abc.js\""));
-        assert!(out.contains(
-            "<script>window.__PPM_BASE__=\"/x7k2-panel\";</script></head>"
-        ));
+        assert!(out.contains("<script>window.__PPM_BASE__=\"/x7k2-panel\";</script></head>"));
         assert!(!out.contains("src=\"/assets/"));
         // CSP hash is over the exact injected script body.
         use base64::Engine;
@@ -6000,12 +6468,18 @@ mod tests {
             static_cache_control("/fonts/iransans/IRANSans.woff2", false),
             "public, max-age=604800"
         );
-        assert_eq!(static_cache_control("/logo.svg", false), "public, max-age=604800");
+        assert_eq!(
+            static_cache_control("/logo.svg", false),
+            "public, max-age=604800"
+        );
         assert_eq!(
             static_cache_control("/flags/1x1/ir.svg", false),
             "public, max-age=604800"
         );
-        assert_eq!(static_cache_control("/favicon.svg", false), "public, max-age=604800");
+        assert_eq!(
+            static_cache_control("/favicon.svg", false),
+            "public, max-age=604800"
+        );
     }
 
     #[test]
@@ -6054,7 +6528,10 @@ mod tests {
     fn civil_days() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 1, 1), 10957);
-        assert_eq!(iso_date_days("2027-03-09T00:00:00Z"), Some(days_from_civil(2027, 3, 9)));
+        assert_eq!(
+            iso_date_days("2027-03-09T00:00:00Z"),
+            Some(days_from_civil(2027, 3, 9))
+        );
         assert_eq!(iso_date_days("garbage"), None);
     }
 
@@ -6073,9 +6550,14 @@ mod tests {
     #[test]
     fn asn1_print_parse() {
         let expected = days_from_civil(2027, 3, 9) * 86400;
-        assert_eq!(asn1_print_to_unix("Mar  9 00:00:00 2027 GMT"), Some(expected));
-        assert_eq!(asn1_print_to_unix("Dec 25 23:59:59 2026 GMT"),
-            Some(days_from_civil(2026, 12, 25) * 86400 + 86399));
+        assert_eq!(
+            asn1_print_to_unix("Mar  9 00:00:00 2027 GMT"),
+            Some(expected)
+        );
+        assert_eq!(
+            asn1_print_to_unix("Dec 25 23:59:59 2026 GMT"),
+            Some(days_from_civil(2026, 12, 25) * 86400 + 86399)
+        );
         assert_eq!(asn1_print_to_unix("garbage"), None);
     }
 
@@ -6088,11 +6570,7 @@ mod tests {
     // ---------- security track (SECURITY-REVIEW fixes) ----------
 
     fn test_state(tag: &str) -> (Arc<AppState>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "ppm-api-test-{}-{}",
-            tag,
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("ppm-api-test-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(Store::open(&dir).unwrap());
@@ -6135,20 +6613,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_click_ssl_creates_attaches_and_queues() {
+    async fn one_click_ssl_pends_until_issuance_and_validates_email_first() {
         let (st, dir) = test_state("one-click-ssl");
         let admin_id = make_user(&st, "admin@x.com", &["admin"]);
         let admin = auth_of(&st, admin_id);
-        // Host without any certificate.
         let host_doc = json!({
             "id": 0, "domain_names": ["mail.example.com"],
             "forward_scheme": "http", "forward_host": "127.0.0.1",
             "forward_port": 8080, "certificate_id": null,
-            "ssl_forced": false, "enabled": true
+            "ssl_forced": true, "enabled": true
         });
         let host_id = st.store.insert(Kind::ProxyHosts, &host_doc, true).unwrap();
         st.store.patch_id(Kind::ProxyHosts, host_id).unwrap();
 
+        // No valid ACME email: refused before anything is created,
+        // queued or mutated (skip when the env provides one).
+        if std::env::var("PPM_ACME_EMAIL").is_ok_and(|v| !v.trim().is_empty()) {
+            st.store
+                .settings_put(&json!({"acme_email": "ops@example.com"}))
+                .unwrap();
+        } else {
+            let e = proxy_host_ssl_h(
+                State(st.clone()),
+                admin.clone(),
+                Path(host_id),
+                Some(Json(json!({"force_ssl": true}))),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e.0, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(st.store.list(Kind::Certificates).unwrap().len(), 0);
+            let host = st.store.get(Kind::ProxyHosts, host_id).unwrap().unwrap();
+            assert_eq!(host["ssl_forced"], true, "host untouched on email failure");
+            st.store
+                .settings_put(&json!({"acme_email": "ops@example.com"}))
+                .unwrap();
+        }
+
+        // With an email: issuance queues, but the certificate is
+        // NOT attached and Force SSL is NOT enabled yet — HTTP
+        // keeps serving until the ACME publish hook activates it.
         let out = proxy_host_ssl_h(
             State(st.clone()),
             admin.clone(),
@@ -6159,17 +6663,19 @@ mod tests {
         .unwrap();
         assert_eq!(out.0["status"], "queued");
         assert_eq!(out.0["certificate_created"], true);
-        assert_eq!(out.0["ssl_forced"], true);
+        assert_eq!(out.0["attached"], false);
+        assert_eq!(out.0["ssl_forced"], false);
+        assert_eq!(out.0["pending_ssl_forced"], true);
         let cert_id = out.0["certificate_id"].as_i64().unwrap();
         let host = st.store.get(Kind::ProxyHosts, host_id).unwrap().unwrap();
-        assert_eq!(host["certificate_id"], cert_id);
-        assert_eq!(host["ssl_forced"], true);
-        let cert = st.store.get(Kind::Certificates, cert_id).unwrap().unwrap();
-        assert_eq!(cert["provider"], "letsencrypt");
-        assert_eq!(cert["domain_names"][0], "mail.example.com");
+        assert_eq!(host["certificate_id"], Value::Null);
+        assert_eq!(host["ssl_forced"], false);
+        assert_eq!(host["pending_certificate_id"], cert_id);
+        assert_eq!(host["pending_ssl_forced"], true);
         assert!(st.store.acme_has_active(cert_id).unwrap());
 
-        // Second click reuses the same cert and does not double-queue.
+        // Second click with force_ssl=false: same cert, no double
+        // queue, pending intent updated, live host stays unforced.
         let out = proxy_host_ssl_h(
             State(st.clone()),
             admin.clone(),
@@ -6181,6 +6687,8 @@ mod tests {
         assert_eq!(out.0["certificate_id"], cert_id);
         assert_eq!(out.0["certificate_created"], false);
         assert_eq!(out.0["status"], "already-queued");
+        assert_eq!(out.0["pending_ssl_forced"], false);
+        assert_eq!(out.0["ssl_forced"], false);
         assert_eq!(st.store.list(Kind::Certificates).unwrap().len(), 1);
 
         // Wildcard hosts are refused (HTTP-01 cannot validate them).
@@ -6195,6 +6703,81 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.0, StatusCode::UNPROCESSABLE_ENTITY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn one_click_ssl_valid_cert_attaches_without_queueing_renewal() {
+        let (st, dir) = test_state("one-click-valid");
+        let admin_id = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, admin_id);
+        // A valid, far-from-expiry LE certificate on disk
+        // (fixture A: a.example.com, 2026-2036).
+        let cert_doc = json!({
+            "id": 0, "domain_names": ["a.example.com"],
+            "provider": "letsencrypt", "expires_at": "2036-12-08T06:52:42Z",
+            "auto_renew": true, "enabled": true
+        });
+        let cert_id = st
+            .store
+            .insert(Kind::Certificates, &cert_doc, true)
+            .unwrap();
+        st.store.patch_id(Kind::Certificates, cert_id).unwrap();
+        std::fs::create_dir_all(dir.join("certs")).unwrap();
+        std::fs::write(
+            dir.join(format!("certs/{cert_id}.crt")),
+            crate::fixtures::CERT_A,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("certs/{cert_id}.key")),
+            crate::fixtures::KEY_A,
+        )
+        .unwrap();
+        let host_doc = json!({
+            "id": 0, "domain_names": ["a.example.com"],
+            "forward_scheme": "http", "forward_host": "127.0.0.1",
+            "forward_port": 8080, "certificate_id": null,
+            "ssl_forced": false, "enabled": true
+        });
+        let host_id = st.store.insert(Kind::ProxyHosts, &host_doc, true).unwrap();
+        st.store.patch_id(Kind::ProxyHosts, host_id).unwrap();
+
+        // No ACME email needed: nothing will be issued.
+        let out = proxy_host_ssl_h(
+            State(st.clone()),
+            admin.clone(),
+            Path(host_id),
+            Some(Json(json!({"force_ssl": true}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.0["status"], "active");
+        assert_eq!(out.0["attached"], true);
+        assert_eq!(out.0["ssl_forced"], true);
+        assert!(
+            !st.store.acme_has_active(cert_id).unwrap(),
+            "no renewal queued"
+        );
+        let host = st.store.get(Kind::ProxyHosts, host_id).unwrap().unwrap();
+        assert_eq!(host["certificate_id"], cert_id);
+        assert_eq!(host["ssl_forced"], true);
+
+        // force_ssl=false really applies on the attached host.
+        let out = proxy_host_ssl_h(
+            State(st.clone()),
+            admin,
+            Path(host_id),
+            Some(Json(json!({"force_ssl": false}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.0["status"], "active");
+        assert_eq!(out.0["ssl_forced"], false);
+        let host = st.store.get(Kind::ProxyHosts, host_id).unwrap().unwrap();
+        assert_eq!(host["certificate_id"], cert_id);
+        assert_eq!(host["ssl_forced"], false);
+        assert!(!st.store.acme_has_active(cert_id).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6216,9 +6799,11 @@ mod tests {
         assert_eq!(status.0["setup_token_required"], true);
         // Missing and wrong tokens are refused; no admin is created.
         for bad_token in [None, Some("wrong-token-000000")] {
-            let e = setup_h(State(st.clone()), body(bad_token)).await.unwrap_err();
+            let e = setup_h(State(st.clone()), body(bad_token))
+                .await
+                .unwrap_err();
             assert_eq!(e.0, StatusCode::FORBIDDEN);
-            assert_eq!(e.1.0["error"], "setup_token_required");
+            assert_eq!(e.1 .0["error"], "setup_token_required");
         }
         assert_eq!(st.store.user_count().unwrap(), 0);
         // Correct token creates the admin.
@@ -6294,12 +6879,7 @@ mod tests {
         assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
         let r = user_delete_h(State(st.clone()), viewer.clone(), Path(viewer_id)).await;
         assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
-        let r = settings_put_h(
-            State(st.clone()),
-            viewer.clone(),
-            Json(json!({"x": 1})),
-        )
-        .await;
+        let r = settings_put_h(State(st.clone()), viewer.clone(), Json(json!({"x": 1}))).await;
         assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
         // Non-admin: private-key download refuses with 403 (gate runs
         // before any file access, so a nonexistent cert still yields 403).
@@ -6308,13 +6888,11 @@ mod tests {
 
         // Admin passes the gates.
         assert!(users_list_h(State(st.clone()), admin.clone()).await.is_ok());
-        assert!(settings_put_h(
-            State(st.clone()),
-            admin.clone(),
-            Json(json!({"x": 1})),
-        )
-        .await
-        .is_ok());
+        assert!(
+            settings_put_h(State(st.clone()), admin.clone(), Json(json!({"x": 1})),)
+                .await
+                .is_ok()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6418,7 +6996,9 @@ mod tests {
         let r = user_create_h(
             State(st.clone()),
             admin.clone(),
-            Json(json!({"email":"b@x.com","name":"B","password":"password-9","roles":["superuser"]})),
+            Json(
+                json!({"email":"b@x.com","name":"B","password":"password-9","roles":["superuser"]}),
+            ),
         )
         .await;
         assert_eq!(r.unwrap_err().0, StatusCode::BAD_REQUEST);
@@ -6491,10 +7071,18 @@ mod tests {
         let listed = list_h(State(st.clone()), admin.clone(), Kind::AccessLists)
             .await
             .unwrap();
-        assert_eq!(listed.0[0]["auth_items"][0]["password"], json!(PASSWORD_MASK));
-        let got = get_h(State(st.clone()), admin.clone(), Kind::AccessLists, Path(id))
-            .await
-            .unwrap();
+        assert_eq!(
+            listed.0[0]["auth_items"][0]["password"],
+            json!(PASSWORD_MASK)
+        );
+        let got = get_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::AccessLists,
+            Path(id),
+        )
+        .await
+        .unwrap();
         assert_eq!(got.0["auth_items"][0]["password"], json!(PASSWORD_MASK));
 
         // Update round-trip with the mask keeps the stored hash.
@@ -6652,10 +7240,14 @@ mod tests {
         .await
         .unwrap();
         let al_id = created.0["id"].as_i64().unwrap();
-        let (status, body) =
-            toggle_h(State(st.clone()), admin.clone(), Kind::AccessLists, Path(al_id))
-                .await
-                .unwrap_err();
+        let (status, body) = toggle_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::AccessLists,
+            Path(al_id),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body.0["error"], json!("this resource cannot be toggled"));
         let stored = st.store.get(Kind::AccessLists, al_id).unwrap().unwrap();
@@ -6741,6 +7333,28 @@ mod tests {
         let cert_id = created.0["id"].as_i64().unwrap();
         let stored = st.store.get(Kind::Certificates, cert_id).unwrap().unwrap();
         assert_eq!(stored["expires_at"], json!("2036-12-08T06:52:42Z"));
+
+        // A letsencrypt record queues issuance at create: without a
+        // valid ACME email it is refused before anything is stored
+        // (skip the refusal half when the env provides the email).
+        if !std::env::var("PPM_ACME_EMAIL").is_ok_and(|v| !v.trim().is_empty()) {
+            let refused = create_h(
+                State(st.clone()),
+                admin.clone(),
+                Kind::Certificates,
+                Json(json!({
+                    "id": 0, "domain_names": ["b.example.com"],
+                    "provider": "letsencrypt", "expires_at": null,
+                    "auto_renew": true
+                })),
+            )
+            .await;
+            assert_eq!(refused.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(st.store.list(Kind::Certificates).unwrap().len(), 1);
+        }
+        st.store
+            .settings_put(&json!({"acme_email": "ops@example.com"}))
+            .unwrap();
 
         // Update path: a letsencrypt record (expires_at null) switched
         // to a custom upload gains the expiry from the new PEM.
@@ -6896,10 +7510,15 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
 
         // Setup: secret is pending, login still issues a session token.
-        let r = twofa_setup_h(State(st.clone()), auth.clone()).await.unwrap();
+        let r = twofa_setup_h(State(st.clone()), auth.clone())
+            .await
+            .unwrap();
         let secret = r.0["secret"].as_str().unwrap().to_string();
         assert_eq!(secret.len(), 32);
-        assert!(r.0["otpauth_url"].as_str().unwrap().starts_with("otpauth://totp/"));
+        assert!(r.0["otpauth_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("otpauth://totp/"));
         assert!(r.0["qr_svg"].as_str().unwrap().contains("<svg"));
         let login = login_h(
             State(st.clone()),
@@ -6909,7 +7528,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(login.0.get("token").is_some(), "pending secret must not gate login");
+        assert!(
+            login.0.get("token").is_some(),
+            "pending secret must not gate login"
+        );
 
         // Wrong code cannot enable.
         assert!(twofa_enable_h(
@@ -6931,7 +7553,9 @@ mod tests {
         let codes: Vec<String> = serde_json::from_value(r.0["recovery_codes"].clone()).unwrap();
         assert_eq!(codes.len(), 8);
         // Second enable / second setup -> 409.
-        let e = twofa_setup_h(State(st.clone()), auth.clone()).await.unwrap_err();
+        let e = twofa_setup_h(State(st.clone()), auth.clone())
+            .await
+            .unwrap_err();
         assert_eq!(e.0, StatusCode::CONFLICT);
 
         // Login now returns a challenge, never a session token.
@@ -7029,8 +7653,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let new_codes: Vec<String> =
-            serde_json::from_value(r.0["recovery_codes"].clone()).unwrap();
+        let new_codes: Vec<String> = serde_json::from_value(r.0["recovery_codes"].clone()).unwrap();
         assert_eq!(new_codes.len(), 8);
         assert_ne!(new_codes, codes);
 
@@ -7069,7 +7692,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[tokio::test]
     async fn viewer_and_user_are_read_only_for_resources_and_logs() {
         // Audit S1/S9: viewer/user cannot mutate resources or read
@@ -7081,9 +7703,22 @@ mod tests {
         for id in [viewer_id, user_id] {
             let a = auth_of(&st, id);
             let body = json!({"domain_names": ["x.example.com"]});
-            let r = create_h(State(st.clone()), a.clone(), Kind::DeadHosts, Json(body.clone())).await;
+            let r = create_h(
+                State(st.clone()),
+                a.clone(),
+                Kind::DeadHosts,
+                Json(body.clone()),
+            )
+            .await;
             assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
-            let r = update_h(State(st.clone()), a.clone(), Kind::DeadHosts, Path(1), Json(body)).await;
+            let r = update_h(
+                State(st.clone()),
+                a.clone(),
+                Kind::DeadHosts,
+                Path(1),
+                Json(body),
+            )
+            .await;
             assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
             let r = delete_h(State(st.clone()), a.clone(), Kind::DeadHosts, Path(1)).await;
             assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
@@ -7106,7 +7741,9 @@ mod tests {
             let r = system_h(State(st.clone()), a.clone()).await;
             assert_eq!(r.unwrap_err().0, StatusCode::FORBIDDEN);
             // Reads still work.
-            assert!(list_h(State(st.clone()), a.clone(), Kind::ProxyHosts).await.is_ok());
+            assert!(list_h(State(st.clone()), a.clone(), Kind::ProxyHosts)
+                .await
+                .is_ok());
             assert!(dashboard_h(State(st.clone()), a).await.is_ok());
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -7118,16 +7755,37 @@ mod tests {
         let (st, dir) = test_state("settings-merge");
         let admin_id = make_user(&st, "admin@x.com", &["admin"]);
         let admin = auth_of(&st, admin_id);
-        settings_put_h(State(st.clone()), admin.clone(),
-            Json(json!({"allow_private_upstreams": true, "session_timeout_hours": 9})))
-            .await.unwrap();
-        let out = settings_put_h(State(st.clone()), admin.clone(),
-            Json(json!({"session_timeout_hours": 3}))).await.unwrap();
-        assert_eq!(out.0["allow_private_upstreams"], json!(true), "partial PUT must not delete other keys");
+        settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"allow_private_upstreams": true, "session_timeout_hours": 9})),
+        )
+        .await
+        .unwrap();
+        let out = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"session_timeout_hours": 3})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out.0["allow_private_upstreams"],
+            json!(true),
+            "partial PUT must not delete other keys"
+        );
         assert_eq!(out.0["session_timeout_hours"], json!(3));
-        let out = settings_put_h(State(st.clone()), admin.clone(),
-            Json(json!({"allow_private_upstreams": null}))).await.unwrap();
-        assert!(out.0.get("allow_private_upstreams").is_none(), "explicit null deletes");
+        let out = settings_put_h(
+            State(st.clone()),
+            admin.clone(),
+            Json(json!({"allow_private_upstreams": null})),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.0.get("allow_private_upstreams").is_none(),
+            "explicit null deletes"
+        );
         assert_eq!(out.0["session_timeout_hours"], json!(3));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7138,29 +7796,63 @@ mod tests {
         let admin_id = make_user(&st, "Admin@X.com", &["admin"]);
         // Stored normalized; lookup case-insensitive.
         assert!(st.store.user_by_email("ADMIN@x.COM").unwrap().is_some());
-        assert_eq!(st.store.user_by_id(admin_id).unwrap().unwrap().email, "admin@x.com");
+        assert_eq!(
+            st.store.user_by_id(admin_id).unwrap().unwrap().email,
+            "admin@x.com"
+        );
         let admin = auth_of(&st, admin_id);
         // Demote last admin -> 409. Disable last admin -> 409.
-        let r = user_update_h(State(st.clone()), admin.clone(), Path(admin_id),
-            Json(json!({"name": "A", "roles": ["user"]}))).await;
+        let r = user_update_h(
+            State(st.clone()),
+            admin.clone(),
+            Path(admin_id),
+            Json(json!({"name": "A", "roles": ["user"]})),
+        )
+        .await;
         assert_eq!(r.unwrap_err().0, StatusCode::CONFLICT);
         let r = user_toggle_h(State(st.clone()), admin.clone(), Path(admin_id)).await;
         assert_eq!(r.unwrap_err().0, StatusCode::CONFLICT);
         // Second admin: demotion works and revokes the target's sessions.
         let admin2 = make_user(&st, "admin2@x.com", &["admin"]);
-        let token = issue_token(&st.jwt_secret, admin2, "admin2@x.com",
-            crate::stepup::session_version(&st.store, admin2)).unwrap();
+        let token = issue_token(
+            &st.jwt_secret,
+            admin2,
+            "admin2@x.com",
+            crate::stepup::session_version(&st.store, admin2),
+        )
+        .unwrap();
         assert!(extract(&st, &token).await.is_ok());
-        user_update_h(State(st.clone()), admin.clone(), Path(admin2),
-            Json(json!({"name": "B", "roles": ["viewer"]}))).await.unwrap();
-        assert_eq!(extract(&st, &token).await.unwrap_err(), StatusCode::UNAUTHORIZED);
+        user_update_h(
+            State(st.clone()),
+            admin.clone(),
+            Path(admin2),
+            Json(json!({"name": "B", "roles": ["viewer"]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            extract(&st, &token).await.unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
         // Toggle disable+enable does not revive old tokens.
         let user_id = make_user(&st, "u@x.com", &["user"]);
-        let token = issue_token(&st.jwt_secret, user_id, "u@x.com",
-            crate::stepup::session_version(&st.store, user_id)).unwrap();
-        user_toggle_h(State(st.clone()), admin.clone(), Path(user_id)).await.unwrap();
-        user_toggle_h(State(st.clone()), admin.clone(), Path(user_id)).await.unwrap();
-        assert_eq!(extract(&st, &token).await.unwrap_err(), StatusCode::UNAUTHORIZED);
+        let token = issue_token(
+            &st.jwt_secret,
+            user_id,
+            "u@x.com",
+            crate::stepup::session_version(&st.store, user_id),
+        )
+        .unwrap();
+        user_toggle_h(State(st.clone()), admin.clone(), Path(user_id))
+            .await
+            .unwrap();
+        user_toggle_h(State(st.clone()), admin.clone(), Path(user_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            extract(&st, &token).await.unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7175,20 +7867,34 @@ mod tests {
         }
         lim.record_account_failure("a@x.com", t0 + 30);
         assert!(lim.is_account_locked("a@x.com", false, t0 + 30));
-        assert!(!lim.is_account_locked("a@x.com", true, t0 + 30), "whitelisted IP never soft-locked");
+        assert!(
+            !lim.is_account_locked("a@x.com", true, t0 + 30),
+            "whitelisted IP never soft-locked"
+        );
         assert!(!lim.is_account_locked("a@x.com", false, t0 + 30 + 15 * 60 + 1));
         assert_eq!(account_failure_delay(15), Duration::from_millis(0));
         assert_eq!(account_failure_delay(17), Duration::from_millis(1000));
         // S5: TOTP counter replay + challenge single-use.
         let tl = TotpLimiter::new();
         assert!(tl.check_and_record_totp_counter(7, 100));
-        assert!(!tl.check_and_record_totp_counter(7, 100), "same code replay");
-        assert!(!tl.check_and_record_totp_counter(7, 99), "older window replay");
+        assert!(
+            !tl.check_and_record_totp_counter(7, 100),
+            "same code replay"
+        );
+        assert!(
+            !tl.check_and_record_totp_counter(7, 99),
+            "older window replay"
+        );
         assert!(tl.check_and_record_totp_counter(7, 101));
         assert!(tl.consume_challenge("jti-1", t0 + 300, t0));
-        assert!(!tl.consume_challenge("jti-1", t0 + 300, t0), "challenge replay");
+        assert!(
+            !tl.consume_challenge("jti-1", t0 + 300, t0),
+            "challenge replay"
+        );
         // S8 generic verify budget.
-        for _ in 0..5 { tl.record_failure_key("pw|7", t0); }
+        for _ in 0..5 {
+            tl.record_failure_key("pw|7", t0);
+        }
         assert!(tl.is_locked_key("pw|7", t0));
         tl.record_success_key("pw|7");
         assert!(!tl.is_locked_key("pw|7", t0));
@@ -7280,8 +7986,12 @@ mod tests {
         )));
 
         assert!(error_leaks_internal("database is locked"));
-        assert!(error_leaks_internal("UNIQUE constraint failed: users.email"));
-        assert!(error_leaks_internal("open /data/database.sqlite: os error 13"));
+        assert!(error_leaks_internal(
+            "UNIQUE constraint failed: users.email"
+        ));
+        assert!(error_leaks_internal(
+            "open /data/database.sqlite: os error 13"
+        ));
         assert!(!error_leaks_internal("email already in use"));
         assert!(!error_leaks_internal("step_up_required"));
 
@@ -7313,7 +8023,10 @@ mod tests {
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(body)
             .unwrap();
-        step_up_gate(st, req).await.map(|_| ()).map_err(|r| r.status())
+        step_up_gate(st, req)
+            .await
+            .map(|_| ())
+            .map_err(|r| r.status())
     }
 
     #[tokio::test]
@@ -7337,7 +8050,9 @@ mod tests {
 
         // Enable TOTP for the admin (revokes pre-2FA sessions; the
         // enable response carries the fresh token).
-        let setup = twofa_setup_h(State(st.clone()), admin.clone()).await.unwrap();
+        let setup = twofa_setup_h(State(st.clone()), admin.clone())
+            .await
+            .unwrap();
         let secret = setup.0["secret"].as_str().unwrap().to_string();
         let enabled = twofa_enable_h(
             State(st.clone()),
@@ -7358,13 +8073,21 @@ mod tests {
 
         // Gated delete refused; reads and AI reject pass; AI approve gated.
         assert_eq!(
-            gate_status(&st, Method::DELETE, "/api/proxy-hosts/1", &token, Body::empty())
-                .await,
+            gate_status(
+                &st,
+                Method::DELETE,
+                "/api/proxy-hosts/1",
+                &token,
+                Body::empty()
+            )
+            .await,
             Err(StatusCode::FORBIDDEN)
         );
-        assert!(gate_status(&st, Method::GET, "/api/proxy-hosts", &token, Body::empty())
-            .await
-            .is_ok());
+        assert!(
+            gate_status(&st, Method::GET, "/api/proxy-hosts", &token, Body::empty())
+                .await
+                .is_ok()
+        );
         assert!(gate_status(
             &st,
             Method::POST,
@@ -7424,10 +8147,17 @@ mod tests {
         assert!(actions.iter().any(|a| a == "step_up_failed"));
 
         // Expired window gates again.
-        st.step_up.mark(admin_id, now_unix() - crate::stepup::STEP_UP_TTL_SECS - 1);
+        st.step_up
+            .mark(admin_id, now_unix() - crate::stepup::STEP_UP_TTL_SECS - 1);
         assert_eq!(
-            gate_status(&st, Method::DELETE, "/api/proxy-hosts/1", &token, Body::empty())
-                .await,
+            gate_status(
+                &st,
+                Method::DELETE,
+                "/api/proxy-hosts/1",
+                &token,
+                Body::empty()
+            )
+            .await,
             Err(StatusCode::FORBIDDEN)
         );
 
@@ -7445,10 +8175,18 @@ mod tests {
         .await
         .unwrap();
         let fresh = changed.0["token"].as_str().unwrap().to_string();
-        assert_eq!(extract(&st, &token).await.unwrap_err(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            extract(&st, &token).await.unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
         assert!(extract(&st, &fresh).await.is_ok());
-        let settings = settings_get_h(State(st.clone()), admin.clone()).await.unwrap();
-        assert!(settings.0.get(crate::stepup::SESSION_VERSIONS_KEY).is_none());
+        let settings = settings_get_h(State(st.clone()), admin.clone())
+            .await
+            .unwrap();
+        assert!(settings
+            .0
+            .get(crate::stepup::SESSION_VERSIONS_KEY)
+            .is_none());
         let version_before = crate::stepup::session_version(&st.store, admin_id);
         let _ = settings_put_h(
             State(st.clone()),

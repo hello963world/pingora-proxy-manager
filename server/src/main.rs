@@ -13,18 +13,20 @@
 //!                   Let's Encrypt account + directory (see acme.rs)
 
 mod access;
-mod ai;
 mod acme;
+mod ai;
 mod api;
-#[cfg(test)]
-mod fixtures;
 mod auth;
+mod branding;
+mod certs;
 mod checklists;
-mod compress;
 mod cloudflare;
+mod compress;
 mod crypto;
 mod ddos;
 mod errpage;
+#[cfg(test)]
+mod fixtures;
 mod geoip;
 mod model;
 mod panel;
@@ -51,6 +53,17 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// Port from a listen address (`0.0.0.0:8080`, `[::]:8443`), for
+/// X-Forwarded-Port. Falls back to the scheme default when the
+/// address carries no parseable port.
+fn listen_port(addr: &str, default: u16) -> u16 {
+    addr.rsplit(':')
+        .next()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(default)
+}
+
 fn main() {
     env_logger::init();
     let data_dir = PathBuf::from(env_or("PPM_DATA_DIR", "/data"));
@@ -61,12 +74,16 @@ fn main() {
     let store = Arc::new(Store::open(&data_dir).expect("open store"));
     let jwt_secret = store::load_or_create_jwt_secret(&data_dir).expect("jwt secret");
 
-    // Initial snapshot: from disk if present, otherwise generated from DB.
+    // Initial snapshot: ALWAYS rebuilt from the DB at boot. A
+    // snapshot.json left by a previous process may predate the
+    // last mutations (crash between DB write and snapshot write,
+    // restored backup); serving it would resurrect deleted hosts
+    // and drop new ones. Fail closed if the rebuild fails.
     let snapshot_path = data_dir.join("snapshot.json");
-    if !snapshot_path.exists() {
-        store.write_snapshot().expect("write initial snapshot");
-    }
-    let initial = proxy::load_snapshot(&snapshot_path).unwrap_or_default();
+    store
+        .write_snapshot()
+        .expect("rebuild snapshot from DB at boot");
+    let initial = proxy::load_snapshot(&snapshot_path).expect("load freshly rebuilt snapshot");
     let snapshot: SharedSnapshot = Arc::new(RwLock::new(initial));
 
     // GeoIP country database (Wave G geo routing): load the DB-IP
@@ -218,6 +235,7 @@ fn main() {
         ManagerProxy {
             snapshot: snapshot.clone(),
             tls: true,
+            listen_port: listen_port(&https_addr, 443),
             data_dir: data_dir.clone(),
             challenges: challenges.clone(),
             reqlog: reqlog.clone(),
@@ -231,6 +249,7 @@ fn main() {
         ManagerProxy {
             snapshot,
             tls: false,
+            listen_port: listen_port(&http_addr, 80),
             data_dir,
             challenges,
             reqlog,

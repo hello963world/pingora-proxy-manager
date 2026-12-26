@@ -33,6 +33,10 @@
 <tr><td>HSTS برای زیردامنه‌ها</td><td>پرچم <code dir="ltr">includeSubDomains</code> برای هدر HSTS</td><td>خاموش</td></tr>
 <tr><td>مسدودسازی اکسپلویت‌های رایج</td><td>الگوهای رایج حمله در مسیر و کوئری درخواست (از جمله الگوهای تزریق و پیمایش مسیر، با رمزگشایی دولایه) مسدود می‌شوند</td><td>روشن</td></tr>
 <tr><td>پشتیبانی WebSocket</td><td>اتصال‌های WebSocket (هدرهای Upgrade) به مقصد عبور داده می‌شوند</td><td>خاموش</td></tr>
+<tr><td>فشرده‌سازی</td><td>پاسخ‌های آپ‌استریم با Brotli/gzip طبق <code dir="ltr">Accept-Encoding</code> فشرده می‌شوند (شامل WASM)؛ هرگز <code dir="ltr">text/event-stream</code>، Range، HEAD، <code dir="ltr">no-transform</code> یا بدنهٔ ازقبل‌کدشده</td><td>روشن</td></tr>
+<tr><td>هدرهای کش</td><td>وقتی آپ‌استریم <code dir="ltr">Cache-Control</code> نفرستد: immutable یک‌ساله فقط برای فایل واقعاً هش‌دار، <code dir="ltr">no-cache</code> برای HTML؛ هرگز زیر <code dir="ltr">/api/</code> یا روی پاسخ Cookie/Authorization/Set-Cookie؛ سیاست آپ‌استریم هرگز بازنویسی نمی‌شود</td><td>روشن</td></tr>
+<tr><td>سد سخت‌گیرانه اسکنر</td><td>پروب‌های <code dir="ltr">*.php*</code> و <code dir="ltr">*.asp*</code> و <code dir="ltr">*.cgi*</code> و <code dir="ltr">wp-*</code> قبل از آپ‌استریم 403 می‌گیرند؛ فقط برای هاست‌های غیر PHP/وردپرس</td><td>خاموش</td></tr>
+<tr><td>برندینگ هاست</td><td>سرو <code dir="ltr">/logo.svg</code> و <code dir="ltr">/favicon.ico</code> و <code dir="ltr">/apple-touch-icon.png</code> و <code dir="ltr">/site.webmanifest</code> و <code dir="ltr">/nastaro/*</code> از <code dir="ltr">&lt;data&gt;/branding/&lt;host-id&gt;/</code> و بازنویسی عنوان/آیکون HTML و تزریق <code dir="ltr">/nastaro/branding.js</code> (هرگز روی مسیرهای API/JMAP/auth؛ محدود و fail-safe)</td><td>خاموش</td></tr>
 </tbody>
 </table>
 <div class="callout">
@@ -75,6 +79,9 @@
 <tr><td>محافظت بات</td><td>بازدیدکنندگان آی‌پی دیتاسنتری پیش از رسیدن به این هاست باید از چالش بات بگذرند. صفحهٔ <a href="#/stealth-bot">پنهان‌سازی پنل و محافظت بات</a> را ببینید</td><td>خاموش</td></tr>
 </tbody>
 </table>
+
+<h2>SSL یک‌کلیکه</h2>
+<p>دکمهٔ SSL هر ردیف برای دامنه‌های هاست گواهی Let's Encrypt درخواست می‌کند. ایمیل ACME اول بررسی می‌شود؛ ایمیل مفقود/نامعتبر بلافاصله خطا می‌دهد و چیزی تغییر نمی‌کند. گواهی معتبر بیرون از پنجرهٔ تمدید فوراً وصل می‌شود و تمدید صف نمی‌شود. در غیر این صورت صدور صف می‌شود و پنل وضعیت واقعی صدور را poll می‌کند: گواهی و Force SSL <strong>فقط بعد از صدور موفق</strong> اعمال می‌شوند و تا آن لحظه — و در صورت شکست — HTTP سرو می‌شود. Force SSL دقیقاً همان سوییچ بالاست؛ وصل‌کردن گواهی به‌تنهایی هرگز HTTP را ریدایرکت نمی‌کند.</p>
 
 <h2>مثال</h2>
 <p>سرویسی روی سرور داخلی با آدرس <code dir="ltr">10.0.0.5:8080</code> اجرا می‌شود و باید با دامنهٔ <code dir="ltr">app.example.com</code> در دسترس باشد:</p>

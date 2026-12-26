@@ -6,7 +6,7 @@
 <table>
 <thead><tr><th>Item</th><th>Value</th></tr></thead>
 <tbody>
-<tr><td>Image</td><td><code>pingora-proxy-manager:0.1.0</code></td></tr>
+<tr><td>Image</td><td><code>pingora-proxy-manager:0.1.1</code></td></tr>
 <tr><td>Ports</td><td><code>80:80</code> and <code>443:443</code> public; <code>127.0.0.1:81:81</code> — the management port is bound only to the host's localhost</td></tr>
 <tr><td>Volume</td><td>Named volume <code>ppm-data</code> mounted at <code>/data</code> (no bind mounts, no <code>chown</code>)</td></tr>
 <tr><td>Restart</td><td><code>unless-stopped</code></td></tr>
@@ -14,7 +14,8 @@
 <tr><td>Environment</td><td><code>PPM_ACME_EMAIL</code> passed through from the host environment; empty disables issuance</td></tr>
 </tbody>
 </table>
-<pre><code>PPM_ACME_EMAIL=you@example.com docker compose up -d --build
+<pre><code>docker build -t pingora-proxy-manager:0.1.1 .
+PPM_ACME_EMAIL=you@example.com docker compose up -d
 curl -fsS http://127.0.0.1:81/api/health</code></pre>
 <div class="callout"><p>Never expose port 81 directly to the internet. Remote management access must go through an SSH tunnel or a VPN: <code>ssh -L 81:127.0.0.1:81 &lt;server&gt;</code>, then open <code>http://127.0.0.1:81</code> — or give the panel its own HTTPS domain (see <a href="#/panel-domain">Panel Domain</a>). To limit resource usage on small hosts, set caps as well: <code>--memory 512m --cpus 1</code>.</p></div>
 

@@ -1,5 +1,5 @@
 <h1>AI Assistant</h1>
-<p>The in-panel assistant is a chat that can read your live panel state and propose changes — hosts, certificates, settings, Cloudflare, logs, security, checklists — across 60 tools. It never changes anything on its own: every write is a confirmation card you approve or reject in the chat, and approving requires OTP step-up when two-factor authentication is on. Conversations are archived, encrypted at rest, and the assistant answers in the language you write in, briefly and to the point.</p>
+<p>The in-panel assistant is a chat that can read your live panel state and propose changes — hosts, certificates, settings, Cloudflare, logs, security, checklists — across 63 tools. It never changes anything on its own: every write is a confirmation card you approve or reject in the chat, and approving requires OTP step-up when two-factor authentication is on. Conversations are archived, encrypted at rest, and the assistant answers in the language you write in, briefly and to the point.</p>
 
 <h2>Providers</h2>
 <p>Nine providers are built in — OpenAI, Anthropic, Google Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, and Mistral — each with an editable base URL and model, plus custom OpenAI- or Anthropic-compatible endpoints. Add your API key on the Assistant page; keys are stored server-side only, encrypted, and shown masked. The first usable provider becomes the default; you can switch provider or model per conversation, and test a provider's connection before chatting. Without a key, the widget shows a setup state linking to the providers list.</p>
@@ -14,7 +14,7 @@
 <tr><td>Checklists</td><td>Evaluates a category for a domain, proposes the fixable items, and applies them after your approval</td></tr>
 </tbody>
 </table>
-<p>Deliberately absent: toggling access lists/certificates (they have no enabled state) and creating or editing certificates — those stay in the panel forms. The assistant also refuses off-topic requests in one short sentence; it is scoped to your panel, hosts, certificates, settings, Cloudflare, logs, and security.</p>
+<p>Deliberately absent: toggling access lists/certificates (they have no enabled state). Creating or editing certificates goes through the same validation as the panel: Let's Encrypt records validate the ACME email and queue issuance, custom records validate the PEM pair. The assistant also refuses off-topic requests in one short sentence; it is scoped to your panel, hosts, certificates, settings, Cloudflare, logs, and security.</p>
 
 <h2>Chat and Archive</h2>
 <p>The floating button opens a drawer that survives page navigation; the Assistant page holds the full archive and provider management. Transcripts lazy-load (latest 30 messages first, older on scroll), pending confirmation cards survive reloads, and direction follows your language — message text itself is auto-directional, code stays LTR. A first-visit announcement introduces the assistant once.</p>

@@ -12,7 +12,7 @@
 //!
 //! Every handler here is admin-only (see api.rs `require_admin`).
 
-use crate::api::{bad, err, prepare, require_admin, write_cert_files, ApiResult, AuthUser};
+use crate::api::{bad, err, prepare, require_admin, ApiResult, AuthUser};
 use crate::store::{Kind, Store};
 use crate::validate;
 use axum::{
@@ -42,20 +42,20 @@ pub fn stored_token(store: &Store) -> Option<String> {
 /// Merge (or remove, on `None`) the token key in the settings
 /// document, preserving every other setting.
 fn store_token(store: &Store, token: Option<&str>) -> Result<(), String> {
-    let mut s = store.settings_get()?;
-    if !s.is_object() {
-        s = json!({});
-    }
-    let obj = s.as_object_mut().expect("settings doc checked as object");
-    match token {
-        Some(t) => {
-            obj.insert(TOKEN_KEY.to_string(), json!(t));
+    let token = token.map(str::to_string);
+    store.settings_mutate(|s| {
+        let obj = s.as_object_mut().expect("settings doc is an object");
+        match &token {
+            Some(t) => {
+                obj.insert(TOKEN_KEY.to_string(), json!(t));
+            }
+            None => {
+                obj.remove(TOKEN_KEY);
+            }
         }
-        None => {
-            obj.remove(TOKEN_KEY);
-        }
-    }
-    store.settings_put(&s)
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Display form of a token: bullets + last 4 characters only.
@@ -137,10 +137,19 @@ async fn cf_call_checked(
     if let Some(b) = body {
         req = req.json(&b);
     }
-    let resp = req.send().await.map_err(|e| CfCheckError::Transport(e.to_string()))?;
-    let parsed: Value = resp.json().await.map_err(|e| CfCheckError::Transport(e.to_string()))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| CfCheckError::Transport(e.to_string()))?;
+    let parsed: Value = resp
+        .json()
+        .await
+        .map_err(|e| CfCheckError::Transport(e.to_string()))?;
     if parsed["success"].as_bool() != Some(true) {
-        let msg = parsed["errors"][0]["message"].as_str().unwrap_or("unknown error").to_string();
+        let msg = parsed["errors"][0]["message"]
+            .as_str()
+            .unwrap_or("unknown error")
+            .to_string();
         return Err(CfCheckError::Api(msg));
     }
     Ok(parsed)
@@ -187,7 +196,6 @@ fn require_cf_id(id: &str) -> Result<(), (StatusCode, Json<Value>)> {
         Err(bad("invalid_cloudflare_id"))
     }
 }
-
 
 // ---------- status / token ----------
 
@@ -336,9 +344,7 @@ pub async fn zones_h(State(st): State<Arc<crate::api::AppState>>, auth: AuthUser
 
 // ---------- DNS records ----------
 
-const DNS_TYPES: [&str; 9] = [
-    "A", "AAAA", "CNAME", "MX", "TXT", "SRV", "CAA", "NS", "PTR",
-];
+const DNS_TYPES: [&str; 9] = ["A", "AAAA", "CNAME", "MX", "TXT", "SRV", "CAA", "NS", "PTR"];
 
 /// Validate (and normalize to uppercase) a DNS record type.
 pub fn valid_dns_type(raw: &str) -> Option<String> {
@@ -637,8 +643,7 @@ pub async fn purge_h(
         Some(payload),
     )
     .await?;
-    st.store
-        .audit(auth.id, "cloudflare_purge", "cloudflare", 0);
+    st.store.audit(auth.id, "cloudflare_purge", "cloudflare", 0);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -742,10 +747,9 @@ pub(crate) fn generate_csr(
     key_type: &str,
 ) -> Result<(String, String), String> {
     let key_pair = match key_type {
-        "rsa" => rcgen::KeyPair::generate_rsa_for(
-            &rcgen::PKCS_RSA_SHA256,
-            rcgen::RsaKeySize::_2048,
-        ),
+        "rsa" => {
+            rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+        }
         "ecc" => rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256),
         _ => return Err("invalid_key_type".to_string()),
     }
@@ -856,7 +860,7 @@ pub async fn origin_certs_create_h(
     if install {
         // Same validation path as a custom-certificate upload:
         // prepare() validates domains/provider and derives
-        // expires_at from the PEM; write_cert_files() verifies the
+        // expires_at from the PEM; the certificate write plan verifies the
         // key matches the leaf and writes the key mode 0600.
         let doc_body = json!({
             "domain_names": hostnames,
@@ -867,10 +871,19 @@ pub async fn origin_certs_create_h(
         });
         let installed = (|| -> Result<i64, String> {
             let doc = prepare(Kind::Certificates, doc_body.clone(), None, false)?;
+            let plan = crate::api::plan_certificate_write(&st, None, None, &doc, &doc_body)?;
             let enabled = doc["enabled"].as_bool().unwrap_or(true);
-            let id = st.store.insert(Kind::Certificates, &doc, enabled)?;
-            st.store.patch_id(Kind::Certificates, id)?;
-            write_cert_files(&st, id, &doc_body)?;
+            let _guard = st.store.lock_mutations();
+            let id = st.store.insert_with_id(Kind::Certificates, &doc, enabled)?;
+            if let Err(e) =
+                crate::api::apply_certificate_write(&st, id, &plan, "cloudflare origin certificate")
+            {
+                let _ = st.store.delete(Kind::Certificates, id);
+                let _ = std::fs::remove_file(st.store.data_dir.join(format!("certs/{id}.crt")));
+                let _ = std::fs::remove_file(st.store.data_dir.join(format!("certs/{id}.key")));
+                let _ = st.store.write_snapshot();
+                return Err(e);
+            }
             st.store.write_snapshot()?;
             Ok(id)
         })();
@@ -882,7 +895,8 @@ pub async fn origin_certs_create_h(
                     "cloudflare",
                     certificate_id,
                 );
-                st.store.audit(auth.id, "create", "certificates", certificate_id);
+                st.store
+                    .audit(auth.id, "create", "certificates", certificate_id);
                 out["certificate_id"] = json!(certificate_id);
                 out["installed"] = json!(true);
                 return Ok(Json(out));
@@ -995,7 +1009,10 @@ mod tests {
             Some(json!(1800))
         );
         // Numbers do not accept strings.
-        assert_eq!(normalize_setting("browser_cache_ttl", &json!("14400")), None);
+        assert_eq!(
+            normalize_setting("browser_cache_ttl", &json!("14400")),
+            None
+        );
     }
 
     #[test]
@@ -1072,8 +1089,7 @@ mod tests {
             let req = X509Req::from_pem(csr_pem.as_bytes()).unwrap();
             let pubkey = req.public_key().unwrap();
             assert_eq!(req.verify(&pubkey).unwrap(), true, "{key_type}");
-            let pkey =
-                pingora::tls::pkey::PKey::private_key_from_pem(key_pem.as_bytes()).unwrap();
+            let pkey = pingora::tls::pkey::PKey::private_key_from_pem(key_pem.as_bytes()).unwrap();
             assert_eq!(
                 pubkey.public_key_to_der().unwrap(),
                 pkey.public_key_to_der().unwrap(),

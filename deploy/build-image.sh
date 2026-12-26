@@ -49,7 +49,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SERVER_DIR="$PROJECT_ROOT/server"
 WEB_DIR="$PROJECT_ROOT/web"
-IMAGE_TAG="pingora-proxy-manager:0.1.0"
+IMAGE_TAG="pingora-proxy-manager:0.1.1"
 BASE_IMAGE="ubuntu:24.04"
 CRANE="${CRANE:-$HOME/workspace/tools/crane}"
 
@@ -279,7 +279,7 @@ cfg["Env"] = env
 cfg["ExposedPorts"] = {"80/tcp": {}, "81/tcp": {}, "443/tcp": {}}
 labels = cfg.get("Labels") or {}
 labels["org.opencontainers.image.title"] = "pingora-proxy-manager"
-labels["org.opencontainers.image.version"] = "0.1.0"
+labels["org.opencontainers.image.version"] = "0.1.1"
 cfg["Labels"] = labels
 
 new_cfg = json.dumps(config, separators=(",", ":")).encode()

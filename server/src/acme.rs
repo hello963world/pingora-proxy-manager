@@ -147,24 +147,45 @@ pub fn effective_email(store: &Store, cfg: &AcmeConfig) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Whether any ACME contact exists (env or settings) — for the
-/// security-checks page, which has no AcmeConfig at hand.
-pub fn email_configured(store: &Store) -> bool {
-    if std::env::var("PPM_ACME_EMAIL")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    store
-        .settings_get()
+/// The effective ACME contact without an AcmeConfig at hand (env
+/// wins, else the settings document), validated. Issuance entry
+/// points call this BEFORE queueing or mutating anything, so a
+/// missing/invalid contact fails the request immediately with a
+/// clear error instead of queueing work that can only fail in the
+/// worker — and, for one-click SSL, instead of touching the host.
+pub fn configured_email(store: &Store) -> Result<String, String> {
+    let raw = std::env::var("PPM_ACME_EMAIL")
         .ok()
-        .and_then(|d| {
-            d.get(ACME_EMAIL_KEY)
-                .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
-        })
-        .unwrap_or(false)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            store
+                .settings_get()
+                .ok()
+                .and_then(|d| {
+                    d.get(ACME_EMAIL_KEY)
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.trim().to_string())
+                })
+                .filter(|v| !v.is_empty())
+        });
+    let Some(email) = raw else {
+        return Err(
+            "ACME email is not set (Settings -> ACME email, or PPM_ACME_EMAIL); set it before requesting a certificate"
+                .to_string(),
+        );
+    };
+    crate::validate::email(&email).map_err(|_| {
+        "ACME email is invalid (Settings -> ACME email, or PPM_ACME_EMAIL); fix it before requesting a certificate"
+            .to_string()
+    })?;
+    Ok(email)
+}
+
+/// Whether a valid ACME contact exists — for the security-checks
+/// page, which has no AcmeConfig at hand.
+pub fn email_configured(store: &Store) -> bool {
+    configured_email(store).is_ok()
 }
 
 // ---------- HTTP-01 challenge store ----------
@@ -355,6 +376,10 @@ fn apply_failure(store: &Store, req: &AcmeRequest, failure: Failure) {
                 req.certificate_id
             );
             let _ = store.acme_set(req.id, "failed", &msg, 0);
+            // Terminal: pending one-click intents on this
+            // certificate end here with the error recorded on the
+            // host, instead of showing "issuing" forever.
+            fail_pending_hosts(store, req.certificate_id, &msg);
         }
     }
 }
@@ -429,7 +454,9 @@ async fn load_or_create_account(cfg: &AcmeConfig, email: &str) -> Result<Account
                 match builder.from_credentials(creds).await {
                     Ok(account) => return Ok(account),
                     Err(e) => {
-                        log::warn!("stored ACME account could not be restored ({e}); creating a new one");
+                        log::warn!(
+                            "stored ACME account could not be restored ({e}); creating a new one"
+                        );
                     }
                 }
             }
@@ -466,8 +493,7 @@ async fn issue(
             "wildcard domain {w} requires DNS-01 (phase 2); HTTP-01 cannot validate it"
         )));
     }
-    let identifiers: Vec<Identifier> =
-        domains.iter().map(|d| Identifier::Dns(d.clone())).collect();
+    let identifiers: Vec<Identifier> = domains.iter().map(|d| Identifier::Dns(d.clone())).collect();
     let mut order = account
         .new_order(&NewOrder::new(&identifiers))
         .await
@@ -499,10 +525,7 @@ async fn issue(
         let policy = RetryPolicy::new()
             .initial_delay(Duration::from_millis(500))
             .timeout(Duration::from_secs(120));
-        let status = order
-            .poll_ready(&policy)
-            .await
-            .map_err(|e| classify(&e))?;
+        let status = order.poll_ready(&policy).await.map_err(|e| classify(&e))?;
         if status == OrderStatus::Invalid {
             return Err(Failure::NoRetry(
                 "order became invalid: the CA could not validate the challenge(s)".to_string(),
@@ -524,57 +547,269 @@ async fn issue(
     result
 }
 
-/// Write tmp-in-same-dir + rename, so a reader (the CertStore) only
-/// ever sees the old file or the new one, never a half-written one.
-/// Secret files are created 0600 from the first byte.
+/// Write unique-tmp-in-same-dir + fsync + rename, so a reader only
+/// ever sees the old file or the new one, never a half-written one,
+/// and concurrent writers never share a tmp path. Secret files are
+/// created 0600 from the first byte.
 fn write_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
-    let tmp = path.with_extension("tmp-acme");
-    if secret {
-        crate::store::write_file_0600(&tmp, bytes)?;
-    } else {
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+    use std::io::Write;
+    let tmp = path.with_extension(format!("tmp-acme-{}", crate::store::unique_tmp_suffix()));
+    let result = (|| -> Result<(), String> {
+        if secret {
+            crate::store::write_file_0600(&tmp, bytes)?;
+        } else {
+            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(bytes).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+            drop(f);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+            }
         }
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        if let Some(parent) = path.parent() {
+            crate::store::sync_dir(parent);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
+    result
 }
 
-/// Publish a freshly issued pair: parse first (a bad chain must never
-/// replace a working one, ACME.md §7), then atomically swap the files,
-/// then refresh the record's `expires_at` from the certificate itself
-/// (the same inspection the validate endpoint uses) and the snapshot.
-fn publish(store: &Store, cert: &Certificate, issued: &Issued) -> Result<String, String> {
-    let report = crate::api::inspect_certificate(&issued.cert_pem, Some(&issued.key_pem))?;
+/// Outcome of a successful publish. Errors after the pair is on
+/// disk (record refresh, snapshot, one host's activation) are
+/// reported here instead of failing the request: the certificate
+/// IS issued, and retrying would burn a duplicate ACME order.
+pub struct PublishOutcome {
+    pub expires_at: String,
+    pub activated: usize,
+    pub activation_errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Publish a freshly issued pair: inspect first (a bad chain, wrong
+/// purpose or mismatched key must never replace a working pair),
+/// then swap both files atomically with backup/rollback, then
+/// refresh the record, activate pending hosts, attach the panel
+/// certificate and rewrite the snapshot — all under the mutation
+/// lock so a host edit cannot interleave.
+fn publish(store: &Store, cert: &Certificate, issued: &Issued) -> Result<PublishOutcome, String> {
+    let _guard = store.lock_mutations();
+    let report = crate::certs::inspect_certificate(&issued.cert_pem, Some(&issued.key_pem))?;
+    if report["valid"].as_bool() != Some(true)
+        || report["checks"]["key_match"].as_bool() != Some(true)
+    {
+        return Err(format!(
+            "issued certificate failed inspection (valid={}, key_match={}); not publishing",
+            report["valid"], report["checks"]["key_match"]
+        ));
+    }
     let expires = report["expires_at"]
         .as_str()
         .ok_or("issued certificate has no parseable notAfter")?
         .to_string();
-    let crt = store.data_dir.join(format!("certs/{}.crt", cert.id));
-    let key = store.data_dir.join(format!("certs/{}.key", cert.id));
-    write_atomic(&crt, issued.cert_pem.as_bytes(), false)?;
-    write_atomic(&key, issued.key_pem.as_bytes(), true)?;
-    let mut doc = store
-        .get(Kind::Certificates, cert.id)?
-        .ok_or("certificate record vanished during issuance")?;
-    doc["expires_at"] = json!(expires);
-    let enabled = doc["enabled"].as_bool().unwrap_or(true);
-    store.update(Kind::Certificates, cert.id, &doc, enabled)?;
-    // Panel domain hook: when the certificate just issued is the
-    // panel's managed one, bind it to the managed panel host with
-    // Force SSL before the snapshot below is written, so the snapshot
-    // the data plane picks up already routes HTTPS for the panel
-    // domain. A hook failure must not fail the issuance itself.
-    if crate::panel::read_panel_settings(store).certificate_id == Some(cert.id) {
+    let sans: Vec<String> = report["subject_alt_names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Atomic pair swap with backup/rollback (api.rs). A failure
+    // here leaves the previous pair intact and the request may
+    // safely retry — nothing was published yet.
+    crate::api::write_cert_pair_atomic(
+        &store.data_dir,
+        cert.id,
+        &issued.cert_pem,
+        &issued.key_pem,
+    )?;
+    // From here on the new pair is live. Nothing below may fail the
+    // issuance into a retry (that would re-order from the CA);
+    // problems are collected as warnings/activation errors.
+    let mut warnings = Vec::new();
+    match store.get(Kind::Certificates, cert.id) {
+        Ok(Some(mut doc)) => {
+            doc["expires_at"] = json!(expires);
+            doc["updated_at"] = json!(now_unix());
+            let enabled = doc["enabled"].as_bool().unwrap_or(true);
+            if let Err(e) = store.update(Kind::Certificates, cert.id, &doc, enabled) {
+                warnings.push(format!("certificate record refresh failed: {e}"));
+            }
+        }
+        Ok(None) => warnings.push(
+            "certificate record vanished during issuance; files published anyway".to_string(),
+        ),
+        Err(e) => warnings.push(format!("certificate record reload failed: {e}")),
+    }
+    let activation = activate_pending_hosts(store, cert.id, &sans);
+    if activation.activated > 0 {
+        log::info!(
+            "ACME certificate {} attached to {} pending host(s)",
+            cert.id,
+            activation.activated
+        );
+    }
+    for e in &activation.errors {
+        log::warn!("pending host activation after issuance: {e}");
+    }
+    // Panel domain hook: bind the managed certificate (only when it
+    // is really usable for the panel domain) before the snapshot.
+    let panel = crate::panel::read_panel_settings(store);
+    if panel.certificate_id == Some(cert.id) {
         if let Err(e) = crate::panel::attach_panel_certificate(store) {
-            log::warn!("panel domain attach after issuance failed: {e}");
+            warnings.push(format!("panel domain attach failed: {e}"));
         }
     }
-    store.write_snapshot()?;
-    Ok(expires)
+    if let Err(e) = store.write_snapshot() {
+        warnings.push(format!("snapshot rewrite failed: {e}"));
+    }
+    Ok(PublishOutcome {
+        expires_at: expires,
+        activated: activation.activated,
+        activation_errors: activation.errors,
+        warnings,
+    })
+}
+
+pub struct ActivationReport {
+    pub activated: usize,
+    pub errors: Vec<String>,
+}
+
+/// Attach a freshly published certificate to every proxy host whose
+/// one-click SSL request is pending on it, applying each host's
+/// requested Force SSL and clearing the pending intent. Coverage is
+/// judged by the issued leaf's SANs, not the record. Each host is
+/// independent: one host's failure never stops the others. A host
+/// whose domains the certificate does not cover (edited while
+/// issuance was in flight) is terminally cancelled with the error
+/// recorded on the host — never left pending forever.
+pub fn activate_pending_hosts(store: &Store, cert_id: i64, sans: &[String]) -> ActivationReport {
+    let _guard = store.lock_mutations();
+    let mut report = ActivationReport {
+        activated: 0,
+        errors: Vec::new(),
+    };
+    let hosts = match store.list(Kind::ProxyHosts) {
+        Ok(h) => h,
+        Err(e) => {
+            report.errors.push(format!("list proxy hosts: {e}"));
+            return report;
+        }
+    };
+    for original in hosts {
+        if original["pending_certificate_id"].as_i64() != Some(cert_id) {
+            continue;
+        }
+        let Some(host_id) = original["id"].as_i64() else {
+            continue;
+        };
+        let mut host = original.clone();
+        let host_domains: Vec<String> = host["domain_names"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|d| d.as_str().map(|d| d.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let covered = !host_domains.is_empty()
+            && host_domains
+                .iter()
+                .all(|d| crate::certs::san_covers(sans, d));
+        if covered {
+            host["certificate_id"] = json!(cert_id);
+            host["ssl_forced"] = json!(host["pending_ssl_forced"].as_bool().unwrap_or(false));
+            if let Some(obj) = host.as_object_mut() {
+                obj.remove("pending_certificate_id");
+                obj.remove("pending_ssl_forced");
+                obj.remove("pending_ssl_error");
+            }
+        } else {
+            let msg = format!(
+                "issued certificate does not cover host domains ({}); \
+                 domains may have changed while issuance was pending — request SSL again",
+                host_domains.join(", ")
+            );
+            if let Some(obj) = host.as_object_mut() {
+                obj.remove("pending_certificate_id");
+                obj.remove("pending_ssl_forced");
+                obj.insert("pending_ssl_error".to_string(), json!(msg.clone()));
+            }
+            if host["certificate_id"].is_null() {
+                host["ssl_forced"] = json!(false);
+            }
+            report.errors.push(format!("host #{host_id}: {msg}"));
+        }
+        host["updated_at"] = json!(now_unix());
+        let enabled = host["enabled"].as_bool().unwrap_or(true);
+        match store.update_cas(Kind::ProxyHosts, host_id, &original, &host, enabled) {
+            Ok(true) => {
+                if covered {
+                    report.activated += 1;
+                }
+            }
+            Ok(false) => report.errors.push(format!(
+                "host #{host_id}: changed concurrently during activation"
+            )),
+            Err(e) => report
+                .errors
+                .push(format!("host #{host_id}: activation update failed: {e}")),
+        }
+    }
+    report
+}
+
+/// Terminally cancel every pending one-click intent on a
+/// certificate whose issuance definitively failed: pending fields
+/// cleared, the failure recorded on the host for the panel, Force
+/// SSL dropped when no other certificate is attached.
+pub fn fail_pending_hosts(store: &Store, cert_id: i64, detail: &str) {
+    let _guard = store.lock_mutations();
+    let Ok(hosts) = store.list(Kind::ProxyHosts) else {
+        return;
+    };
+    let mut changed = false;
+    for original in hosts {
+        if original["pending_certificate_id"].as_i64() != Some(cert_id) {
+            continue;
+        }
+        let Some(host_id) = original["id"].as_i64() else {
+            continue;
+        };
+        let mut host = original.clone();
+        if let Some(obj) = host.as_object_mut() {
+            obj.remove("pending_certificate_id");
+            obj.remove("pending_ssl_forced");
+            obj.insert(
+                "pending_ssl_error".to_string(),
+                json!(format!("SSL issuance failed: {detail}")),
+            );
+        }
+        if host["certificate_id"].is_null() || host["certificate_id"].as_i64() == Some(cert_id) {
+            if host["certificate_id"].as_i64() == Some(cert_id) {
+                host["certificate_id"] = Value::Null;
+            }
+            host["ssl_forced"] = json!(false);
+        }
+        host["updated_at"] = json!(now_unix());
+        let enabled = host["enabled"].as_bool().unwrap_or(true);
+        if matches!(
+            store.update_cas(Kind::ProxyHosts, host_id, &original, &host, enabled),
+            Ok(true)
+        ) {
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = store.write_snapshot();
+    }
 }
 
 // ---------- queue processing ----------
@@ -593,49 +828,70 @@ pub async fn process_request(
         Ok(Some(d)) => d,
         Ok(None) => {
             let _ = store.acme_set(req.id, "failed", "certificate record no longer exists", 0);
+            fail_pending_hosts(
+                store,
+                req.certificate_id,
+                "certificate record no longer exists",
+            );
             return;
         }
         Err(e) => {
-            apply_failure(store, req, Failure::Transient(format!("load certificate: {e}")));
+            apply_failure(
+                store,
+                req,
+                Failure::Transient(format!("load certificate: {e}")),
+            );
             return;
         }
     };
     let cert: Certificate = match serde_json::from_value(doc) {
         Ok(c) => c,
         Err(e) => {
-            let _ = store.acme_set(
-                req.id,
-                "failed",
-                &format!("certificate record is malformed: {e}"),
-                0,
-            );
+            let msg = format!("certificate record is malformed: {e}");
+            let _ = store.acme_set(req.id, "failed", &msg, 0);
+            fail_pending_hosts(store, req.certificate_id, &msg);
             return;
         }
     };
     if cert.provider != "letsencrypt" {
-        let _ = store.acme_set(
-            req.id,
-            "failed",
-            &format!(
-                "provider is {}; ACME only issues for letsencrypt records",
-                cert.provider
-            ),
-            0,
+        let msg = format!(
+            "provider is {}; ACME only issues for letsencrypt records",
+            cert.provider
         );
+        let _ = store.acme_set(req.id, "failed", &msg, 0);
+        fail_pending_hosts(store, req.certificate_id, &msg);
         return;
     }
-    let email = match effective_email(store, cfg) {
-        Some(e) => e,
-        None => {
-            apply_failure(
-                store,
-                req,
-                Failure::NoRetry(
-                    "ACME email is not set (Settings → ACME email, or PPM_ACME_EMAIL)".to_string(),
-                ),
-            );
-            return;
-        }
+    // Validated contact (env wins over settings), same gate the
+    // enqueue paths use: an invalid stored email is terminal here,
+    // not a surprise CA account failure.
+    let email = match cfg
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        Some(e) => match crate::validate::email(e) {
+            Ok(()) => e.to_string(),
+            Err(_) => {
+                apply_failure(
+                    store,
+                    req,
+                    Failure::NoRetry(
+                        "ACME email is invalid (Settings -> ACME email, or PPM_ACME_EMAIL); fix it before requesting a certificate"
+                            .to_string(),
+                    ),
+                );
+                return;
+            }
+        },
+        None => match configured_email(store) {
+            Ok(e) => e,
+            Err(e) => {
+                apply_failure(store, req, Failure::NoRetry(e));
+                return;
+            }
+        },
     };
     if account.is_none() {
         match load_or_create_account(cfg, &email).await {
@@ -671,20 +927,38 @@ pub async fn process_request(
     }
     match outcome {
         Ok(issued) => match publish(store, &cert, &issued) {
-            Ok(expires) => {
+            Ok(outcome) => {
                 log::info!(
-                    "ACME issued certificate {} for {:?}; expires {expires}",
+                    "ACME issued certificate {} for {:?}; expires {}; attached to {} pending host(s)",
                     cert.id,
-                    cert.domain_names
+                    cert.domain_names,
+                    outcome.expires_at,
+                    outcome.activated
                 );
                 store.audit(0, "acme-issued", "certificates", cert.id);
-                let _ = store.acme_set(
-                    req.id,
-                    "done",
-                    &format!("issued; expires_at {expires}"),
-                    0,
-                );
+                if outcome.activation_errors.is_empty() {
+                    let mut detail = format!("issued; expires_at {}", outcome.expires_at);
+                    if !outcome.warnings.is_empty() {
+                        detail.push_str(&format!("; warnings: {}", outcome.warnings.join("; ")));
+                    }
+                    let _ = store.acme_set(req.id, "done", &detail, 0);
+                } else {
+                    // The certificate is issued and published; only
+                    // attaching it to a pending host failed. This is
+                    // terminal for the request (retrying would
+                    // re-order from the CA) and visible in the
+                    // panel; a fresh one-click attaches the valid
+                    // certificate immediately.
+                    let detail = format!(
+                        "certificate issued and published (expires_at {}), but host activation failed: {}",
+                        outcome.expires_at,
+                        outcome.activation_errors.join("; ")
+                    );
+                    let _ = store.acme_set(req.id, "failed", &detail, 0);
+                }
             }
+            // Publish failed before the pair landed (previous pair
+            // intact): a retry cannot duplicate a live certificate.
             Err(m) => apply_failure(store, req, Failure::Transient(format!("publish: {m}"))),
         },
         Err(f) => apply_failure(store, req, f),
@@ -761,25 +1035,42 @@ pub fn renewal_scan(store: &Store, now: i64) -> usize {
         if cert.provider != "letsencrypt" || !cert.auto_renew {
             continue;
         }
-        let Some(expires) = cert.expires_at.as_deref().and_then(iso_to_unix) else {
+        // Judge from the files, not only the record: a published
+        // pair whose record refresh failed still renews on time,
+        // and a previously-issued certificate whose files broke is
+        // re-issued instead of silently expiring.
+        let readiness = crate::certs::readiness(
+            &store.data_dir,
+            cert.id,
+            &cert.domain_names,
+            RENEWAL_WINDOW_SECS,
+        );
+        let file_expires = readiness.expires_at().and_then(iso_to_unix);
+        let Some(expires) =
+            file_expires.or_else(|| cert.expires_at.as_deref().and_then(iso_to_unix))
+        else {
             continue; // never issued: nothing to renew yet
         };
+        let broken = matches!(readiness, crate::certs::CertReadiness::NotValid)
+            && store
+                .data_dir
+                .join(format!("certs/{}.crt", cert.id))
+                .exists();
         // updated_at tracks the last publish for issued certificates
         // closely enough to serve as the lifetime anchor.
-        if !renewal_due(expires, Some(cert.updated_at), now) {
+        if !broken && !renewal_due(expires, Some(cert.updated_at), now) {
             continue;
         }
-        match store.acme_has_active(cert.id) {
-            Ok(false) => {
-                let at = now + jitter_secs(cert.id, now / 86400);
-                if store
-                    .acme_enqueue_at(cert.id, "renew", "auto-renewal: inside renewal window", at)
-                    .is_ok()
-                {
-                    queued += 1;
-                }
+        let at = now + jitter_secs(cert.id, now / 86400);
+        if let Ok((_id, created)) = store.acme_enqueue_at_unique(
+            cert.id,
+            "renew",
+            "auto-renewal: inside renewal window",
+            at,
+        ) {
+            if created {
+                queued += 1;
             }
-            _ => continue,
         }
     }
     queued
@@ -788,6 +1079,14 @@ pub fn renewal_scan(store: &Store, now: i64) -> usize {
 // ---------- worker ----------
 
 async fn worker_loop(store: Arc<Store>, challenges: Arc<ChallengeStore>, cfg: AcmeConfig) {
+    // A previous process may have died mid-request: rows left in
+    // `processing` would otherwise block deduped re-queueing and
+    // strand pending hosts forever. Requeue them as due retries.
+    match store.acme_requeue_processing() {
+        Ok(n) if n > 0 => log::warn!("ACME worker requeued {n} interrupted request(s)"),
+        Ok(_) => {}
+        Err(e) => log::error!("ACME interrupted-request recovery failed: {e}"),
+    }
     let mut account: Option<Account> = None;
     let mut last_scan = 0i64;
     let mut was_configured: Option<bool> = None;
@@ -885,7 +1184,10 @@ mod tests {
         let store = ChallengeStore::new();
         store.insert_at("tok", "tok.thumb", 1000);
         assert_eq!(store.get_at("tok", 1000), Some("tok.thumb".to_string()));
-        assert_eq!(store.get_at("tok", 1000 + CHALLENGE_TTL_SECS), Some("tok.thumb".into()));
+        assert_eq!(
+            store.get_at("tok", 1000 + CHALLENGE_TTL_SECS),
+            Some("tok.thumb".into())
+        );
         // Past the TTL the entry is gone (and evicted).
         assert_eq!(store.get_at("tok", 1000 + CHALLENGE_TTL_SECS + 1), None);
         assert_eq!(store.len(), 0);
@@ -899,7 +1201,10 @@ mod tests {
 
     #[test]
     fn challenge_token_shapes() {
-        assert_eq!(challenge_token("/.well-known/acme-challenge/abc-DEF_123"), Some("abc-DEF_123"));
+        assert_eq!(
+            challenge_token("/.well-known/acme-challenge/abc-DEF_123"),
+            Some("abc-DEF_123")
+        );
         assert_eq!(challenge_token("/.well-known/acme-challenge/"), None);
         assert_eq!(challenge_token("/.well-known/acme-challenge/a/b"), None);
         assert_eq!(challenge_token("/.well-known/acme-challenge"), None);
@@ -926,7 +1231,10 @@ mod tests {
     #[test]
     fn error_classification() {
         assert!(matches!(
-            classify(&problem("urn:ietf:params:acme:error:rateLimited", "slow down")),
+            classify(&problem(
+                "urn:ietf:params:acme:error:rateLimited",
+                "slow down"
+            )),
             Failure::RateLimited(_)
         ));
         assert!(matches!(
@@ -938,7 +1246,10 @@ mod tests {
             Failure::Transient(_)
         ));
         assert!(matches!(
-            classify(&problem("urn:ietf:params:acme:error:unauthorized", "account deactivated")),
+            classify(&problem(
+                "urn:ietf:params:acme:error:unauthorized",
+                "account deactivated"
+            )),
             Failure::Deactivated(_)
         ));
         assert!(matches!(
@@ -985,10 +1296,7 @@ mod tests {
     // ---------- queue + scheduler against a real store ----------
 
     fn temp_data_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ppm-acme-test-{tag}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("ppm-acme-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1012,7 +1320,13 @@ mod tests {
         id
     }
 
-    fn cert_doc(domains: &[&str], provider: &str, expires: Option<i64>, auto_renew: bool, updated: i64) -> Value {
+    fn cert_doc(
+        domains: &[&str],
+        provider: &str,
+        expires: Option<i64>,
+        auto_renew: bool,
+        updated: i64,
+    ) -> Value {
         json!({
             "id": 0,
             "domain_names": domains,
@@ -1028,7 +1342,10 @@ mod tests {
     fn queue_claim_and_retry_timing() {
         let dir = temp_data_dir("queue");
         let store = Store::open(&dir).unwrap();
-        let cert = insert_cert(&store, cert_doc(&["a.example.com"], "letsencrypt", None, true, 0));
+        let cert = insert_cert(
+            &store,
+            cert_doc(&["a.example.com"], "letsencrypt", None, true, 0),
+        );
         let now = now_unix();
         // A request scheduled in the future is not claimable yet.
         let future = store
@@ -1052,10 +1369,46 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let now = now_unix();
         let day = 86400;
-        let due = insert_cert(&store, cert_doc(&["due.example.com"], "letsencrypt", Some(now + 10 * day), true, now - 80 * day));
-        insert_cert(&store, cert_doc(&["fresh.example.com"], "letsencrypt", Some(now + 80 * day), true, now - 10 * day));
-        insert_cert(&store, cert_doc(&["custom.example.com"], "custom", Some(now + 10 * day), true, now - 80 * day));
-        insert_cert(&store, cert_doc(&["manual.example.com"], "letsencrypt", Some(now + 10 * day), false, now - 80 * day));
+        let due = insert_cert(
+            &store,
+            cert_doc(
+                &["due.example.com"],
+                "letsencrypt",
+                Some(now + 10 * day),
+                true,
+                now - 80 * day,
+            ),
+        );
+        insert_cert(
+            &store,
+            cert_doc(
+                &["fresh.example.com"],
+                "letsencrypt",
+                Some(now + 80 * day),
+                true,
+                now - 10 * day,
+            ),
+        );
+        insert_cert(
+            &store,
+            cert_doc(
+                &["custom.example.com"],
+                "custom",
+                Some(now + 10 * day),
+                true,
+                now - 80 * day,
+            ),
+        );
+        insert_cert(
+            &store,
+            cert_doc(
+                &["manual.example.com"],
+                "letsencrypt",
+                Some(now + 10 * day),
+                false,
+                now - 80 * day,
+            ),
+        );
         assert_eq!(renewal_scan(&store, now), 1);
         // Second pass: the request is already in flight, no duplicate.
         assert_eq!(renewal_scan(&store, now), 0);
@@ -1078,6 +1431,85 @@ mod tests {
         authz_valid: bool,
         finalized: bool,
         mode: MockMode,
+        /// Directory holding the mock CA key/cert (gen_mock_ca_cert).
+        dir: PathBuf,
+        /// Leaf+chain issued at finalize by signing the real CSR, so
+        /// the published pair's key matches like a real CA order.
+        issued_pem: Option<String>,
+    }
+
+    fn b64url_decode(input: &str) -> Option<Vec<u8>> {
+        let mut vals = Vec::new();
+        for c in input.chars() {
+            let v = match c {
+                'A'..='Z' => c as u32 - 'A' as u32,
+                'a'..='z' => c as u32 - 'a' as u32 + 26,
+                '0'..='9' => c as u32 - '0' as u32 + 52,
+                '-' => 62,
+                '_' => 63,
+                '=' => break,
+                _ => return None,
+            };
+            vals.push(v);
+        }
+        let mut out = Vec::new();
+        for chunk in vals.chunks(4) {
+            let mut acc: u32 = 0;
+            for (i, v) in chunk.iter().enumerate() {
+                acc |= v << (18 - 6 * i);
+            }
+            out.push((acc >> 16) as u8);
+            if chunk.len() > 2 {
+                out.push((acc >> 8) as u8);
+            }
+            if chunk.len() > 3 {
+                out.push(acc as u8);
+            }
+        }
+        Some(out)
+    }
+
+    /// Sign the CSR from a finalize JWS body with the mock CA.
+    fn sign_finalize_csr(dir: &Path, body: &[u8]) -> Option<String> {
+        let jws: Value = serde_json::from_slice(body).ok()?;
+        let payload = b64url_decode(jws["payload"].as_str()?)?;
+        let payload: Value = serde_json::from_slice(&payload).ok()?;
+        let csr_der = b64url_decode(payload["csr"].as_str()?)?;
+        std::fs::write(dir.join("leaf.csr.der"), csr_der).ok()?;
+        std::fs::write(
+            dir.join("leaf-ext.cnf"),
+            "subjectAltName=DNS:a.example.com\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n",
+        )
+        .ok()?;
+        let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let status = std::process::Command::new("openssl")
+            .args([
+                "x509",
+                "-req",
+                "-inform",
+                "DER",
+                "-in",
+                &p("leaf.csr.der"),
+                "-CA",
+                &p("ca.crt"),
+                "-CAkey",
+                &p("ca.key"),
+                "-CAcreateserial",
+                "-out",
+                &p("leaf.crt"),
+                "-days",
+                "3650",
+                "-extfile",
+                &p("leaf-ext.cnf"),
+            ])
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        let leaf = std::fs::read_to_string(dir.join("leaf.crt")).ok()?;
+        let ca = std::fs::read_to_string(dir.join("ca.crt")).ok()?;
+        Some(format!("{leaf}{ca}"))
     }
 
     fn order_json(base: &str, st: &MockState) -> String {
@@ -1100,11 +1532,8 @@ mod tests {
         )
     }
 
-    async fn mock_handle<S>(
-        mut stream: S,
-        base: String,
-        state: Arc<Mutex<MockState>>,
-    ) where
+    async fn mock_handle<S>(mut stream: S, base: String, state: Arc<Mutex<MockState>>)
+    where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         // Read one HTTP request (headers + content-length body).
@@ -1205,6 +1634,8 @@ mod tests {
             }
             ("POST", "/finalize/1") => {
                 st.finalized = true;
+                st.issued_pem =
+                    sign_finalize_csr(&st.dir.clone(), &buf[header_end..]);
                 let mut body = order_json(&base, &st).into_bytes();
                 // finalize answers "processing"; the valid state comes
                 // from the follow-up order poll.
@@ -1217,7 +1648,10 @@ mod tests {
             ("POST", "/cert/1") => (
                 200,
                 "Content-Type: application/pem-certificate-chain\r\n".to_string(),
-                crate::fixtures::CERT_A.as_bytes().to_vec(),
+                st.issued_pem
+                    .clone()
+                    .unwrap_or_else(|| crate::fixtures::CERT_A.to_string())
+                    .into_bytes(),
             ),
             _ => (404, String::new(), b"{\"type\":\"about:blank\"}".to_vec()),
             }
@@ -1232,9 +1666,7 @@ mod tests {
     }
 
     fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        haystack
-            .windows(needle.len())
-            .position(|w| w == needle)
+        haystack.windows(needle.len()).position(|w| w == needle)
     }
 
     /// Build a two-tier test PKI: a root CA plus a server certificate
@@ -1252,16 +1684,35 @@ mod tests {
         };
         let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
         run(&[
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", &p("ca.key"), "-out", &p("ca.crt"),
-            "-days", "3650", "-subj", "/CN=PPM Mock Root",
-            "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &p("ca.key"),
+            "-out",
+            &p("ca.crt"),
+            "-days",
+            "3650",
+            "-subj",
+            "/CN=PPM Mock Root",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
         ]);
         run(&[
-            "req", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", &p("srv.key"), "-out", &p("srv.csr"),
-            "-subj", "/CN=localhost",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &p("srv.key"),
+            "-out",
+            &p("srv.csr"),
+            "-subj",
+            "/CN=localhost",
         ]);
         // This host's openssl x509 has no -addext; extensions go
         // through an extfile instead.
@@ -1271,10 +1722,21 @@ mod tests {
         )
         .unwrap();
         run(&[
-            "x509", "-req", "-in", &p("srv.csr"),
-            "-CA", &p("ca.crt"), "-CAkey", &p("ca.key"), "-CAcreateserial",
-            "-out", &p("srv.crt"), "-days", "3650",
-            "-extfile", &p("srv-ext.cnf"),
+            "x509",
+            "-req",
+            "-in",
+            &p("srv.csr"),
+            "-CA",
+            &p("ca.crt"),
+            "-CAkey",
+            &p("ca.key"),
+            "-CAcreateserial",
+            "-out",
+            &p("srv.crt"),
+            "-days",
+            "3650",
+            "-extfile",
+            &p("srv-ext.cnf"),
         ]);
         (dir.join("srv.crt"), dir.join("srv.key"), dir.join("ca.crt"))
     }
@@ -1306,6 +1768,8 @@ mod tests {
             authz_valid: false,
             finalized: false,
             mode,
+            dir: dir.to_path_buf(),
+            issued_pem: None,
         }));
         let base_clone = base.clone();
         tokio::spawn(async move {
@@ -1349,9 +1813,15 @@ mod tests {
 
         let after = store.acme_get(req_id).unwrap().unwrap();
         assert_eq!(after.status, "done", "detail: {}", after.detail);
-        // Certificate published in the id layout, byte-identical chain.
+        // Certificate published in the id layout: the mock CA signed
+        // the real CSR, so leaf+chain and the key match.
         let crt = std::fs::read_to_string(dir.join(format!("certs/{cert_id}.crt"))).unwrap();
-        assert_eq!(crt, crate::fixtures::CERT_A);
+        assert_eq!(crt.matches("BEGIN CERTIFICATE").count(), 2, "{crt}");
+        assert!(crate::certs::usable_for(
+            &dir,
+            Some(cert_id),
+            "a.example.com"
+        ));
         // Key written owner-only and parseable.
         let key_path = dir.join(format!("certs/{cert_id}.key"));
         let key_pem = std::fs::read_to_string(&key_path).unwrap();
@@ -1371,10 +1841,13 @@ mod tests {
                 0o600
             );
         }
-        // expires_at came from the certificate itself (fixture A:
-        // notAfter 2036-12-08T06:52:42Z).
+        // expires_at came from the issued certificate itself.
         let saved = store.get(Kind::Certificates, cert_id).unwrap().unwrap();
-        assert_eq!(saved["expires_at"], json!("2036-12-08T06:52:42Z"));
+        let exp = saved["expires_at"]
+            .as_str()
+            .and_then(iso_to_unix)
+            .expect("expires_at recorded from issued cert");
+        assert!(exp > now_unix() + 3000 * 86400, "exp {exp}");
         // Finally-cleanup: no challenge token survives the order.
         assert!(challenges.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1430,6 +1903,118 @@ mod tests {
         };
         assert!(publish(&store, &cert, &bad).is_err());
         assert!(!dir.join(format!("certs/{cert_id}.crt")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn publish_activates_pending_one_click_hosts() {
+        let dir = temp_data_dir("publish-pending");
+        let store = Store::open(&dir).unwrap();
+        let cert_id = insert_cert(
+            &store,
+            cert_doc(&["a.example.com"], "letsencrypt", None, true, 0),
+        );
+        // Host waiting on issuance: no cert attached, no force SSL.
+        let host_doc = json!({
+            "id": 0, "domain_names": ["a.example.com"],
+            "forward_scheme": "http", "forward_host": "127.0.0.1",
+            "forward_port": 8080, "certificate_id": null,
+            "ssl_forced": false, "enabled": true,
+            "pending_certificate_id": cert_id, "pending_ssl_forced": true
+        });
+        let host_id = store.insert(Kind::ProxyHosts, &host_doc, true).unwrap();
+        store.patch_id(Kind::ProxyHosts, host_id).unwrap();
+        // A second pending host whose domains the cert does not cover.
+        let other_doc = json!({
+            "id": 0, "domain_names": ["other.example.com"],
+            "forward_scheme": "http", "forward_host": "127.0.0.1",
+            "forward_port": 8080, "certificate_id": null,
+            "ssl_forced": false, "enabled": true,
+            "pending_certificate_id": cert_id, "pending_ssl_forced": true
+        });
+        let other_id = store.insert(Kind::ProxyHosts, &other_doc, true).unwrap();
+        store.patch_id(Kind::ProxyHosts, other_id).unwrap();
+
+        let cert: Certificate =
+            serde_json::from_value(store.get(Kind::Certificates, cert_id).unwrap().unwrap())
+                .unwrap();
+        let issued = Issued {
+            cert_pem: crate::fixtures::CERT_A.to_string(),
+            key_pem: crate::fixtures::KEY_A.to_string(),
+        };
+        let outcome = publish(&store, &cert, &issued).unwrap();
+        // One host activated, the uncovered one reported — its
+        // failure did not stop the other host.
+        assert_eq!(outcome.activated, 1);
+        assert_eq!(outcome.activation_errors.len(), 1);
+
+        let host = store.get(Kind::ProxyHosts, host_id).unwrap().unwrap();
+        assert_eq!(host["certificate_id"], cert_id);
+        assert_eq!(host["ssl_forced"], true);
+        assert!(host.get("pending_certificate_id").is_none());
+        assert!(host.get("pending_ssl_forced").is_none());
+        let other = store.get(Kind::ProxyHosts, other_id).unwrap().unwrap();
+        assert_eq!(other["certificate_id"], Value::Null);
+        assert_eq!(other["ssl_forced"], false);
+        // Terminal, not pending forever: intent cleared, error on host.
+        assert!(other.get("pending_certificate_id").is_none());
+        assert!(other["pending_ssl_error"]
+            .as_str()
+            .unwrap()
+            .contains("does not cover"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configured_email_validates_before_issuance() {
+        if std::env::var("PPM_ACME_EMAIL").is_ok_and(|v| !v.trim().is_empty()) {
+            return; // env wins; settings path not observable here
+        }
+        let dir = temp_data_dir("email");
+        let store = Store::open(&dir).unwrap();
+        assert!(configured_email(&store).is_err(), "missing email refused");
+        store
+            .settings_put(&json!({ ACME_EMAIL_KEY: "not-an-email" }))
+            .unwrap();
+        assert!(configured_email(&store).is_err(), "invalid email refused");
+        store
+            .settings_put(&json!({ ACME_EMAIL_KEY: " ops@example.com " }))
+            .unwrap();
+        assert_eq!(configured_email(&store).unwrap(), "ops@example.com");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_failure_clears_pending_with_visible_error() {
+        let dir = temp_data_dir("fail-pending");
+        let store = Store::open(&dir).unwrap();
+        let cert_id = insert_cert(
+            &store,
+            cert_doc(&["a.example.com"], "letsencrypt", None, true, 0),
+        );
+        let host_doc = json!({
+            "id": 0, "domain_names": ["a.example.com"],
+            "forward_scheme": "http", "forward_host": "127.0.0.1",
+            "forward_port": 8080, "certificate_id": null,
+            "ssl_forced": true, "enabled": true,
+            "pending_certificate_id": cert_id, "pending_ssl_forced": true
+        });
+        let host_id = store
+            .insert_with_id(Kind::ProxyHosts, &host_doc, true)
+            .unwrap();
+        fail_pending_hosts(&store, cert_id, "CA rejected the order");
+        let host = store.get(Kind::ProxyHosts, host_id).unwrap().unwrap();
+        assert!(host.get("pending_certificate_id").is_none());
+        assert_eq!(host["ssl_forced"], json!(false));
+        assert!(host["pending_ssl_error"]
+            .as_str()
+            .unwrap()
+            .contains("CA rejected"));
+        // Interrupted processing rows requeue on boot.
+        let (req_id, _) = store.acme_enqueue_unique(cert_id, "renew", "t").unwrap();
+        let claimed = store.acme_claim_next(now_unix()).unwrap().unwrap();
+        assert_eq!(claimed.id, req_id);
+        assert_eq!(store.acme_requeue_processing().unwrap(), 1);
+        assert_eq!(store.acme_get(req_id).unwrap().unwrap().status, "retry");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

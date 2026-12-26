@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::access;
+use crate::branding;
 use crate::compress;
 use crate::errpage;
 use crate::model::{GeoRule, ProxyHost, Snapshot, Upstream};
@@ -82,6 +83,68 @@ pub fn is_exploit_uri(uri: &str) -> bool {
     }
     let decoded = decoded.to_lowercase();
     EXPLOIT_PATTERNS.iter().any(|p| decoded.contains(p))
+}
+
+/// Strict per-host scanner block (`exploit_block_strict`, opt-in):
+/// script-extension probes (*.php*, *.asp*, *.cgi*, *.phtml*),
+/// WordPress paths (wp-*) and the common scan-ban probes that get
+/// a client banned by strict upstreams (e.g. a mail server's
+/// scan-ban) are answered 403 here, before the upstream ever sees
+/// them. Path only — a query string mentioning wp- is not a probe.
+/// Never global: hosts running real PHP apps leave this off.
+pub fn is_strict_exploit_uri(uri: &str) -> bool {
+    let path = uri.split('?').next().unwrap_or(uri);
+    let mut decoded = path.to_string();
+    for _ in 0..2 {
+        let next = percent_decode(&decoded);
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    // Segment-based matching on the normalized path: backslash
+    // spellings cannot bypass, and a legitimate segment that merely
+    // CONTAINS a probe substring (my-php-notes, wp-theme-guide)
+    // is not blocked.
+    let normalized = crate::compress::normalized_guard_path(&decoded);
+    const SCRIPT_EXTS: &[&str] = &["php", "phtml", "asp", "aspx", "cgi"];
+    const PROBE_SEGMENTS: &[&str] = &[
+        "wp-admin",
+        "wp-content",
+        "wp-includes",
+        "wp-login.php",
+        "wp-config.php",
+        "xmlrpc.php",
+        "phpmyadmin",
+        "adminer",
+        "adminer.php",
+        ".env",
+        ".git",
+        ".aws",
+        ".svn",
+        "cgi-bin",
+        "boaform",
+        "eval-stdin.php",
+    ];
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    for (i, seg) in segments.iter().enumerate() {
+        if PROBE_SEGMENTS.contains(seg) {
+            return true;
+        }
+        // Script extension at the end of a segment, or followed by
+        // path-info (`index.php/foo`): the extension is the part
+        // after the last dot of this segment.
+        if let Some((_, ext)) = seg.rsplit_once('.') {
+            if SCRIPT_EXTS.contains(&ext) {
+                return true;
+            }
+        }
+        // vendor/phpunit probe pair.
+        if *seg == "vendor" && segments.get(i + 1) == Some(&"phpunit") {
+            return true;
+        }
+    }
+    false
 }
 
 fn percent_decode(s: &str) -> String {
@@ -276,10 +339,27 @@ pub struct Ctx {
     request_method: String,
     request_path: String,
     request_has_authorization: bool,
+    request_has_cookie: bool,
     request_has_range: bool,
+    /// Client Accept suggests an HTML navigation (text/html or */*).
+    request_accepts_html: bool,
     /// Live streaming encoder once response_filter decided to
     /// compress this response; consumed at end of stream.
     encoder: Option<compress::Encoder>,
+    /// Per-host branding (branding.rs), captured at routing time.
+    branding_enabled: bool,
+    branding_title_from: String,
+    branding_title_to: String,
+    /// HTML body being buffered for the branding rewrite; None
+    /// when this response is not being rewritten.
+    branding_buffer: Option<Vec<u8>>,
+    /// Buffer exceeded the rewrite cap: flush identity bytes
+    /// unrewritten (only possible when no compression was armed).
+    branding_overflow: bool,
+    /// Encoding to apply to the rewritten HTML at end of stream.
+    /// Armed only when the upstream Content-Length was known and
+    /// within the rewrite cap, so overflow cannot corrupt framing.
+    branding_compress: Option<compress::Encoding>,
 }
 
 /// Client-supplied forwarding/identity headers are spoofable and must
@@ -295,20 +375,49 @@ const SPOOFABLE_HEADERS: &[&str] = &[
     "x-forwarded-host",
     "x-forwarded-proto",
     "x-forwarded-port",
+    "x-forwarded-server",
+    "x-forwarded-scheme",
+    "x-forwarded-ssl",
+    "x-forwarded-protocol",
+    "x-forwarded-path",
+    "x-original-host",
+    "x-original-url",
+    "x-original-forwarded-for",
+    "x-rewrite-url",
+    "x-real-host",
+    "x-host",
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+    "x-azure-clientip",
+    "x-envoy-external-address",
 ];
 
 fn sanitize_upstream_headers(
     req: &mut RequestHeader,
     proto: &str,
     host: &str,
+    port: u16,
     ip: Option<IpAddr>,
     strip_auth: bool,
 ) -> Result<()> {
+    // Every client-supplied forwarding header is removed first, so
+    // the values below OVERWRITE (never append to) whatever the
+    // client claimed: X-Forwarded-For carries exactly the real
+    // peer IP, X-Real-IP the same, Host/Proto/Port the actual
+    // downstream connection.
     for h in SPOOFABLE_HEADERS {
         let _ = req.remove_header(*h);
     }
     req.insert_header("X-Forwarded-Proto", proto)?;
     req.insert_header("X-Forwarded-Host", host.to_string())?;
+    req.insert_header("X-Forwarded-Port", port.to_string())?;
+    // The scheme/ssl spellings upstreams also trust carry OUR
+    // values, never the client's claim.
+    req.insert_header("X-Forwarded-Scheme", proto)?;
+    req.insert_header(
+        "X-Forwarded-Ssl",
+        if proto == "https" { "on" } else { "off" },
+    )?;
     if let Some(ip) = ip {
         req.insert_header("X-Forwarded-For", ip.to_string())?;
         req.insert_header("X-Real-IP", ip.to_string())?;
@@ -336,10 +445,128 @@ fn sanitize_upstream_headers(
     Ok(())
 }
 
+/// Serve one branding static file (branding.rs contract) with
+/// MIME, ETag/revalidation and cache policy. Returns Ok(true) when
+/// answered here; Ok(false) falls through to the upstream (missing
+/// file, oversized file, non-GET/HEAD).
+async fn serve_branding_static(
+    session: &mut Session,
+    data_dir: &std::path::Path,
+    host_id: i64,
+    path: &str,
+    behind_access_list: bool,
+) -> Result<bool> {
+    let method = session.req_header().method.clone();
+    if method != http::Method::GET && method != http::Method::HEAD {
+        return Ok(false);
+    }
+    // File open/read on a blocking thread; metadata and ETag come
+    // from the opened handle (branding::open_static_file), and the
+    // size cap is checked before allocating the body buffer.
+    let data_dir = data_dir.to_path_buf();
+    let path_owned = path.to_string();
+    let loaded = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let (mut file, meta, resolved) =
+            branding::open_static_file(&data_dir, host_id, &path_owned)?;
+        if meta.len() > 16 * 1024 * 1024 {
+            return None;
+        }
+        let etag = branding::etag_for(&meta);
+        let mut body = Vec::with_capacity(meta.len() as usize);
+        file.by_ref()
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut body)
+            .ok()?;
+        if body.len() > 16 * 1024 * 1024 {
+            return None;
+        }
+        Some((body, etag, resolved))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((body, etag, resolved)) = loaded else {
+        return Ok(false);
+    };
+    let cache = branding::cache_control_for(path, behind_access_list);
+    if let Some(inm) = header_str(session, "if-none-match") {
+        if inm.split(',').any(|t| t.trim() == etag || t.trim() == "*") {
+            let mut resp = ResponseHeader::build(StatusCode::NOT_MODIFIED, Some(2))?;
+            resp.insert_header("ETag", etag)?;
+            resp.insert_header("Cache-Control", cache)?;
+            session.write_response_header(Box::new(resp), true).await?;
+            return Ok(true);
+        }
+    }
+    let mut resp = ResponseHeader::build(StatusCode::OK, Some(5))?;
+    resp.insert_header("Content-Type", branding::mime_for(&resolved))?;
+    resp.insert_header("Content-Length", body.len().to_string())?;
+    resp.insert_header("ETag", etag)?;
+    resp.insert_header("Cache-Control", cache)?;
+    resp.insert_header("X-Content-Type-Options", "nosniff")?;
+    session.write_response_header(Box::new(resp), false).await?;
+    session
+        .write_response_body(
+            Some(bytes::Bytes::from(if method == http::Method::HEAD {
+                Vec::new()
+            } else {
+                body
+            })),
+            true,
+        )
+        .await?;
+    Ok(true)
+}
+
+/// Force SSL may redirect only when the attached certificate is
+/// really usable for this hostname right now (files, chain, EKU,
+/// SAN, validity). An expired/broken/pending certificate must
+/// never bounce HTTP visitors onto broken TLS.
+fn force_ssl_redirects(
+    data_dir: &std::path::Path,
+    ssl_forced: bool,
+    certificate_id: Option<i64>,
+    host: &str,
+) -> bool {
+    ssl_forced && crate::certs::usable_for(data_dir, certificate_id, host)
+}
+
+// Helper: the representation now varies by Accept-Encoding.
+// Every upstream Vary field is preserved; `Vary: *` already
+// covers everything and is left exactly as sent.
+pub(crate) fn add_vary_accept_encoding(resp: &mut ResponseHeader) -> Result<()> {
+    let values: Vec<String> = resp
+        .headers
+        .get_all("vary")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|v| v.to_string())
+        .collect();
+    let tokens: Vec<String> = values
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .collect();
+    if tokens.iter().any(|t| t == "*" || t == "accept-encoding") {
+        return Ok(());
+    }
+    if values.is_empty() {
+        resp.insert_header("Vary", "Accept-Encoding")?;
+    } else {
+        let _ = resp.remove_header("vary");
+        resp.insert_header("Vary", format!("{}, Accept-Encoding", values.join(", ")))?;
+    }
+    Ok(())
+}
+
 pub struct ManagerProxy {
     pub snapshot: SharedSnapshot,
-    /// true for the TLS-terminating (443) instance, false for port 80.
+    /// true for the TLS-terminating instance, false for plain HTTP.
     pub tls: bool,
+    /// Actual downstream listen port (PPM_HTTP_ADDR/PPM_HTTPS_ADDR),
+    /// reported as X-Forwarded-Port; not assumed to be 80/443.
+    pub listen_port: u16,
     /// Data dir; the access log lives at <data_dir>/logs/access.log.
     pub data_dir: PathBuf,
     /// Live ACME HTTP-01 challenges; consulted on port 80 before any
@@ -383,8 +610,7 @@ fn write_access_log(data_dir: &std::path::Path, line: &str) {
 /// the cached IPs at every connect (see pinned_ip), so a cached
 /// answer can never smuggle a blocked address past a settings
 /// change or a predicate fix.
-fn dns_cache(
-) -> &'static Mutex<HashMap<String, (std::time::Instant, Option<Vec<IpAddr>>)>> {
+fn dns_cache() -> &'static Mutex<HashMap<String, (std::time::Instant, Option<Vec<IpAddr>>)>> {
     static CACHE: std::sync::OnceLock<
         Mutex<HashMap<String, (std::time::Instant, Option<Vec<IpAddr>>)>>,
     > = std::sync::OnceLock::new();
@@ -431,14 +657,18 @@ async fn resolve_upstream_ips(host: &str, port: u16) -> Option<Vec<IpAddr>> {
                     ips.push(addr.ip());
                 }
             }
-            if ips.is_empty() { None } else { Some(ips) }
+            if ips.is_empty() {
+                None
+            } else {
+                Some(ips)
+            }
         }
         _ => None,
     };
-    dns_cache()
-        .lock()
-        .unwrap()
-        .insert(host.to_string(), (std::time::Instant::now(), resolved.clone()));
+    dns_cache().lock().unwrap().insert(
+        host.to_string(),
+        (std::time::Instant::now(), resolved.clone()),
+    );
     resolved
 }
 
@@ -701,7 +931,10 @@ fn pick_index(
             // current weight grows by its weight, the max wins and
             // pays back the candidate total.
             let _guard = lb.swrr_lock.lock().unwrap();
-            let total: i64 = candidates.iter().map(|&i| members[i].weight.max(1) as i64).sum();
+            let total: i64 = candidates
+                .iter()
+                .map(|&i| members[i].weight.max(1) as i64)
+                .sum();
             let mut best = candidates[0];
             let mut best_current = i64::MIN;
             for &i in candidates {
@@ -778,7 +1011,12 @@ fn build_candidates(
     country: Option<&str>,
 ) -> Vec<Candidate> {
     if let Some((scheme, host, port)) = ManagerProxy::location_upstream(entry, path) {
-        return vec![Candidate { scheme, host, port, member: None }];
+        return vec![Candidate {
+            scheme,
+            host,
+            port,
+            member: None,
+        }];
     }
     if let Some(rule) = geo_rule_for(&entry.geo_rules, country) {
         return vec![Candidate {
@@ -885,12 +1123,10 @@ pub fn health_supervisor_tick(snapshot: &SharedSnapshot) {
             } else {
                 host.health_check.path.clone()
             },
-            interval: Duration::from_secs(
-                host.health_check.interval_seconds.clamp(5, 600) as u64,
-            ),
+            interval: Duration::from_secs(host.health_check.interval_seconds.clamp(5, 600) as u64),
             expected_status: host.health_check.expected_status,
             allow_private: snap.allow_private_upstreams,
-            panel_managed: snap.panel_proxy_host_id == Some(host.id),
+            panel_managed: snap.is_panel_host(host.id),
         };
         let fingerprint = format!(
             "{}|{:?}|{}|{:?}|{}|{}|{}",
@@ -1034,10 +1270,7 @@ impl ManagerProxy {
     /// Longest-prefix location match for `path`, if any. A matching
     /// location is the most specific routing rule and wins over geo
     /// rules and the load-balancer pool (see build_candidates).
-    fn location_upstream(
-        host_entry: &ProxyHost,
-        path: &str,
-    ) -> Option<(String, String, u16)> {
+    fn location_upstream(host_entry: &ProxyHost, path: &str) -> Option<(String, String, u16)> {
         let mut best: Option<&crate::model::Location> = None;
         for loc in &host_entry.locations {
             if path.starts_with(&loc.path)
@@ -1084,8 +1317,16 @@ impl ProxyHttp for ManagerProxy {
             request_method: String::new(),
             request_path: String::new(),
             request_has_authorization: false,
+            request_has_cookie: false,
             request_has_range: false,
+            request_accepts_html: false,
             encoder: None,
+            branding_enabled: false,
+            branding_title_from: String::new(),
+            branding_title_to: String::new(),
+            branding_buffer: None,
+            branding_overflow: false,
+            branding_compress: None,
             start: std::time::Instant::now(),
         }
     }
@@ -1117,7 +1358,17 @@ impl ProxyHttp for ManagerProxy {
 
         // Redirection hosts.
         if let Some(redir) = snap.redirection_host_for(&host) {
-            if !self.tls && (redir.ssl_forced || redir.certificate_id.is_some()) {
+            // Force SSL is exactly ssl_forced: merely attaching a
+            // certificate must not redirect (force_ssl=false has to
+            // really mean HTTP keeps working).
+            if !self.tls
+                && force_ssl_redirects(
+                    &self.data_dir,
+                    redir.ssl_forced,
+                    redir.certificate_id,
+                    &host,
+                )
+            {
                 return redirect_to_https(session, &host).await;
             }
             let target = if redir.preserve_path {
@@ -1132,7 +1383,12 @@ impl ProxyHttp for ManagerProxy {
 
         // Dead (404) hosts: branded page (no per-host opt-out field
         // on dead hosts; Cloudflare-CDN suppression still applies).
-        if snap.dead_host_for(&host).is_some() {
+        if let Some(dead) = snap.dead_host_for(&host) {
+            if !self.tls
+                && force_ssl_redirects(&self.data_dir, dead.ssl_forced, dead.certificate_id, &host)
+            {
+                return redirect_to_https(session, &host).await;
+            }
             return respond_branded(session, 404, true, &[]).await;
         }
 
@@ -1155,7 +1411,7 @@ impl ProxyHttp for ManagerProxy {
             }
         };
         ctx.error_pages = entry.error_pages;
-        let panel_managed = snap.panel_proxy_host_id == Some(entry.id);
+        let panel_managed = snap.is_panel_host(entry.id);
         let stealth_cfg = crate::stealth::current_config();
 
         // Panel stealth decoy (Wave L, stealth.rs): with a secret
@@ -1200,8 +1456,8 @@ impl ProxyHttp for ManagerProxy {
                 header_str(session, "cf-connecting-ip").as_deref(),
             );
             let outcome = crate::stealth::verify_challenge(ip, &parsed, self.tls);
-            let status = StatusCode::from_u16(outcome.status)
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let status =
+                StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let text = outcome.body.to_string();
             let mut resp = ResponseHeader::build(status, Some(3))?;
             resp.insert_header("Content-Type", "application/json")?;
@@ -1212,10 +1468,7 @@ impl ProxyHttp for ManagerProxy {
             }
             session.write_response_header(Box::new(resp), false).await?;
             session
-                .write_response_body(
-                    Some(bytes::Bytes::copy_from_slice(text.as_bytes())),
-                    true,
-                )
+                .write_response_body(Some(bytes::Bytes::copy_from_slice(text.as_bytes())), true)
                 .await?;
             return Ok(true);
         }
@@ -1227,7 +1480,7 @@ impl ProxyHttp for ManagerProxy {
         // per-host opt-out and the panel-managed host (fully exempt
         // — the owner must never be locked out of the panel by his
         // own limiter; whitelist/global-enable live in ddos.rs).
-        if entry.ddos_protection && snap.panel_proxy_host_id != Some(entry.id) {
+        if entry.ddos_protection && !snap.is_panel_host(entry.id) {
             if let Some(ip) = client_ip(session) {
                 let (decision, charged) =
                     crate::ddos::check(ip, entry.id, &host, entry.ddos_rate_per_minute);
@@ -1259,9 +1512,26 @@ impl ProxyHttp for ManagerProxy {
             }
         }
 
-        // Plain-HTTP instance: force SSL (or any certificated host) upgrades
-        // to HTTPS; other hosts are proxied in the clear.
-        if !self.tls && (entry.ssl_forced || entry.certificate_id.is_some()) {
+        // Strict per-host scanner block: 403 before the Force-SSL
+        // redirect, bot gate, access list and upstream, so scan
+        // probes never reach a scan-banning upstream on either
+        // scheme. Opt-in per host only.
+        if entry.exploit_block_strict && is_strict_exploit_uri(&uri) {
+            return respond(session, StatusCode::FORBIDDEN, &[]).await;
+        }
+
+        // Plain-HTTP instance: only an explicit Force SSL upgrades
+        // to HTTPS. A certificated host with ssl_forced=false is
+        // proxied in the clear on HTTP and over TLS on HTTPS —
+        // attaching a certificate alone never redirects.
+        if !self.tls
+            && force_ssl_redirects(
+                &self.data_dir,
+                entry.ssl_forced,
+                entry.certificate_id,
+                &host,
+            )
+        {
             return redirect_to_https(session, &host).await;
         }
 
@@ -1337,9 +1607,7 @@ impl ProxyHttp for ManagerProxy {
             if let Some(list) = snap.access_list(list_id) {
                 let ip = client_ip(session).unwrap_or(IpAddr::from([0, 0, 0, 0]));
                 let creds = basic_credentials(session);
-                let cred_ref = creds
-                    .as_ref()
-                    .map(|(u, p)| (u.as_str(), p.as_str()));
+                let cred_ref = creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
                 if !access::decide(list, ip, cred_ref) {
                     // IP-leg failure is a hard 403 (credentials cannot
                     // rescue it) unless satisfy_any lets the auth leg
@@ -1366,20 +1634,48 @@ impl ProxyHttp for ManagerProxy {
             }
         }
 
+        // Branding static routes (opt-in per host): answered from
+        // <data>/branding/<host-id>/ after the access list, so host
+        // policy still applies; a missing file falls through.
+        if entry.branding_enabled
+            && serve_branding_static(
+                session,
+                &self.data_dir,
+                entry.id,
+                &path,
+                entry.access_list_id.is_some(),
+            )
+            .await?
+        {
+            return Ok(true);
+        }
+
         ctx.hsts = entry.hsts_enabled;
         ctx.websocket_support = entry.websocket_support;
         ctx.compression_enabled = entry.compression_enabled;
         ctx.cache_headers_enabled = entry.cache_headers_enabled;
+        ctx.branding_enabled = entry.branding_enabled;
+        ctx.branding_title_from = entry.branding_title_from.clone();
+        ctx.branding_title_to = entry.branding_title_to.clone();
         ctx.accept_encoding = header_str(session, "accept-encoding");
         ctx.request_method = session.req_header().method.to_string();
         ctx.request_path = path.clone();
-        ctx.request_has_authorization =
-            session.get_header(http::header::AUTHORIZATION).is_some();
+        ctx.request_has_authorization = session.get_header(http::header::AUTHORIZATION).is_some();
+        ctx.request_has_cookie = session.get_header(http::header::COOKIE).is_some();
         ctx.request_has_range = session.get_header(http::header::RANGE).is_some();
+        ctx.request_accepts_html = match header_str(session, "accept") {
+            None => true,
+            Some(accept) => accept.split(',').any(|part| {
+                let ty = part.split(';').next().unwrap_or("").trim();
+                ty.eq_ignore_ascii_case("text/html")
+                    || ty.eq_ignore_ascii_case("*/*")
+                    || ty.eq_ignore_ascii_case("text/*")
+            }),
+        };
         // Mark the panel-managed host (id carried in the snapshot from
         // settings at build time) so upstream_peer can exempt exactly
         // this host's loopback upstream from the SSRF guard.
-        ctx.panel_managed = snap.panel_proxy_host_id == Some(entry.id);
+        ctx.panel_managed = snap.is_panel_host(entry.id);
         // Wave G routing: location → geo rule → LB pool → legacy.
         // The GeoIP lookup runs only for hosts with geo rules.
         let ip = client_ip(session);
@@ -1489,9 +1785,12 @@ impl ProxyHttp for ManagerProxy {
             let use_tls = cand.scheme == "https";
             // SNI + certificate hostname verification use the
             // configured hostname, never the pinned IP.
-            let sni = if use_tls { cand.host.clone() } else { String::new() };
-            let mut peer =
-                Box::new(HttpPeer::new(SocketAddr::new(ip, cand.port), use_tls, sni));
+            let sni = if use_tls {
+                cand.host.clone()
+            } else {
+                String::new()
+            };
+            let mut peer = Box::new(HttpPeer::new(SocketAddr::new(ip, cand.port), use_tls, sni));
             apply_peer_timeouts(&mut peer, ctx.websocket_support);
             return Ok(peer);
         }
@@ -1518,8 +1817,17 @@ impl ProxyHttp for ManagerProxy {
         // a known encoding, and double compression must never
         // happen. Only when the client actually accepts an encoding
         // we can produce.
-        if ctx.compression_enabled
-            && compress::negotiate(ctx.accept_encoding.as_deref()).is_some()
+        // Branding HTML rewriting likewise needs the identity
+        // body (branding.rs): ask for it on rewrite-eligible paths.
+        // Only plausible HTML navigations pay identity encoding;
+        // asset/API/download GETs keep their Accept-Encoding.
+        let branding_identity = ctx.branding_enabled
+            && ctx.request_method.eq_ignore_ascii_case("GET")
+            && ctx.request_accepts_html
+            && branding::may_be_html_path(&ctx.request_path);
+        if (ctx.compression_enabled
+            && compress::negotiate(ctx.accept_encoding.as_deref()).is_some())
+            || branding_identity
         {
             let _ = upstream_request.remove_header("accept-encoding");
         }
@@ -1527,6 +1835,7 @@ impl ProxyHttp for ManagerProxy {
             upstream_request,
             if self.tls { "https" } else { "http" },
             &request_host(session),
+            self.listen_port,
             client_ip(session),
             ctx.strip_auth,
         )
@@ -1568,65 +1877,97 @@ impl ProxyHttp for ManagerProxy {
                 header(upstream_response, "cache-control").as_deref(),
                 upstream_response.headers.contains_key("set-cookie"),
                 ctx.request_has_authorization,
+                ctx.request_has_cookie,
             ) {
                 upstream_response.insert_header("Cache-Control", value)?;
             }
         }
-        // Upstream compression: decide here, stream-encode in
-        // response_body_filter.
-        if ctx.compression_enabled {
-            let content_length = header(upstream_response, "content-length")
-                .and_then(|v| v.trim().parse::<u64>().ok());
-            if compress::should_compress(
+        let content_length =
+            header(upstream_response, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
+        let content_encoding = header(upstream_response, "content-encoding");
+        let cache_control = header(upstream_response, "cache-control");
+        let compressible = ctx.compression_enabled
+            && compress::should_compress(
                 &ctx.request_method,
                 status,
                 content_type.as_deref(),
-                header(upstream_response, "content-encoding").as_deref(),
-                header(upstream_response, "cache-control").as_deref(),
+                content_encoding.as_deref(),
+                cache_control.as_deref(),
                 content_length,
                 ctx.request_has_range,
-            ) {
-                if let Some(encoding) =
-                    compress::negotiate(ctx.accept_encoding.as_deref())
-                {
-                    upstream_response
-                        .insert_header("Content-Encoding", encoding.header_value())?;
-                    // Length changes under compression; downstream
-                    // framing becomes chunked (h1) / DATA frames (h2).
-                    let _ = upstream_response.remove_header("content-length");
-                    // A strong ETag no longer describes the bytes on
-                    // the wire: weaken it (RFC 9110 §8.8.1).
-                    if let Some(etag) = header(upstream_response, "etag") {
-                        if !etag.starts_with("W/") {
-                            upstream_response
-                                .insert_header("ETag", format!("W/{etag}"))?;
-                        }
-                    }
-                    // The representation now varies by Accept-Encoding.
-                    match header(upstream_response, "vary") {
-                        Some(vary)
-                            if !vary
-                                .split(',')
-                                .any(|v| v.trim().eq_ignore_ascii_case("accept-encoding")) =>
-                        {
-                            upstream_response
-                                .insert_header("Vary", format!("{vary}, Accept-Encoding"))?;
-                        }
-                        None => {
-                            upstream_response
-                                .insert_header("Vary", "Accept-Encoding")?;
-                        }
-                        _ => {}
-                    }
-                    ctx.encoder = Some(compress::Encoder::new(encoding));
+            );
+        let negotiated = if compressible {
+            compress::negotiate(ctx.accept_encoding.as_deref())
+        } else {
+            None
+        };
+        // Branding HTML rewrite: buffer the (bounded) body and
+        // rewrite at end of stream. Length/ETag/digests described
+        // the original bytes, so they are removed, never forwarded
+        // stale. Compression of the rewritten bytes is armed only
+        // when the upstream length was known and within the cap.
+        if ctx.branding_enabled
+            && branding::should_rewrite_html(
+                &ctx.request_method,
+                status,
+                &ctx.request_path,
+                content_type.as_deref(),
+                content_encoding.as_deref(),
+                content_length,
+                ctx.request_has_range,
+                cache_control.as_deref(),
+            )
+        {
+            let _ = upstream_response.remove_header("content-length");
+            let _ = upstream_response.remove_header("accept-ranges");
+            let _ = upstream_response.remove_header("etag");
+            for h in compress::BODY_DIGEST_HEADERS {
+                let _ = upstream_response.remove_header(*h);
+            }
+            ctx.branding_buffer = Some(Vec::new());
+            ctx.branding_overflow = false;
+            if content_length.is_some() {
+                if let Some(encoding) = negotiated {
+                    upstream_response.insert_header("Content-Encoding", encoding.header_value())?;
+                    add_vary_accept_encoding(upstream_response)?;
+                    ctx.branding_compress = Some(encoding);
                 }
             }
+            return Ok(());
+        }
+        // Upstream compression: decide here, stream-encode in
+        // response_body_filter.
+        if let Some(encoding) = negotiated {
+            upstream_response.insert_header("Content-Encoding", encoding.header_value())?;
+            // Length changes under compression; downstream
+            // framing becomes chunked (h1) / DATA frames (h2).
+            // Byte ranges of the identity body no longer apply.
+            let _ = upstream_response.remove_header("content-length");
+            let _ = upstream_response.remove_header("accept-ranges");
+            // Body digests describe the identity bytes: remove.
+            for h in compress::BODY_DIGEST_HEADERS {
+                let _ = upstream_response.remove_header(*h);
+            }
+            // A strong ETag no longer describes the bytes on
+            // the wire: weaken it (RFC 9110 §8.8.1).
+            if let Some(etag) = header(upstream_response, "etag") {
+                if !etag.starts_with("W/") {
+                    upstream_response.insert_header("ETag", format!("W/{etag}"))?;
+                }
+            }
+            add_vary_accept_encoding(upstream_response)?;
+            ctx.encoder = Some(compress::Encoder::new(encoding));
         }
         Ok(())
     }
 
     /// Stream-encode the upstream body chunk by chunk when
-    /// response_filter armed an encoder; otherwise pass through.
+    /// response_filter armed an encoder; buffer+rewrite when it
+    /// armed the branding rewrite; otherwise pass through.
+    /// Encoder failures abort the stream with a logged error:
+    /// Content-Encoding is already on the wire, so silently
+    /// truncating would corrupt the body — failing the response
+    /// is the fail-safe outcome.
     fn response_body_filter(
         &self,
         _session: &mut Session,
@@ -1634,19 +1975,101 @@ impl ProxyHttp for ManagerProxy {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<Option<std::time::Duration>> {
+        if ctx.branding_buffer.is_some() {
+            if let Some(chunk) = body.as_ref() {
+                if !chunk.is_empty() && !ctx.branding_overflow {
+                    let buf = ctx.branding_buffer.as_mut().unwrap();
+                    buf.extend_from_slice(chunk);
+                    if buf.len() > branding::MAX_REWRITE_BYTES {
+                        ctx.branding_overflow = true;
+                    }
+                }
+            }
+            if !end_of_stream {
+                if ctx.branding_overflow {
+                    if ctx.branding_compress.is_some() {
+                        // Length was promised within the cap; an
+                        // overflow is a protocol violation and the
+                        // Content-Encoding header is already sent.
+                        log::error!(
+                            "branding rewrite overflow with compression armed; aborting response"
+                        );
+                        return Err(Error::new_str("branding rewrite overflow"));
+                    }
+                    // Fail-safe: flush the original bytes unrewritten
+                    // and pass the rest of the stream through.
+                    let buf = ctx.branding_buffer.take().unwrap();
+                    ctx.branding_overflow = false;
+                    *body = Some(bytes::Bytes::from(buf));
+                } else {
+                    *body = None;
+                }
+                return Ok(None);
+            }
+            let buf = ctx.branding_buffer.take().unwrap();
+            let overflow = ctx.branding_overflow;
+            ctx.branding_overflow = false;
+            let mut out: Vec<u8> = if overflow {
+                buf
+            } else {
+                match std::str::from_utf8(&buf) {
+                    Ok(html) => branding::rewrite_html(
+                        html,
+                        &ctx.branding_title_from,
+                        &ctx.branding_title_to,
+                    )
+                    .into_bytes(),
+                    // Not UTF-8: never guess an encoding; original
+                    // bytes go out exactly as received.
+                    Err(_) => buf,
+                }
+            };
+            if let Some(encoding) = ctx.branding_compress.take() {
+                let mut enc = compress::Encoder::new(encoding);
+                let encoded = enc.encode_chunk(&out).and_then(|()| {
+                    let mut bytes = enc.take_output();
+                    bytes.extend(enc.finish()?);
+                    Ok(bytes)
+                });
+                match encoded {
+                    Ok(bytes) => out = bytes,
+                    Err(e) => {
+                        log::error!(
+                            "branding HTML {} compression failed: {e}; aborting response",
+                            encoding.header_value()
+                        );
+                        return Err(Error::new_str("upstream compression failed"));
+                    }
+                }
+            }
+            *body = Some(bytes::Bytes::from(out));
+            return Ok(None);
+        }
         if ctx.encoder.is_none() {
             return Ok(None);
         }
+        let encoding = ctx.encoder.as_ref().unwrap().encoding();
         let mut out: Vec<u8> = Vec::new();
+        let mut result: std::io::Result<()> = Ok(());
         if let Some(chunk) = body.as_ref() {
             if !chunk.is_empty() {
-                out.extend(ctx.encoder.as_mut().unwrap().encode_chunk(chunk));
+                let enc = ctx.encoder.as_mut().unwrap();
+                result = enc.encode_chunk(chunk).map(|()| {
+                    out.extend(enc.take_output());
+                });
             }
         }
-        if end_of_stream {
-            if let Some(encoder) = ctx.encoder.take() {
-                out.extend(encoder.finish());
+        if result.is_ok() && end_of_stream {
+            if let Some(enc) = ctx.encoder.take() {
+                result = enc.finish().map(|tail| out.extend(tail));
             }
+        }
+        if let Err(e) = result {
+            log::error!(
+                "upstream {} compression failed: {e}; aborting response",
+                encoding.header_value()
+            );
+            return Err(Error::new_str("upstream compression failed"));
         }
         *body = if out.is_empty() && !end_of_stream {
             None
@@ -1676,10 +2099,7 @@ impl ProxyHttp for ManagerProxy {
                 ctx.connect_failure_marked = true;
             }
         }
-        let remaining = ctx
-            .candidates
-            .len()
-            .saturating_sub(ctx.next_candidate);
+        let remaining = ctx.candidates.len().saturating_sub(ctx.next_candidate);
         let retry = should_retry_connect(
             e.etype(),
             ctx.connect_attempts,
@@ -1717,19 +2137,19 @@ impl ProxyHttp for ManagerProxy {
         // double the member's backoff for one failure.
         if !ctx.connect_failure_marked {
             if let Some(member) = &ctx.lb_member {
-            use pingora::ErrorType::*;
-            if matches!(e.esource(), pingora::ErrorSource::Upstream)
-                && matches!(
-                    e.etype(),
-                    ConnectRefused
-                        | ConnectTimedout
-                        | ConnectNoRoute
-                        | ConnectError
-                        | SocketError
-                )
-            {
-                member.mark_connect_failure(Instant::now());
-            }
+                use pingora::ErrorType::*;
+                if matches!(e.esource(), pingora::ErrorSource::Upstream)
+                    && matches!(
+                        e.etype(),
+                        ConnectRefused
+                            | ConnectTimedout
+                            | ConnectNoRoute
+                            | ConnectError
+                            | SocketError
+                    )
+                {
+                    member.mark_connect_failure(Instant::now());
+                }
             }
         }
         if let Some(written) = session.response_written() {
@@ -1751,9 +2171,7 @@ impl ProxyHttp for ManagerProxy {
             };
         };
         ctx.final_status = Some(status);
-        if let Err(write_err) =
-            respond_branded(session, status, ctx.error_pages, &[]).await
-        {
+        if let Err(write_err) = respond_branded(session, status, ctx.error_pages, &[]).await {
             log::error!("failed to send branded error page downstream: {write_err}");
         }
         FailToProxy {
@@ -1762,12 +2180,7 @@ impl ProxyHttp for ManagerProxy {
         }
     }
 
-    async fn logging(
-        &self,
-        session: &mut Session,
-        e: Option<&Error>,
-        ctx: &mut Self::CTX,
-    ) {
+    async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Self::CTX) {
         // Session end: release the pool member's in-flight count
         // (least_connections). take() makes this exactly-once.
         if let Some(member) = ctx.lb_member.take() {
@@ -1786,7 +2199,9 @@ impl ProxyHttp for ManagerProxy {
         // 0 remains for a client that vanished mid-request.
         let status = match session.response_written() {
             Some(r) => r.status.as_u16(),
-            None => ctx.final_status.unwrap_or(if e.is_some() { 502 } else { 0 }),
+            None => ctx
+                .final_status
+                .unwrap_or(if e.is_some() { 502 } else { 0 }),
         };
         let ip = client_ip(session)
             .map(|i| i.to_string())
@@ -1898,12 +2313,8 @@ impl DynamicCertStore {
     fn load(&self, id: i64) -> Option<(Vec<X509>, PKey<Private>)> {
         let crt_path = self.data_dir.join(format!("certs/{id}.crt"));
         let key_path = self.data_dir.join(format!("certs/{id}.key"));
-        let crt_mtime = std::fs::metadata(&crt_path)
-            .and_then(|m| m.modified())
-            .ok();
-        let key_mtime = std::fs::metadata(&key_path)
-            .and_then(|m| m.modified())
-            .ok();
+        let crt_mtime = std::fs::metadata(&crt_path).and_then(|m| m.modified()).ok();
+        let key_mtime = std::fs::metadata(&key_path).and_then(|m| m.modified()).ok();
         if crt_mtime.is_none() || key_mtime.is_none() {
             // Files gone (certificate deleted): drop any stale entry.
             self.cache.lock().unwrap().remove(&id);
@@ -1989,6 +2400,13 @@ mod tests {
             forward_port: 3000,
             certificate_id: None,
             ssl_forced: false,
+            pending_certificate_id: None,
+            pending_ssl_forced: None,
+            pending_ssl_error: None,
+            exploit_block_strict: false,
+            branding_enabled: false,
+            branding_title_from: String::new(),
+            branding_title_to: String::new(),
             http2_support: false,
             hsts_enabled: false,
             block_exploits: false,
@@ -2002,9 +2420,9 @@ mod tests {
             geo_rules: Vec::new(),
             ddos_protection: true,
             ddos_rate_per_minute: None,
-                bot_protection: false,
-                compression_enabled: true,
-                cache_headers_enabled: true,
+            bot_protection: false,
+            compression_enabled: true,
+            cache_headers_enabled: true,
             enabled: true,
             created_at: 0,
             updated_at: 0,
@@ -2031,10 +2449,19 @@ mod tests {
             let c = build_candidates(&h, path, None, None);
             (c[0].scheme.clone(), c[0].host.clone(), c[0].port)
         };
-        assert_eq!(first("/api/v2/users"), ("https".to_string(), "10.0.0.6".to_string(), 9443));
-        assert_eq!(first("/api/v1"), ("http".to_string(), "10.0.0.3".to_string(), 9000));
+        assert_eq!(
+            first("/api/v2/users"),
+            ("https".to_string(), "10.0.0.6".to_string(), 9443)
+        );
+        assert_eq!(
+            first("/api/v1"),
+            ("http".to_string(), "10.0.0.3".to_string(), 9000)
+        );
         // No location match: legacy single forward target.
-        assert_eq!(first("/other"), ("http".to_string(), "127.0.0.1".to_string(), 3000));
+        assert_eq!(
+            first("/other"),
+            ("http".to_string(), "127.0.0.1".to_string(), 3000)
+        );
     }
 
     fn pool(weights: &[u32]) -> (Vec<Upstream>, Vec<Arc<MemberState>>, Arc<HostLb>) {
@@ -2047,7 +2474,10 @@ mod tests {
                 weight: *w,
             })
             .collect();
-        let states = members.iter().map(|_| Arc::new(MemberState::new())).collect();
+        let states = members
+            .iter()
+            .map(|_| Arc::new(MemberState::new()))
+            .collect();
         let lb = Arc::new(HostLb {
             rr: AtomicU64::new(0),
             members: Mutex::new(HashMap::new()),
@@ -2067,7 +2497,10 @@ mod tests {
         // Member 0 down (passive): every pick lands on member 1.
         states[0].mark_connect_failure(now);
         for _ in 0..4 {
-            assert_eq!(pick_index("round_robin", &members, &states, &lb, None, now), 1);
+            assert_eq!(
+                pick_index("round_robin", &members, &states, &lb, None, now),
+                1
+            );
         }
         // All down: fail open — still returns a member.
         states[1].mark_connect_failure(now);
@@ -2120,7 +2553,10 @@ mod tests {
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
         let first = pick_index("ip_hash", &members, &states, &lb, Some(ip), now);
         for _ in 0..50 {
-            assert_eq!(pick_index("ip_hash", &members, &states, &lb, Some(ip), now), first);
+            assert_eq!(
+                pick_index("ip_hash", &members, &states, &lb, Some(ip), now),
+                first
+            );
         }
         // Different clients spread across the pool.
         let mut seen = std::collections::HashSet::new();
@@ -2178,8 +2614,16 @@ mod tests {
         let mut h = host(vec![]);
         h.id = 4242; // registry key unique to this test
         h.upstreams = vec![
-            Upstream { host: "10.0.0.1".into(), port: 8080, weight: 1 },
-            Upstream { host: "10.0.0.2".into(), port: 8080, weight: 1 },
+            Upstream {
+                host: "10.0.0.1".into(),
+                port: 8080,
+                weight: 1,
+            },
+            Upstream {
+                host: "10.0.0.2".into(),
+                port: 8080,
+                weight: 1,
+            },
         ];
         h.geo_rules = vec![GeoRule {
             countries: vec!["IR".into(), "DE".into()],
@@ -2226,12 +2670,18 @@ mod tests {
         // Anything else is not a challenge at all (routes normally) —
         // including nested/empty token shapes.
         assert_eq!(acme_challenge_answer(&store, "/index.html"), None);
-        assert_eq!(acme_challenge_answer(&store, "/.well-known/acme-challenge/"), None);
+        assert_eq!(
+            acme_challenge_answer(&store, "/.well-known/acme-challenge/"),
+            None
+        );
         assert_eq!(
             acme_challenge_answer(&store, "/.well-known/acme-challenge/a/b"),
             None
         );
-        assert_eq!(acme_challenge_answer(&store, "/.well-known/other/tok123"), None);
+        assert_eq!(
+            acme_challenge_answer(&store, "/.well-known/other/tok123"),
+            None
+        );
     }
 
     #[test]
@@ -2254,6 +2704,71 @@ mod tests {
     }
 
     #[test]
+    fn strict_exploit_block_is_opt_in_shaped() {
+        // The predicate itself is only consulted when the host set
+        // exploit_block_strict; these are the probe shapes it stops.
+        for evil in [
+            "/index.php",
+            "/wp-admin/install.php",
+            "/wp-login.php",
+            "/foo/bar.asp",
+            "/foo/bar.aspx?x=1",
+            "/cgi-bin/test.cgi",
+            "/xmlrpc.php",
+            "/phpmyadmin/index.php",
+            "/%2e%2e/wp-config.php",
+            "/.env",
+        ] {
+            assert!(is_strict_exploit_uri(evil), "{evil}");
+        }
+        for legit in [
+            "/",
+            "/admin",
+            "/login",
+            "/jmap",
+            "/assets/index-1234abcd.js",
+            "/search?q=wp-admin",
+            "/mail/inbox",
+        ] {
+            assert!(!is_strict_exploit_uri(legit), "{legit}");
+        }
+    }
+
+    #[test]
+    fn spoofed_x_forwarded_for_is_overwritten_not_appended() {
+        let mut req = RequestHeader::build(http::Method::GET, b"/", None).unwrap();
+        req.append_header("X-Forwarded-For", "6.6.6.6").unwrap();
+        req.append_header("X-Forwarded-For", "7.7.7.7, 8.8.8.8")
+            .unwrap();
+        req.insert_header("X-Real-IP", "6.6.6.6").unwrap();
+        req.insert_header("Host", "mail.example.com").unwrap();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        sanitize_upstream_headers(&mut req, "https", "mail.example.com", 443, Some(ip), false)
+            .unwrap();
+        let xff: Vec<&str> = req
+            .headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(xff, vec!["203.0.113.9"], "exactly the real client IP");
+        let get = |n: &str| {
+            req.headers
+                .get(n)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        };
+        assert_eq!(get("x-real-ip"), Some("203.0.113.9".to_string()));
+        assert_eq!(get("host"), Some("mail.example.com".to_string()));
+        assert_eq!(get("x-forwarded-proto"), Some("https".to_string()));
+        assert_eq!(get("x-forwarded-port"), Some("443".to_string()));
+        assert_eq!(
+            get("x-forwarded-host"),
+            Some("mail.example.com".to_string())
+        );
+    }
+
+    #[test]
     fn upstream_headers_are_sanitized() {
         // SECURITY-REVIEW #12: spoofed identity headers are stripped and
         // replaced with values from the real connection.
@@ -2264,7 +2779,7 @@ mod tests {
         req.insert_header("X-Forwarded-Port", "9999").unwrap();
         req.insert_header("Authorization", "Basic abc").unwrap();
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
-        sanitize_upstream_headers(&mut req, "https", "app.example.com", Some(ip), true)
+        sanitize_upstream_headers(&mut req, "https", "app.example.com", 443, Some(ip), true)
             .unwrap();
         let get = |n: &str| {
             req.headers
@@ -2277,7 +2792,8 @@ mod tests {
         assert_eq!(get("x-forwarded-proto"), Some("https".to_string()));
         assert_eq!(get("x-forwarded-host"), Some("app.example.com".to_string()));
         assert_eq!(get("forwarded"), None);
-        assert_eq!(get("x-forwarded-port"), None);
+        // Port is overwritten with the real downstream port.
+        assert_eq!(get("x-forwarded-port"), Some("443".to_string()));
         assert_eq!(get("authorization"), None, "strip_auth must drop it");
     }
 
@@ -2288,8 +2804,7 @@ mod tests {
         let mut req = RequestHeader::build(http::Method::GET, b"/", None).unwrap();
         req.append_header("Cookie", "session=abc").unwrap();
         req.append_header("Cookie", "roundcube_sessid=xyz").unwrap();
-        sanitize_upstream_headers(&mut req, "https", "mail.example.com", None, false)
-            .unwrap();
+        sanitize_upstream_headers(&mut req, "https", "mail.example.com", 443, None, false).unwrap();
         let values: Vec<&str> = req
             .headers
             .get_all("cookie")
@@ -2304,10 +2819,7 @@ mod tests {
         // SECURITY-REVIEW #10: replacing the cert files on disk must be
         // picked up without a restart; deleting them must evict.
         use crate::fixtures::{CERT_A, CERT_B, KEY_A, KEY_B};
-        let dir = std::env::temp_dir().join(format!(
-            "ppm-certcache-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("ppm-certcache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("certs")).unwrap();
         let crt = dir.join("certs/3.crt");
@@ -2344,9 +2856,8 @@ mod tests {
 
     #[test]
     fn pinned_ip_checks_every_resolved_address() {
-        let ips = |list: &[&str]| -> Vec<IpAddr> {
-            list.iter().map(|s| s.parse().unwrap()).collect()
-        };
+        let ips =
+            |list: &[&str]| -> Vec<IpAddr> { list.iter().map(|s| s.parse().unwrap()).collect() };
         // Public answer pins its first address.
         assert_eq!(
             pinned_ip(&ips(&["8.8.8.8", "1.1.1.1"]), false, false),
@@ -2424,12 +2935,18 @@ mod tests {
         let addr: SocketAddr = "8.8.8.8:443".parse().unwrap();
         let mut peer = HttpPeer::new(addr, true, "example.com".to_string());
         apply_peer_timeouts(&mut peer, false);
-        assert_eq!(peer.options.connection_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(
+            peer.options.connection_timeout,
+            Some(Duration::from_secs(5))
+        );
         assert_eq!(peer.options.read_timeout, Some(Duration::from_secs(30)));
         // WebSocket hosts keep the long read-idle.
         apply_peer_timeouts(&mut peer, true);
         assert_eq!(peer.options.read_timeout, Some(Duration::from_secs(96)));
-        assert_eq!(peer.options.connection_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(
+            peer.options.connection_timeout,
+            Some(Duration::from_secs(5))
+        );
     }
 
     #[test]
@@ -2441,5 +2958,105 @@ mod tests {
         assert!(snap.proxy_host_for("nope.com").is_none());
         snap.proxy_hosts[0].enabled = false;
         assert!(snap.proxy_host_for("example.com").is_none());
+    }
+
+    #[test]
+    fn strict_block_segment_based_no_false_positive_no_backslash_bypass() {
+        for legit in [
+            "/my-php-notes",
+            "/wp-theme-guide",
+            "/docs/phpmyadmin-setup",
+            "/assets/index.php.png",
+            "/search?q=index.php",
+        ] {
+            assert!(!is_strict_exploit_uri(legit), "{legit}");
+        }
+        for evil in [
+            "\\wp-login.php",
+            "/foo\\..\\wp-admin",
+            "/index.php/foo",
+            "/wp-admin",
+            "/.env",
+            "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
+        ] {
+            assert!(is_strict_exploit_uri(evil), "{evil}");
+        }
+    }
+
+    #[test]
+    fn spoofable_forwarded_family_is_stripped_or_rewritten() {
+        let mut req = RequestHeader::build(http::Method::GET, b"/", None).unwrap();
+        for h in [
+            "X-Forwarded-Server",
+            "X-Forwarded-Scheme",
+            "X-Forwarded-Ssl",
+            "X-Forwarded-Protocol",
+            "X-Forwarded-Path",
+            "X-Original-Host",
+            "X-Original-Url",
+            "X-Original-Forwarded-For",
+            "X-Rewrite-Url",
+            "X-Real-Host",
+            "X-Host",
+            "X-Cluster-Client-Ip",
+            "Fastly-Client-Ip",
+        ] {
+            req.insert_header(h, "evil.example.com").unwrap();
+        }
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        sanitize_upstream_headers(&mut req, "https", "app.example.com", 443, Some(ip), false)
+            .unwrap();
+        let get = |n: &str| {
+            req.headers
+                .get(n)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        };
+        for h in [
+            "x-forwarded-server",
+            "x-forwarded-protocol",
+            "x-forwarded-path",
+            "x-original-host",
+            "x-original-url",
+            "x-original-forwarded-for",
+            "x-rewrite-url",
+            "x-real-host",
+            "x-host",
+            "x-cluster-client-ip",
+            "fastly-client-ip",
+        ] {
+            assert_eq!(get(h), None, "{h} must be stripped");
+        }
+        assert_eq!(get("x-forwarded-scheme"), Some("https".to_string()));
+        assert_eq!(get("x-forwarded-ssl"), Some("on".to_string()));
+    }
+
+    #[test]
+    fn vary_preserves_all_fields_and_star() {
+        let mut resp = ResponseHeader::build(StatusCode::OK, Some(2)).unwrap();
+        resp.append_header("Vary", "Origin").unwrap();
+        resp.append_header("Vary", "Accept-Language").unwrap();
+        add_vary_accept_encoding(&mut resp).unwrap();
+        let values: Vec<&str> = resp
+            .headers
+            .get_all("vary")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(values, vec!["Origin, Accept-Language, Accept-Encoding"]);
+        // Already present: no duplicate.
+        add_vary_accept_encoding(&mut resp).unwrap();
+        let values: Vec<&str> = resp
+            .headers
+            .get_all("vary")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(values.len(), 1);
+        // Vary: * stays exactly as sent.
+        let mut resp = ResponseHeader::build(StatusCode::OK, Some(1)).unwrap();
+        resp.insert_header("Vary", "*").unwrap();
+        add_vary_accept_encoding(&mut resp).unwrap();
+        assert_eq!(resp.headers.get("vary").unwrap().to_str().unwrap(), "*");
     }
 }

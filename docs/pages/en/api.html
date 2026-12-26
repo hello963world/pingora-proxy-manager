@@ -100,6 +100,7 @@ POST /api/setup    → Create the first admin {name, email, password}
 <tr><td><code>POST /api/certificates/{id}/validate</code></td><td>Inspect the stored file: chain, time validity, and certificate/key match</td></tr>
 <tr><td><code>POST /api/certificates/{id}/test-http</code></td><td>HTTP probe of all of the certificate's domains</td></tr>
 <tr><td><code>GET|POST /api/certificates/{id}/download</code></td><td>Download the certificate and private key (admin only; recorded in the audit log)</td></tr>
+<tr><td><code>POST /api/proxy-hosts/{id}/ssl</code></td><td>One-click SSL with <code>{force_ssl}</code>: validates the ACME email first (422, nothing mutated, when missing/invalid); an already-valid certificate attaches immediately (<code>status:"active"</code>, no renewal queued); otherwise issuance queues and the certificate attaches with Force SSL only after successful issuance (<code>attached:false</code>, <code>pending_certificate_id</code> set, HTTP keeps serving). Step-up gated</td></tr>
 </tbody>
 </table>
 

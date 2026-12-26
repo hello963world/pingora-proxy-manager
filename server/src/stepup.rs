@@ -75,23 +75,24 @@ pub fn session_version(store: &Store, user_id: i64) -> i64 {
 /// caller embeds in a freshly issued token when the current session
 /// should survive (own password change).
 pub fn revoke_sessions(store: &Store, user_id: i64) -> Result<i64, String> {
-    let mut doc = store.settings_get().unwrap_or_else(|_| json!({}));
-    if !doc.is_object() {
-        doc = json!({});
-    }
-    let next = session_version(store, user_id) + 1;
-    let obj = doc.as_object_mut().expect("checked object above");
-    let versions = obj
-        .entry(SESSION_VERSIONS_KEY.to_string())
-        .or_insert_with(|| json!({}));
-    if !versions.is_object() {
-        *versions = json!({});
-    }
-    versions
-        .as_object_mut()
-        .expect("checked object above")
-        .insert(user_id.to_string(), json!(next));
-    store.settings_put(&doc)?;
+    let mut next = 0i64;
+    store.settings_mutate(|doc| {
+        let obj = doc.as_object_mut().expect("settings doc is an object");
+        let versions = obj
+            .entry(SESSION_VERSIONS_KEY.to_string())
+            .or_insert_with(|| json!({}));
+        if !versions.is_object() {
+            *versions = json!({});
+        }
+        let versions = versions.as_object_mut().expect("checked object above");
+        next = versions
+            .get(&user_id.to_string())
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            + 1;
+        versions.insert(user_id.to_string(), json!(next));
+        Ok(())
+    })?;
     Ok(next)
 }
 
@@ -137,6 +138,9 @@ pub fn is_gated_route(method: &Method, path: &str) -> bool {
         ("POST", ["api", "perf", "test"]) => true,
         // Certificate actions that mutate or probe.
         ("POST", ["api", "certificates", _, "renew"]) => true,
+        // One-click SSL creates/attaches a certificate and can
+        // flip Force SSL: same sensitivity as a host update.
+        ("POST", ["api", "proxy-hosts", _, "ssl"]) => true,
         ("POST", ["api", "certificates", _, "validate"]) => true,
         ("POST", ["api", "certificates", _, "test-http"]) => true,
         // Self-service credential changes (password / 2FA lifecycle).
@@ -154,30 +158,18 @@ pub fn is_gated_route(method: &Method, path: &str) -> bool {
         // were gated, so a stolen session could reroute traffic).
         (
             "POST",
-            [
-                "api",
-                "proxy-hosts" | "redirection-hosts" | "dead-hosts" | "streams"
-                | "certificates" | "access-lists",
-            ],
+            ["api", "proxy-hosts" | "redirection-hosts" | "dead-hosts" | "streams" | "certificates"
+            | "access-lists"],
         ) => true,
         (
             "PUT" | "DELETE",
-            [
-                "api",
-                "proxy-hosts" | "redirection-hosts" | "dead-hosts" | "streams"
-                | "certificates" | "access-lists",
-                _,
-            ],
+            ["api", "proxy-hosts" | "redirection-hosts" | "dead-hosts" | "streams" | "certificates"
+            | "access-lists", _],
         ) => true,
         (
             "POST",
-            [
-                "api",
-                "proxy-hosts" | "redirection-hosts" | "dead-hosts" | "streams"
-                | "certificates" | "access-lists",
-                _,
-                "toggle",
-            ],
+            ["api", "proxy-hosts" | "redirection-hosts" | "dead-hosts" | "streams" | "certificates"
+            | "access-lists", _, "toggle"],
         ) => true,
         _ => false,
     }
@@ -254,6 +246,7 @@ mod tests {
             ("POST", "/api/certificates"),
             ("PUT", "/api/access-lists/3"),
             ("POST", "/api/certificates/3/renew"),
+            ("POST", "/api/proxy-hosts/3/ssl"),
             ("POST", "/api/certificates/3/validate"),
             ("POST", "/api/certificates/3/test-http"),
             ("POST", "/api/ai/providers"),

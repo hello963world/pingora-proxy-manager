@@ -194,6 +194,15 @@ merge_update_handler!(certificates_update, "/api/certificates");
 
 /* ---------- certificate actions ---------- */
 
+fn proxy_hosts_ssl(c: &Client, args: &Value) -> Result<Value> {
+    let id = req_id(args)?;
+    let force_ssl = args["force_ssl"].as_bool().unwrap_or(true);
+    c.post(
+        &format!("/api/proxy-hosts/{id}/ssl"),
+        json!({ "force_ssl": force_ssl }),
+    )
+}
+
 fn certificates_renew(c: &Client, args: &Value) -> Result<Value> {
     post_action(c, "/api/certificates", args, "renew")
 }
@@ -318,7 +327,7 @@ fn id_data_schema(data_description: &'static str) -> Value {
 
 /* ================= `data` field descriptions (from server/src/model.rs) ================= */
 
-const PROXY_HOSTS_DATA: &str = "Proxy host fields: domain_names (string array, required on create), forward_scheme ('http' or 'https'), forward_host, forward_port, certificate_id (integer or null), ssl_forced, http2_support, hsts_enabled, block_exploits, websocket_support, access_list_id (integer or null), locations (array of {path, forward_scheme, forward_host, forward_port}), error_pages (default true), upstreams (load-balancer pool: array of {host, port, weight}; empty = single forward target), lb_algorithm ('round_robin', 'least_connections', 'weighted' or 'ip_hash'), health_check ({enabled, path, interval_seconds, expected_status}), geo_rules (array of {countries: [ISO alpha-2], host, port}), ddos_protection (default true), ddos_rate_per_minute (integer or null), bot_protection, enabled.";
+const PROXY_HOSTS_DATA: &str = "Proxy host fields: domain_names (string array, required on create), forward_scheme ('http' or 'https'), forward_host, forward_port, certificate_id (integer or null), ssl_forced, http2_support, hsts_enabled, block_exploits, websocket_support, access_list_id (integer or null), locations (array of {path, forward_scheme, forward_host, forward_port}), error_pages (default true), upstreams (load-balancer pool: array of {host, port, weight}; empty = single forward target), lb_algorithm ('round_robin', 'least_connections', 'weighted' or 'ip_hash'), health_check ({enabled, path, interval_seconds, expected_status}), geo_rules (array of {countries: [ISO alpha-2], host, port}), ddos_protection (default true), ddos_rate_per_minute (integer or null), bot_protection, compression_enabled (default true), cache_headers_enabled (default true), exploit_block_strict (default false; *.php*/*.asp*/*.cgi*/wp-* probes get 403), branding_enabled (default false), branding_title_from, branding_title_to, enabled.";
 
 const REDIRECTION_HOSTS_DATA: &str = "Redirection host fields: domain_names (string array, required on create), forward_scheme ('http' or 'https'), forward_domain, status_code (301, 302, 307 or 308), preserve_path, certificate_id (integer or null), ssl_forced, enabled.";
 
@@ -431,6 +440,18 @@ pub fn tools() -> Vec<ToolDef> {
         "Update one proxy host: the fields in `data` are merged over the stored document, which is then saved in full.",
         proxy_hosts_list, proxy_hosts_get, proxy_hosts_create, proxy_hosts_update, proxy_hosts_delete, proxy_hosts_toggle
     );
+    v.push(tool(
+        "ppm_proxy_hosts_ssl",
+        "One-click SSL for a proxy host: find or create a Let's Encrypt certificate for its domains and queue issuance. The certificate attaches and Force SSL applies only after successful issuance; an already-valid certificate attaches immediately without queueing a renewal. Returns the real state (active/queued/already-queued).",
+        schema(
+            json!({
+                "id": {"type": "integer", "description": "Proxy host id."},
+                "force_ssl": {"type": "boolean", "description": "Force HTTPS redirect once the certificate is active (default true)."}
+            }),
+            &["id"],
+        ),
+        proxy_hosts_ssl,
+    ));
     resource_toolset!(
         v, "redirection_hosts", "redirection hosts", "redirection host", REDIRECTION_HOSTS_DATA,
         "Update one redirection host: the fields in `data` are merged over the stored document, which is then saved in full.",

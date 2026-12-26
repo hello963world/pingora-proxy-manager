@@ -1,6 +1,6 @@
-import type { Dict } from "./fa";
+import type { PartialDict } from "./fa";
 
-export const zh: Dict = {
+export const zh: PartialDict = {
 	appName: "Pingora Proxy Manager",
 	dashboard: "仪表板",
 	proxyHosts: "代理主机",
@@ -18,7 +18,6 @@ export const zh: Dict = {
 	setup: "初始设置",
 	setupPreamble: "创建第一个管理员用户",
 	name: "名称",
-	nickname: "昵称",
 	email: "电子邮箱",
 	password: "密码",
 	newPassword: "新密码（留空 = 不更改）",
@@ -80,7 +79,6 @@ export const zh: Dict = {
 	udp: "UDP",
 	provider: "提供商",
 	expires: "到期时间",
-	niceName: "显示名称",
 	letsencrypt: "Let's Encrypt",
 	customCert: "自定义证书",
 	certPem: "证书 (PEM)",

@@ -12,10 +12,10 @@
 #            volume "ppm-data" (see docker-compose.yml) — no host
 #            directory permissions need preparing.
 #
-# The published release images (releases/) and this Dockerfile share one
-# runtime lineage: ubuntu:24.04. install.sh downloads the prebuilt image
-# by default; this Dockerfile is the --from-source path and must produce
-# an equivalent image tagged pingora-proxy-manager:0.1.0.
+# The published release images (releases/, still 0.1.0) and this
+# Dockerfile share one runtime lineage: ubuntu:24.04. install.sh
+# builds this Dockerfile from the checkout and tags the result
+# pingora-proxy-manager:0.1.1, which docker-compose.yml then runs.
 #
 # Before building the image, make sure web/dist exists and is fresh
 # (the integration wave guarantees this).
@@ -52,7 +52,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM ubuntu:24.04 AS runtime
 # curl is required by the HEALTHCHECK below; libcap2-bin provides setcap;
 # tar is used by install.sh for volume backup/restore via
-# `docker run --entrypoint tar pingora-proxy-manager:0.1.0`.
+# `docker run --entrypoint tar pingora-proxy-manager:0.1.1`.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl libcap2-bin tar \
  && rm -rf /var/lib/apt/lists/*

@@ -11,7 +11,7 @@ cargo build --release
 # نصب روی سیستم (اختیاری):
 sudo install -m 0755 target/release/ppm /usr/local/bin/ppm</code></pre>
 <pre><code>$ ppm --version
-ppm 0.1.0</code></pre>
+ppm 0.1.1</code></pre>
 
 <h2>پیکربندی و اولویت‌ها</h2>
 <p>آدرس پنل و توکن نشست در فایل کانفیگ ذخیره می‌شود:</p>
@@ -86,8 +86,8 @@ Password: ********
 </tbody>
 </table>
 <pre><code>$ ppm version
-ppm 0.1.0
-server 0.1.0 (ok)
+ppm 0.1.1
+server 0.1.1 (ok)
 
 $ ppm settings set default_locale '"fa"'
 $ ppm panel-domain set panel.example.com</code></pre>
@@ -116,7 +116,7 @@ $ ppm panel-domain set panel.example.com</code></pre>
 <table>
 <thead><tr><th>منبع</th><th>فلگ‌ها</th></tr></thead>
 <tbody>
-<tr><td><code>proxy-hosts</code></td><td><code>--domain</code> (تکرارپذیر)، <code>--scheme http|https</code>، <code>--host</code>، <code>--port</code>، <code>--certificate-id</code>، <code>--access-list-id</code>، <code>--ssl-forced</code>، <code>--http2</code>، <code>--hsts</code>، <code>--block-exploits</code>، <code>--websocket</code> (+ جفت <code>--no-*</code> برای هر بولی)</td></tr>
+<tr><td><code>proxy-hosts</code></td><td><code>--domain</code> (تکرارپذیر)، <code>--scheme http|https</code>، <code>--host</code>، <code>--port</code>، <code>--certificate-id</code>، <code>--access-list-id</code>، <code>--ssl-forced</code>، <code>--http2</code>، <code>--hsts</code>، <code>--block-exploits</code>، <code>--websocket</code>، <code>--compression</code>، <code>--cache-headers</code>، <code>--exploit-block-strict</code>، <code>--branding</code>، <code>--branding-title-from</code>، <code>--branding-title-to</code> (+ جفت <code>--no-*</code> برای هر بولی)؛ به‌علاوهٔ <code dir="ltr">ppm proxy-hosts ssl &lt;ID&gt; [--no-force-ssl]</code> برای SSL یک‌کلیکه</td></tr>
 <tr><td><code>redirection-hosts</code></td><td><code>--domain</code> (تکرارپذیر)، <code>--scheme</code>، <code>--target</code> (دامنهٔ مقصد)، <code>--http-code 301|302|307|308</code>، <code>--certificate-id</code>، <code>--preserve-path</code>، <code>--ssl-forced</code></td></tr>
 <tr><td><code>dead-hosts</code></td><td><code>--domain</code> (تکرارپذیر)، <code>--certificate-id</code>، <code>--ssl-forced</code></td></tr>
 <tr><td><code>streams</code></td><td><code>--listen-port</code>، <code>--protocol tcp</code>، <code>--host</code>، <code>--port</code>، <code>--certificate-id</code>، <code>--ssl</code> (ختم TLS روی پورت ورودی)</td></tr>

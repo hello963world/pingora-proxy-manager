@@ -1,6 +1,6 @@
-import type { Dict } from "./fa";
+import type { PartialDict } from "./fa";
 
-export const ru: Dict = {
+export const ru: PartialDict = {
 	appName: "Pingora Proxy Manager",
 	dashboard: "Панель управления",
 	proxyHosts: "Прокси-хосты",
@@ -18,7 +18,6 @@ export const ru: Dict = {
 	setup: "Первоначальная настройка",
 	setupPreamble: "Создайте первого администратора",
 	name: "Имя",
-	nickname: "Псевдоним",
 	email: "Электронная почта",
 	password: "Пароль",
 	newPassword: "Новый пароль (пустой = без изменений)",
@@ -80,7 +79,6 @@ export const ru: Dict = {
 	udp: "UDP",
 	provider: "Поставщик",
 	expires: "Истекает",
-	niceName: "Отображаемое имя",
 	letsencrypt: "Let's Encrypt",
 	customCert: "Пользовательский сертификат",
 	certPem: "Сертификат (PEM)",
@@ -220,4 +218,4 @@ export const ru: Dict = {
 	panelDomainSave: "Сохранить и активировать",
 	panelDomainRemove: "Удалить домен панели",
 	panelDomainRemoveConfirm: "Хост панели и его сертификат для этого домена будут удалены.",
-} as unknown as Dict;
+};

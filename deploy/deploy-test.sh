@@ -24,7 +24,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TAR="$SCRIPT_DIR/ppm-image.tar"
-IMAGE="pingora-proxy-manager:0.1.0"
+IMAGE="pingora-proxy-manager:0.1.1"
 IMAGE_PREV="pingora-proxy-manager:previous"
 CONTAINER="ppm-test"
 VOLUME="ppm-test-data"
@@ -114,7 +114,7 @@ fi
 # previous only.
 echo "== pruning old project images (keeping current + previous) =="
 remote "docker images pingora-proxy-manager --format '{{.Repository}}:{{.Tag}}' \
-        | grep -v -e ':0.1.0\$' -e ':previous\$' \
+        | grep -v -e ':0.1.1\$' -e ':previous\$' \
         | xargs -r docker rmi >/dev/null 2>&1 || true; \
         docker images pingora-proxy-manager"
 
