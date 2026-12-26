@@ -60,6 +60,11 @@ maxminddb = { version = "0.24", features = ["mmap"] }
 # transitively, declared directly for geoip.rs.
 flate2 = "1"
 
+# Upstream response compression (see compress.rs): Brotli encoder for
+# proxied bodies. Already in the tree transitively at 3.5; declared
+# directly. flate2 (above) provides the gzip side.
+brotli = "3"
+
 [profile.release]
 opt-level = 2
 

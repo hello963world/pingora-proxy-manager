@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::access;
+use crate::compress;
 use crate::errpage;
 use crate::model::{GeoRule, ProxyHost, Snapshot, Upstream};
 
@@ -266,6 +267,19 @@ pub struct Ctx {
     /// Host has WebSocket support: long-lived upgraded connections
     /// keep the longer read-idle timeout (see apply_peer_timeouts).
     websocket_support: bool,
+    /// Per-host upstream compression / cache-header toggles and the
+    /// request facts their decisions need, captured at routing time
+    /// (see compress.rs).
+    compression_enabled: bool,
+    cache_headers_enabled: bool,
+    accept_encoding: Option<String>,
+    request_method: String,
+    request_path: String,
+    request_has_authorization: bool,
+    request_has_range: bool,
+    /// Live streaming encoder once response_filter decided to
+    /// compress this response; consumed at end of stream.
+    encoder: Option<compress::Encoder>,
 }
 
 /// Client-supplied forwarding/identity headers are spoofable and must
@@ -1064,6 +1078,14 @@ impl ProxyHttp for ManagerProxy {
             advance_candidate: false,
             connect_failure_marked: false,
             websocket_support: false,
+            compression_enabled: true,
+            cache_headers_enabled: true,
+            accept_encoding: None,
+            request_method: String::new(),
+            request_path: String::new(),
+            request_has_authorization: false,
+            request_has_range: false,
+            encoder: None,
             start: std::time::Instant::now(),
         }
     }
@@ -1346,6 +1368,14 @@ impl ProxyHttp for ManagerProxy {
 
         ctx.hsts = entry.hsts_enabled;
         ctx.websocket_support = entry.websocket_support;
+        ctx.compression_enabled = entry.compression_enabled;
+        ctx.cache_headers_enabled = entry.cache_headers_enabled;
+        ctx.accept_encoding = header_str(session, "accept-encoding");
+        ctx.request_method = session.req_header().method.to_string();
+        ctx.request_path = path.clone();
+        ctx.request_has_authorization =
+            session.get_header(http::header::AUTHORIZATION).is_some();
+        ctx.request_has_range = session.get_header(http::header::RANGE).is_some();
         // Mark the panel-managed host (id carried in the snapshot from
         // settings at build time) so upstream_peer can exempt exactly
         // this host's loopback upstream from the SSRF guard.
@@ -1482,6 +1512,17 @@ impl ProxyHttp for ManagerProxy {
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        // When this host compresses upstream responses itself, ask
+        // the upstream for the identity representation: a body it
+        // pre-compressed could not get our cache headers applied to
+        // a known encoding, and double compression must never
+        // happen. Only when the client actually accepts an encoding
+        // we can produce.
+        if ctx.compression_enabled
+            && compress::negotiate(ctx.accept_encoding.as_deref()).is_some()
+        {
+            let _ = upstream_request.remove_header("accept-encoding");
+        }
         sanitize_upstream_headers(
             upstream_request,
             if self.tls { "https" } else { "http" },
@@ -1507,7 +1548,112 @@ impl ProxyHttp for ManagerProxy {
                 "max-age=31536000; includeSubDomains",
             )?;
         }
+        fn header(resp: &ResponseHeader, name: &str) -> Option<String> {
+            resp.headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_string())
+        }
+        let status = upstream_response.status.as_u16();
+        let content_type = header(upstream_response, "content-type");
+        // Cache-header rules: only inject when the upstream set no
+        // Cache-Control and the response is not an API/auth answer
+        // (compress::cache_control_to_inject enforces all of it).
+        if ctx.cache_headers_enabled {
+            if let Some(value) = compress::cache_control_to_inject(
+                &ctx.request_method,
+                &ctx.request_path,
+                status,
+                content_type.as_deref(),
+                header(upstream_response, "cache-control").as_deref(),
+                upstream_response.headers.contains_key("set-cookie"),
+                ctx.request_has_authorization,
+            ) {
+                upstream_response.insert_header("Cache-Control", value)?;
+            }
+        }
+        // Upstream compression: decide here, stream-encode in
+        // response_body_filter.
+        if ctx.compression_enabled {
+            let content_length = header(upstream_response, "content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            if compress::should_compress(
+                &ctx.request_method,
+                status,
+                content_type.as_deref(),
+                header(upstream_response, "content-encoding").as_deref(),
+                header(upstream_response, "cache-control").as_deref(),
+                content_length,
+                ctx.request_has_range,
+            ) {
+                if let Some(encoding) =
+                    compress::negotiate(ctx.accept_encoding.as_deref())
+                {
+                    upstream_response
+                        .insert_header("Content-Encoding", encoding.header_value())?;
+                    // Length changes under compression; downstream
+                    // framing becomes chunked (h1) / DATA frames (h2).
+                    let _ = upstream_response.remove_header("content-length");
+                    // A strong ETag no longer describes the bytes on
+                    // the wire: weaken it (RFC 9110 §8.8.1).
+                    if let Some(etag) = header(upstream_response, "etag") {
+                        if !etag.starts_with("W/") {
+                            upstream_response
+                                .insert_header("ETag", format!("W/{etag}"))?;
+                        }
+                    }
+                    // The representation now varies by Accept-Encoding.
+                    match header(upstream_response, "vary") {
+                        Some(vary)
+                            if !vary
+                                .split(',')
+                                .any(|v| v.trim().eq_ignore_ascii_case("accept-encoding")) =>
+                        {
+                            upstream_response
+                                .insert_header("Vary", format!("{vary}, Accept-Encoding"))?;
+                        }
+                        None => {
+                            upstream_response
+                                .insert_header("Vary", "Accept-Encoding")?;
+                        }
+                        _ => {}
+                    }
+                    ctx.encoder = Some(compress::Encoder::new(encoding));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Stream-encode the upstream body chunk by chunk when
+    /// response_filter armed an encoder; otherwise pass through.
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<Option<std::time::Duration>> {
+        if ctx.encoder.is_none() {
+            return Ok(None);
+        }
+        let mut out: Vec<u8> = Vec::new();
+        if let Some(chunk) = body.as_ref() {
+            if !chunk.is_empty() {
+                out.extend(ctx.encoder.as_mut().unwrap().encode_chunk(chunk));
+            }
+        }
+        if end_of_stream {
+            if let Some(encoder) = ctx.encoder.take() {
+                out.extend(encoder.finish());
+            }
+        }
+        *body = if out.is_empty() && !end_of_stream {
+            None
+        } else {
+            Some(bytes::Bytes::from(out))
+        };
+        Ok(None)
     }
 
     /// Connect-phase failure (D4): no request bytes were sent, so
@@ -1857,6 +2003,8 @@ mod tests {
             ddos_protection: true,
             ddos_rate_per_minute: None,
                 bot_protection: false,
+                compression_enabled: true,
+                cache_headers_enabled: true,
             enabled: true,
             created_at: 0,
             updated_at: 0,

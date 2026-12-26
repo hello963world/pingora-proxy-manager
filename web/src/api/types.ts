@@ -47,6 +47,10 @@ export interface ProxyHost {
 	    before the field existed, where it defaults to on. */
 	error_pages?: boolean;
 	bot_protection?: boolean;
+	/** Upstream gzip/Brotli compression; absent on older hosts = on. */
+	compression_enabled?: boolean;
+	/** Inject immutable/no-cache headers when upstream sends none; absent = on. */
+	cache_headers_enabled?: boolean;
 	access_list_id: number | null;
 	/** Load-balancer upstreams; empty/absent = legacy single
 	    forward_host/forward_port destination. */

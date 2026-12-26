@@ -516,6 +516,13 @@ export const api = {
 				body: JSON.stringify(domain ? { domain, items } : { items }),
 			}),
 		),
+	/** One-click SSL: find/create a Let's Encrypt cert for the host,
+	    attach it, force SSL and queue issuance (NPM-style). */
+	requestHostSsl: (hostId: number, forceSsl = true) =>
+		request<{ certificate_id: number; status: string }>(`/proxy-hosts/${hostId}/ssl`, {
+			method: "POST",
+			body: JSON.stringify({ force_ssl: forceSsl }),
+		}),
 	geoipStatus: () => request<GeoIpStatus>("/geoip/status"),
 	geoipUpdate: () => request<GeoIpStatus>("/geoip/update", { method: "POST" }),
 	ddosStatus: () => request<DdosStatus>("/ddos/status"),

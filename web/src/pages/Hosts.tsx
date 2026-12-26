@@ -570,6 +570,21 @@ function LbGeoSection({
 
 export function ProxyHostsPage() {
 	const { t } = useLocale();
+	const toast = useToast();
+	const [sslBusy, setSslBusy] = useState<number | null>(null);
+	const requestSsl = async (row: ProxyHost, reload: () => void) => {
+		if (sslBusy !== null) return;
+		setSslBusy(row.id);
+		try {
+			await api.requestHostSsl(row.id, true);
+			toast.push("success", t("requestSslQueued"));
+			reload();
+		} catch {
+			toast.push("error", t("requestSslFailed"));
+		} finally {
+			setSslBusy(null);
+		}
+	};
 	const { certs, lists } = useSelectOptions();
 	const res = useMemo(() => {
 		const base = coerce(proxyRes, ["certificate_id", "access_list_id", "forward_port"]);
@@ -624,6 +639,8 @@ export function ProxyHostsPage() {
 		{ key: "websocket_support", label: "websocket", type: "checkbox", help: "websocketDesc", half: true },
 		{ key: "error_pages", label: "errorPages", type: "checkbox", help: "errorPagesDesc", half: true },
 		{ key: "bot_protection", label: "hostBotProtection", type: "checkbox", help: "hostBotProtectionDesc", half: true },
+		{ key: "compression_enabled", label: "compression", type: "checkbox", help: "compressionDesc", half: true },
+		{ key: "cache_headers_enabled", label: "cacheHeaders", type: "checkbox", help: "cacheHeadersDesc", half: true },
 		{ key: "enabled", label: "enabled", type: "checkbox", help: "enabledDesc", half: true },
 		{
 			key: "access_list_id",
@@ -713,6 +730,17 @@ export function ProxyHostsPage() {
 			searchText={(r) =>
 				`${r.domain_names.join(" ")} ${r.forward_host} ${(r.upstreams ?? []).map((u) => u.host).join(" ")} ${(r.geo_rules ?? []).flatMap((g) => g.countries).join(" ")}`
 			}
+			extraActions={(row, reload) => (
+				<Button
+					variant="ghost"
+					iconOnly
+					title={t("requestSsl")}
+					disabled={sslBusy !== null}
+					onClick={() => void requestSsl(row, reload)}
+				>
+					<CfIcon name="product-ssl" size={18} />
+				</Button>
+			)}
 			defaults={{
 				domain_names: [],
 				forward_scheme: "http",
@@ -727,6 +755,8 @@ export function ProxyHostsPage() {
 				websocket_support: false,
 				error_pages: true,
 				bot_protection: false,
+				compression_enabled: true,
+				cache_headers_enabled: true,
 				access_list_id: null,
 				locations: [],
 				advanced_config: "",

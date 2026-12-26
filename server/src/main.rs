@@ -20,6 +20,7 @@ mod api;
 mod fixtures;
 mod auth;
 mod checklists;
+mod compress;
 mod cloudflare;
 mod crypto;
 mod ddos;

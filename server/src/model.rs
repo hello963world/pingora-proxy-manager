@@ -138,6 +138,16 @@ pub struct ProxyHost {
     /// enabled globally, regardless of this flag.
     #[serde(default)]
     pub bot_protection: bool,
+    /// Upstream response compression (gzip/Brotli) in the data
+    /// plane (see compress.rs). Default on; hosts stored before the
+    /// field existed get `true` via the serde default.
+    #[serde(default = "default_true")]
+    pub compression_enabled: bool,
+    /// Inject cache headers for hashed static assets (immutable)
+    /// and HTML entry points (no-cache) when the upstream sent
+    /// none (see compress.rs). Default on.
+    #[serde(default = "default_true")]
+    pub cache_headers_enabled: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]

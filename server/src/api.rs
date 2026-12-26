@@ -819,6 +819,16 @@ async fn create_h(
     st.store.patch_id(kind, id).map_err(|e| bad(&e))?;
     if kind == Kind::Certificates {
         write_cert_files(&st, id, &body).map_err(|e| bad(&e))?;
+        // A fresh Let's Encrypt record has no files yet: queue
+        // issuance immediately instead of waiting for a manual
+        // renew click (the scheduler only renews issued certs).
+        if doc["provider"].as_str() == Some("letsencrypt") {
+            let _ = st.store.acme_enqueue(
+                id,
+                "renew",
+                "initial issuance requested from admin panel",
+            );
+        }
     }
     st.store.write_snapshot().map_err(|e| bad(&e))?;
     st.store.audit(auth.id, "create", kind.name(), id);
@@ -2476,6 +2486,133 @@ async fn cert_acme_h(
         "id": id,
         "acme": crate::acme::status_snapshot(),
         "request": latest,
+    })))
+}
+
+/// One-click SSL for a proxy host (NPM-style): find or create a
+/// Let's Encrypt certificate covering the host's domains, attach it,
+/// optionally force SSL, and queue issuance/renewal — one call, no
+/// separate Certificates-page dance. Body: `{"force_ssl": bool}`
+/// (default true). Wildcard domains are refused: HTTP-01 cannot
+/// validate them. Issuance itself is the existing ACME worker; this
+/// endpoint only wires records and enqueues, then reports the queue
+/// state so the panel can poll GET /api/certificates/{id}/acme.
+async fn proxy_host_ssl_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+    body: Option<Json<Value>>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let force_ssl = body
+        .as_ref()
+        .and_then(|Json(b)| b["force_ssl"].as_bool())
+        .unwrap_or(true);
+    let mut host = st
+        .store
+        .get(Kind::ProxyHosts, id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(not_found)?;
+    let domains: Vec<String> = host["domain_names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| d.as_str().map(|d| d.to_ascii_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if domains.is_empty() {
+        return Err(bad("host has no domain names"));
+    }
+    if domains.iter().any(|d| d.starts_with("*.")) {
+        return Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "wildcard domains cannot be validated over HTTP-01; use a custom certificate",
+        ));
+    }
+    // Reuse: the attached cert when it is Let's Encrypt and covers
+    // every domain, else any LE cert with the same domain set.
+    let covers = |doc: &Value| {
+        doc["provider"].as_str() == Some("letsencrypt")
+            && doc["domain_names"].as_array().is_some_and(|a| {
+                let have: Vec<String> = a
+                    .iter()
+                    .filter_map(|d| d.as_str().map(|d| d.to_ascii_lowercase()))
+                    .collect();
+                domains.iter().all(|d| have.contains(d))
+            })
+    };
+    let mut cert_id = host["certificate_id"].as_i64().filter(|cid| {
+        st.store
+            .get(Kind::Certificates, *cid)
+            .ok()
+            .flatten()
+            .is_some_and(|doc| covers(&doc))
+    });
+    if cert_id.is_none() {
+        cert_id = st
+            .store
+            .list(Kind::Certificates)
+            .map_err(|e| bad(&e))?
+            .into_iter()
+            .find(|doc| covers(doc))
+            .and_then(|doc| doc["id"].as_i64());
+    }
+    let created = cert_id.is_none();
+    let cert_id = match cert_id {
+        Some(cid) => cid,
+        None => {
+            let now = now_unix();
+            let doc = json!({
+                "id": 0,
+                "domain_names": domains,
+                "provider": "letsencrypt",
+                "expires_at": null,
+                "auto_renew": true,
+                "created_at": now,
+                "updated_at": now,
+            });
+            let cid = st
+                .store
+                .insert(Kind::Certificates, &doc, true)
+                .map_err(|e| bad(&e))?;
+            st.store.patch_id(Kind::Certificates, cid).map_err(|e| bad(&e))?;
+            cid
+        }
+    };
+    // Attach + force SSL on the host record.
+    host["certificate_id"] = json!(cert_id);
+    host["ssl_forced"] = json!(force_ssl);
+    host["updated_at"] = json!(now_unix());
+    let enabled = host["enabled"].as_bool().unwrap_or(true);
+    st.store
+        .update(Kind::ProxyHosts, id, &host, enabled)
+        .map_err(|e| bad(&e))?;
+    // Queue issuance/renewal unless one is already in flight.
+    let queued = if st.store.acme_has_active(cert_id).map_err(|e| bad(&e))? {
+        false
+    } else {
+        st.store
+            .acme_enqueue(
+                cert_id,
+                "renew",
+                "one-click SSL requested from admin panel",
+            )
+            .map_err(|e| bad(&e))?;
+        true
+    };
+    st.store.write_snapshot().map_err(|e| bad(&e))?;
+    st.store.audit(auth.id, "ssl", "proxy-hosts", id);
+    let latest = st.store.acme_latest(cert_id).map_err(|e| bad(&e))?;
+    Ok(Json(json!({
+        "id": id,
+        "certificate_id": cert_id,
+        "certificate_created": created,
+        "ssl_forced": force_ssl,
+        "status": if queued { "queued" } else { "already-queued" },
+        "request": latest,
+        "acme": crate::acme::status_snapshot(),
+        "detail": "Let's Encrypt issuance queued; the ACME worker validates over HTTP-01 and publishes the certificate when ready",
     })))
 }
 
@@ -4631,6 +4768,8 @@ pub(crate) mod security_checks {
             ddos_protection: true,
             ddos_rate_per_minute: None,
                 bot_protection: false,
+                compression_enabled: true,
+                cache_headers_enabled: true,
                 enabled: true,
                 created_at: 0,
                 updated_at: 0,
@@ -5346,6 +5485,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/logs", get(logs_h))
         .route("/api/proxy-hosts/{id}/logs", get(proxy_host_logs_h))
+        .route("/api/proxy-hosts/{id}/ssl", post(proxy_host_ssl_h))
         .route("/api/request-logs", get(request_logs_h))
         .route("/api/request-logs/stats", get(request_logs_stats_h))
         .route("/api/cloudflare/status", get(crate::cloudflare::status_h))
@@ -5992,6 +6132,70 @@ mod tests {
         AuthUser::from_request_parts(&mut parts, st)
             .await
             .map_err(|(s, _)| s)
+    }
+
+    #[tokio::test]
+    async fn one_click_ssl_creates_attaches_and_queues() {
+        let (st, dir) = test_state("one-click-ssl");
+        let admin_id = make_user(&st, "admin@x.com", &["admin"]);
+        let admin = auth_of(&st, admin_id);
+        // Host without any certificate.
+        let host_doc = json!({
+            "id": 0, "domain_names": ["mail.example.com"],
+            "forward_scheme": "http", "forward_host": "127.0.0.1",
+            "forward_port": 8080, "certificate_id": null,
+            "ssl_forced": false, "enabled": true
+        });
+        let host_id = st.store.insert(Kind::ProxyHosts, &host_doc, true).unwrap();
+        st.store.patch_id(Kind::ProxyHosts, host_id).unwrap();
+
+        let out = proxy_host_ssl_h(
+            State(st.clone()),
+            admin.clone(),
+            Path(host_id),
+            Some(Json(json!({"force_ssl": true}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.0["status"], "queued");
+        assert_eq!(out.0["certificate_created"], true);
+        assert_eq!(out.0["ssl_forced"], true);
+        let cert_id = out.0["certificate_id"].as_i64().unwrap();
+        let host = st.store.get(Kind::ProxyHosts, host_id).unwrap().unwrap();
+        assert_eq!(host["certificate_id"], cert_id);
+        assert_eq!(host["ssl_forced"], true);
+        let cert = st.store.get(Kind::Certificates, cert_id).unwrap().unwrap();
+        assert_eq!(cert["provider"], "letsencrypt");
+        assert_eq!(cert["domain_names"][0], "mail.example.com");
+        assert!(st.store.acme_has_active(cert_id).unwrap());
+
+        // Second click reuses the same cert and does not double-queue.
+        let out = proxy_host_ssl_h(
+            State(st.clone()),
+            admin.clone(),
+            Path(host_id),
+            Some(Json(json!({"force_ssl": false}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.0["certificate_id"], cert_id);
+        assert_eq!(out.0["certificate_created"], false);
+        assert_eq!(out.0["status"], "already-queued");
+        assert_eq!(st.store.list(Kind::Certificates).unwrap().len(), 1);
+
+        // Wildcard hosts are refused (HTTP-01 cannot validate them).
+        let wild_doc = json!({
+            "id": 0, "domain_names": ["*.example.com"],
+            "forward_scheme": "http", "forward_host": "127.0.0.1",
+            "forward_port": 8080, "certificate_id": null, "enabled": true
+        });
+        let wild_id = st.store.insert(Kind::ProxyHosts, &wild_doc, true).unwrap();
+        st.store.patch_id(Kind::ProxyHosts, wild_id).unwrap();
+        let e = proxy_host_ssl_h(State(st.clone()), admin, Path(wild_id), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.0, StatusCode::UNPROCESSABLE_ENTITY);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
