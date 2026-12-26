@@ -75,10 +75,13 @@ COPY web/dist /app/frontend
 # /app stays root-owned and read-only for the runtime user: a compromised
 # process must not be able to replace its own binary or frontend. Only
 # /data (the volume) is writable by ppm. The setcap file capability is
-# what lets the non-root binary bind 80/443.
+# what lets the non-root binary bind 80/443. Frontend files must stay
+# world-readable (a+rX): the dist is built locally and may arrive with
+# restrictive modes (440 root:root made the panel 404 on 2026-12-26).
 RUN setcap 'cap_net_bind_service=+ep' /app/pingora-proxy-manager \
  && chown -R root:root /app \
  && chmod -R a-w /app \
+ && chmod -R a+rX /app/frontend \
  && chmod 0555 /app/pingora-proxy-manager
 
 ENV PPM_DATA_DIR=/data \
