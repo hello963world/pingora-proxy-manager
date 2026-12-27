@@ -50,7 +50,7 @@ pub fn valid_header_name(name: &str) -> bool {
 pub fn redirect_for(rules: &str, path: &str, query: Option<&str>) -> Option<(u16, String)> {
     let mut best: Option<(usize, u16, String)> = None;
     for line in rules.lines() {
-        let mut parts = line.split_whitespace();
+        let mut parts = line.split_whitespace().filter(|p| *p != "->");
         let (Some(from), Some(to)) = (parts.next(), parts.next()) else {
             continue;
         };
