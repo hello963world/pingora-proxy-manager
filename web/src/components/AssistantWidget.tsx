@@ -22,6 +22,7 @@ import { Link, useNavigate } from "react-router-dom";
 import {
 	api,
 	type AiChatReply,
+	type AiProgressEvent,
 	type AiPendingAction,
 	type AiProvider,
 } from "../api/client";
@@ -458,7 +459,20 @@ export function AssistantPendingGroupCard({
     indicator, which would imply the assistant is merely composing
     text. Built only from existing coss pieces (Spinner, Progress)
     and the chat's own avatar tile / bubble anatomy. */
-export function AssistantWorkingIndicator({ visible }: { visible: boolean }) {
+export interface AssistantProgress {
+	/** 0..100, derived only from real agent-loop events. */
+	percent: number;
+	label: string;
+	tokens: number;
+}
+
+export function AssistantWorkingIndicator({
+	visible,
+	progress,
+}: {
+	visible: boolean;
+	progress?: AssistantProgress | null;
+}) {
 	const { t } = useLocale();
 	if (!visible) return null;
 	return (
@@ -469,9 +483,21 @@ export function AssistantWorkingIndicator({ visible }: { visible: boolean }) {
 			<div className="flex items-center gap-2.5 rounded-[9px] border bg-card px-3 py-2 shadow-sm">
 				<Spinner className="size-3.5 shrink-0 text-primary" />
 				<span className="text-[12.5px] font-medium text-muted-foreground">
-					{t("assistantWorking")}
+					{progress ? progress.label : t("assistantWorking")}
+					{progress && progress.tokens > 0
+						? ` · ${t("assistantTokens").replace("{count}", String(progress.tokens))}`
+						: ""}
 				</span>
-				<Progress value={null} className="w-24 shrink-0" aria-label={t("assistantWorking")} />
+				<Progress
+					value={progress ? progress.percent : null}
+					className="w-24 shrink-0"
+					aria-label={t("assistantWorking")}
+				/>
+				{progress ? (
+					<span className="text-[12.5px] font-medium text-muted-foreground tabular-nums">
+						{Math.round(progress.percent)}%
+					</span>
+				) : null}
 			</div>
 		</div>
 	);
@@ -610,6 +636,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	const [hasOpened, setHasOpened] = useState(() => localStorage.getItem(OPENED_KEY) === "1");
 	const reduceMotion = useReducedMotion();
 	const [sending, setSending] = useState(false);
+	const [progress, setProgress] = useState<AssistantProgress | null>(null);
 	const [loadedConversation, setLoadedConversation] = useState<number | null>(null);
 	const [hasMore, setHasMore] = useState(false);
 	const [oldestId, setOldestId] = useState<number | null>(null);
@@ -962,17 +989,52 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 			},
 		]);
 		setSending(true);
+		setProgress({ percent: 2, label: t("assistantStageThinking"), tokens: 0 });
 		const controller = new AbortController();
 		abortRef.current = controller;
+		/* Real progress: every SSE event is an actual agent-loop
+		   step (provider round, token usage, tool execution), and
+		   the bar only ever moves forward on those events. */
+		let tokens = 0;
+		const onProgress = (event: AiProgressEvent) => {
+			const maxRounds = event.max_rounds ?? 8;
+			const round = event.round ?? 1;
+			if (event.type === "provider_reply" && event.tokens) tokens += event.tokens;
+			setProgress((prev) => {
+				const base = ((round - 1) / maxRounds) * 90;
+				let percent = prev?.percent ?? 2;
+				let label = prev?.label ?? t("assistantStageThinking");
+				if (event.type === "stage") {
+					percent = Math.max(percent, base + 5);
+					label = t("assistantStageThinking");
+				} else if (event.type === "provider_reply") {
+					percent = Math.max(percent, base + 45 / maxRounds + 5);
+					label = event.tool_calls?.length
+						? t("assistantStageTool").replace("{tool}", event.tool_calls[0])
+						: t("assistantStageThinking");
+				} else if (event.type === "tool_start" && event.tool) {
+					percent = Math.max(percent, base + 60 / maxRounds + 5);
+					label = t("assistantStageTool").replace("{tool}", event.tool);
+				} else if (event.type === "tool_done") {
+					percent = Math.max(percent, base + 85 / maxRounds + 5);
+				} else if (event.type === "pending") {
+					percent = 100;
+					label = t("assistantStagePending");
+				}
+				return { percent: Math.min(percent, 100), label, tokens };
+			});
+		};
 		try {
-			const reply = await api.aiChat(
+			const reply = await api.aiChatStream(
 				{
 					conversation_id: conversationId ?? undefined,
 					provider_id: providerId ?? undefined,
 					message,
 				},
+				onProgress,
 				controller.signal,
 			);
+			setProgress((prev) => (prev ? { ...prev, percent: 100 } : prev));
 			applyReply(reply);
 		} catch (e) {
 			if (controller.signal.aborted) {
@@ -998,6 +1060,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 		} finally {
 			if (abortRef.current === controller) abortRef.current = null;
 			setSending(false);
+			setProgress(null);
 			inputRef.current?.focus();
 		}
 	};
@@ -1234,7 +1297,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 										/>
 									),
 								)}
-							<AssistantWorkingIndicator visible={sending} />
+							<AssistantWorkingIndicator visible={sending} progress={progress} />
 						</div>
 					</ChatConversation>
 					<div dir={dir} className="shrink-0 px-3 pb-3">

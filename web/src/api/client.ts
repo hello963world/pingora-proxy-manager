@@ -699,6 +699,61 @@ export const api = {
 		signal?: AbortSignal,
 	) =>
 		request<AiChatReply>("/ai/chat", { method: "POST", body: JSON.stringify(body), signal }),
+	/* Streaming chat (SSE): progress events fire as the agent loop
+	   actually works (stage, provider_reply with token usage,
+	   tool_start/tool_done, pending), then a final done event
+	   carrying the same payload as aiChat. */
+	aiChatStream: async (
+		body: { conversation_id?: number; provider_id?: number; message: string },
+		onProgress: (event: AiProgressEvent) => void,
+		signal?: AbortSignal,
+	): Promise<AiChatReply> => {
+		const headers: Record<string, string> = { "Content-Type": "application/json" };
+		const token = getToken();
+		if (token) headers.Authorization = `Bearer ${token}`;
+		const timeoutSignal = AbortSignal.timeout(600_000);
+		const res = await fetch(`${PPM_BASE}/api/ai/chat/stream`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+			signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
+		});
+		if (!res.ok || !res.body) {
+			const text = await res.text().catch(() => "");
+			let message = `HTTP ${res.status}`;
+			try {
+				message = (JSON.parse(text) as { error?: string }).error ?? message;
+			} catch {
+				/* keep status */
+			}
+			throw new ApiError(res.status, message);
+		}
+		const reader = res.body.getReader();
+		const decoder = new TextDecoder();
+		let buffer = "";
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true });
+			let sep = buffer.indexOf("\n\n");
+			while (sep >= 0) {
+				const frame = buffer.slice(0, sep);
+				buffer = buffer.slice(sep + 2);
+				sep = buffer.indexOf("\n\n");
+				const data = frame
+					.split("\n")
+					.filter((line) => line.startsWith("data:"))
+					.map((line) => line.slice(5).trim())
+					.join("\n");
+				if (!data) continue;
+				const event = JSON.parse(data) as AiProgressEvent & Partial<AiChatReply> & { error?: string };
+				if (event.type === "done") return event as AiChatReply;
+				if (event.type === "error") throw new ApiError(0, event.error ?? "chat failed");
+				onProgress(event);
+			}
+		}
+		throw new ApiError(0, "stream ended without a reply");
+	},
 	aiChatConfirm: (
 		body: { conversation_id: number; action_id: string; approve: boolean },
 		signal?: AbortSignal,
@@ -864,6 +919,21 @@ export interface AiPendingAction {
 	tool: string;
 	summary: string;
 	args: unknown;
+}
+
+/** One real work-progress event from the agent loop (SSE). */
+export interface AiProgressEvent {
+	type: "stage" | "provider_reply" | "tool_start" | "tool_done" | "pending" | "done" | "error";
+	stage?: string;
+	round?: number;
+	max_rounds?: number;
+	provider?: string;
+	model?: string;
+	tokens?: number | null;
+	tool_calls?: string[];
+	tool?: string;
+	elapsed_ms?: number;
+	count?: number;
 }
 
 export interface AiChatReply {

@@ -2589,6 +2589,7 @@ dependencies = [
  "data-encoding",
  "env_logger",
  "flate2",
+ "futures-core",
  "hmac 0.12.1",
  "http",
  "http-body",

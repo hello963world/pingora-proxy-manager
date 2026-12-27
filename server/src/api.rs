@@ -6028,7 +6028,7 @@ fn origin_allowed(req: &Request) -> bool {
 /// a sized budget; everything else is 30s.
 fn request_timeout(path: &str) -> Duration {
     match path {
-        "/api/ai/chat" | "/api/ai/chat/confirm" => Duration::from_secs(600),
+        "/api/ai/chat" | "/api/ai/chat/stream" | "/api/ai/chat/confirm" => Duration::from_secs(600),
         "/api/perf/test" => Duration::from_secs(45),
         "/api/geoip/update" | "/api/bot/update" => Duration::from_secs(120),
         _ if path.starts_with("/api/cloudflare/") => Duration::from_secs(60),
@@ -6295,6 +6295,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(crate::ai::conversation_get_h).delete(crate::ai::conversation_delete_h),
         )
         .route("/api/ai/chat", post(crate::ai::chat_h))
+        .route("/api/ai/chat/stream", post(crate::ai::chat_stream_h))
         .route("/api/ai/chat/confirm", post(crate::ai::chat_confirm_h))
         .route("/api/settings", get(settings_get_h).put(settings_put_h))
         .route(

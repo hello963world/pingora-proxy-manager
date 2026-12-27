@@ -31,6 +31,7 @@ mod geoip;
 mod metrics;
 mod httpcache;
 mod model;
+mod netdiag;
 mod outbound;
 mod panel;
 mod perf;

@@ -80,7 +80,7 @@ Cloudflare control and an AI assistant — in one self-hosted panel:
 | **Cloudflare** | DNS record management, zone settings (SSL mode, TLS, cache, speed), cache purge and cache settings, Origin CA — without opening the Cloudflare dashboard |
 | **DDoS & bot protection** | Per-IP and per-host rate limiting with burst allowance, connection caps, automatic bans and sound alerts, IP whitelist; optional datacenter-IP bot challenge (proof-of-work plus puzzle) with verified Google/Bing/Cloudflare bot allowlist |
 | **Checklists** | 10 guided checklists — security, performance, SSL, DNS health, availability, Cloudflare, new-domain onboarding, panel hygiene, backup, incident response — 66 items evaluated against live state, with one-click fixes |
-| **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; 63 tools that read live panel state and propose changes that apply only after you confirm in chat; navigates the panel on request, archives every conversation, prompt-injection defenses fence tool data as untrusted |
+| **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; 66 tools that read live panel state and propose changes that apply only after you confirm in chat; navigates the panel on request, archives every conversation, prompt-injection defenses fence tool data as untrusted |
 | **Operations** | Dashboard with live resource gauges and traffic chart; monitoring (host/container CPU, memory, disk, network) with 1-minute to 1-week ranges; request-log monitor with filters and retention; admin-gated Prometheus metrics at `GET /api/metrics`; performance test page (latency percentiles, TTFB, history); audit log; notifications with sound |
 | **Security** | 30 live security checks with remediation; access lists (IP allow/deny + Basic Auth); TOTP two-factor authentication with recovery codes and OTP step-up for sensitive operations; AES-256-GCM encryption at rest with per-message HMAC integrity; CSP and security headers; SSRF guard on upstreams; optional secret panel path with decoy redirect; role-based users |
 | **Interfaces** | Web panel (English/Persian, light/dark), `ppm` CLI, MCP server with 94 tools, REST API |
@@ -352,7 +352,13 @@ anchor upstream server verification for the host (the usual
 private-PKI shape; a leaf-only PEM keeps the system roots), and
 for IP-literal upstreams the name check is skipped while chain
 verification stays on (BoringSSL matches SNI as a DNS name, so an
-IP SAN could never pass). **Downstream
+IP SAN could never pass). The assistant gained
+network-diagnostic tools (`net_ping`/`net_dig`/`net_curl`,
+implemented in-process — the image ships no ping/dig/curl
+binaries — with the upstream SSRF guard, timeouts and output
+caps), and its working bar now fills from real agent-loop events
+streamed over SSE (`POST /api/ai/chat/stream`: stage, provider
+token usage, tool executions), not an indeterminate animation. **Downstream
 client-certificate verification** per host
 (`client_cert_verify_enabled` + `client_cert_ca_id`): connections
 whose SNI matches the host must present a certificate chaining to
@@ -483,7 +489,7 @@ Design contract that lives in this repository: [ACME.md](ACME.md)
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 295 tests
+cd server && source build-env.sh && cargo test   # 301 tests
 cd web && npm ci && npm run build                # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios

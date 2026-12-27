@@ -1159,6 +1159,45 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         true,
     );
+    // Network diagnostics (read-only, SSRF-guarded like upstreams).
+    push(
+        "net_ping",
+        "Ping a hostname or IP from this server (ICMP echo): replies, loss and RTT. Private/loopback targets are refused unless allow_private_upstreams is enabled.".into(),
+        obj_schema(
+            json!({
+                "host": { "type": "string", "description": "Hostname or IP address" },
+                "count": { "type": "integer", "description": "Probes, 1..5 (default 3)" },
+            }),
+            &["host"],
+        ),
+        false,
+    );
+    push(
+        "net_dig",
+        "DNS lookup from this server (dig): records for a name, optionally via a specific DNS server. Private/loopback DNS servers are refused unless allow_private_upstreams is enabled.".into(),
+        obj_schema(
+            json!({
+                "name": { "type": "string", "description": "Domain name to look up" },
+                "type": { "type": "string", "enum": ["A","AAAA","CNAME","MX","TXT","NS","SOA","PTR","SRV","CAA"], "description": "Record type (default A)" },
+                "server": { "type": "string", "description": "Optional DNS server hostname or IP (default: system resolver)" },
+            }),
+            &["name"],
+        ),
+        false,
+    );
+    push(
+        "net_curl",
+        "Fetch an http(s) URL from this server (curl): status, headers and a body preview. GET/HEAD only; private/loopback targets are refused unless allow_private_upstreams is enabled; redirects are re-validated per hop.".into(),
+        obj_schema(
+            json!({
+                "url": { "type": "string", "description": "http:// or https:// URL without embedded credentials" },
+                "method": { "type": "string", "enum": ["GET", "HEAD"], "description": "Default GET" },
+                "follow_redirects": { "type": "boolean", "description": "Follow up to 3 redirects (default false)" },
+            }),
+            &["url"],
+        ),
+        false,
+    );
     // Checklists (Wave K): evaluate first, propose fixes, apply only
     // after the user confirms the pending action.
     let checklist_categories: Vec<&str> =
@@ -2301,6 +2340,39 @@ async fn execute_tool(
                     .to_string()
             });
         }
+        "net_ping" | "net_dig" | "net_curl" => {
+            let allow_private = allow_private_upstreams(st);
+            let result = match tool {
+                "net_ping" => {
+                    crate::netdiag::ping(
+                        arg_str(args, "host")?,
+                        args["count"].as_u64().unwrap_or(3),
+                        allow_private,
+                    )
+                    .await
+                }
+                "net_dig" => {
+                    crate::netdiag::dig(
+                        arg_str(args, "name")?,
+                        args["type"].as_str().unwrap_or("A"),
+                        args["server"].as_str(),
+                        allow_private,
+                    )
+                    .await
+                }
+                _ => {
+                    crate::netdiag::curl(
+                        arg_str(args, "url")?,
+                        args["method"].as_str().unwrap_or("GET"),
+                        args["follow_redirects"].as_bool().unwrap_or(false),
+                        allow_private,
+                    )
+                    .await
+                }
+            };
+            st.store.audit(auth_id, tool, "ai", 0);
+            return result;
+        }
         "settings_get" => return settings_public(st),
         "settings_set" => return settings_set(st, auth_id, args),
         "panel_domain_get" => return Ok(crate::panel::panel_domain_status(&st.store)),
@@ -2482,6 +2554,20 @@ enum ChatMsg {
 struct ProviderReply {
     text: String,
     tool_calls: Vec<ToolCall>,
+    /// Total tokens reported by the provider for this call, when
+    /// the response carries usage (feeds the working-progress bar).
+    tokens: Option<u64>,
+}
+
+/// Real work-progress events for the assistant working bar,
+/// streamed to the panel as SSE by `chat_stream_h`: stages, tool
+/// executions and provider token usage as they actually happen.
+pub type ProgressTx = tokio::sync::mpsc::UnboundedSender<Value>;
+
+fn emit_progress(progress: Option<&ProgressTx>, event: Value) {
+    if let Some(tx) = progress {
+        let _ = tx.send(event);
+    }
 }
 
 const SYSTEM_PROMPT: &str = "\
@@ -2491,9 +2577,10 @@ management panel. You help the administrator operate THIS panel only.
 Scope: this panel and everything in it — proxy hosts, redirection hosts, \
 404 hosts, streams, certificates and ACME, access lists, users and roles, \
 panel settings, the panel domain, monitoring and system resources, request \
-logs and audit, security checks, and the connected Cloudflare account \
-(zones, DNS, zone settings, cache). Questions about how to use these \
-features are in scope.
+logs and audit, security checks, the connected Cloudflare account \
+(zones, DNS, zone settings, cache), and network diagnostics from this \
+server (net_ping, net_dig, net_curl tools). Questions about how to use \
+these features are in scope.
 
 Anything outside that scope (general knowledge, coding help unrelated to \
 this panel, news, math, other products, personal topics, ...) must be \
@@ -2696,6 +2783,7 @@ async fn call_openai_compatible(
     let mut reply = ProviderReply {
         text: msg["content"].as_str().unwrap_or("").to_string(),
         tool_calls: Vec::new(),
+        tokens: body["usage"]["total_tokens"].as_u64(),
     };
     if let Some(calls) = msg["tool_calls"].as_array() {
         for (i, c) in calls.iter().enumerate() {
@@ -2800,7 +2888,18 @@ async fn call_anthropic(
     if !status.is_success() {
         return Err(provider_error_text(status, &body));
     }
-    let mut reply = ProviderReply::default();
+    let mut reply = ProviderReply {
+        tokens: match (
+            body["usage"]["input_tokens"].as_u64(),
+            body["usage"]["output_tokens"].as_u64(),
+        ) {
+            (Some(i), Some(o)) => Some(i + o),
+            (Some(i), None) => Some(i),
+            (None, Some(o)) => Some(o),
+            (None, None) => None,
+        },
+        ..ProviderReply::default()
+    };
     if let Some(blocks) = body["content"].as_array() {
         for b in blocks {
             match b["type"].as_str() {
@@ -2926,9 +3025,21 @@ async fn run_loop(
     auth_id: i64,
     conversation_id: i64,
     provider: &AiProviderRow,
+    progress: Option<&ProgressTx>,
 ) -> Result<LoopOutcome, (StatusCode, Json<Value>)> {
     let mut navigate_to: Option<&'static str> = None;
-    for _round in 0..MAX_TOOL_ROUNDS {
+    for round in 0..MAX_TOOL_ROUNDS {
+        emit_progress(
+            progress,
+            json!({
+                "type": "stage",
+                "stage": "thinking",
+                "round": round + 1,
+                "max_rounds": MAX_TOOL_ROUNDS,
+                "provider": provider.name,
+                "model": provider.model,
+            }),
+        );
         let messages = st
             .store
             .ai_messages_list(conversation_id)
@@ -2954,6 +3065,16 @@ async fn run_loop(
                 });
             }
         };
+        emit_progress(
+            progress,
+            json!({
+                "type": "provider_reply",
+                "round": round + 1,
+                "max_rounds": MAX_TOOL_ROUNDS,
+                "tokens": reply.tokens,
+                "tool_calls": reply.tool_calls.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+            }),
+        );
         if reply.tool_calls.is_empty() {
             st.store
                 .ai_message_insert(conversation_id, "assistant", &reply.text, None)
@@ -3001,6 +3122,11 @@ async fn run_loop(
             if tool_is_write(&call.name) {
                 continue;
             }
+            emit_progress(
+                progress,
+                json!({ "type": "tool_start", "tool": call.name, "round": round + 1 }),
+            );
+            let tool_started = std::time::Instant::now();
             let content = match execute_tool(st, auth_id, &call.name, &call.args).await {
                 Ok(v) => {
                     if call.name == "navigate" {
@@ -3012,12 +3138,25 @@ async fn run_loop(
                 }
                 Err(e) => json!({ "error": e }).to_string(),
             };
+            emit_progress(
+                progress,
+                json!({
+                    "type": "tool_done",
+                    "tool": call.name,
+                    "round": round + 1,
+                    "elapsed_ms": tool_started.elapsed().as_millis() as u64,
+                }),
+            );
             let meta = json!({ "tool_call_id": call.id, "tool": call.name });
             st.store
                 .ai_message_insert(conversation_id, "tool", &content, Some(&meta))
                 .map_err(|e| bad(&e))?;
         }
         if !pending_wire.is_empty() {
+            emit_progress(
+                progress,
+                json!({ "type": "pending", "count": pending_wire.len(), "round": round + 1 }),
+            );
             let text = if reply.text.trim().is_empty() {
                 let lines: Vec<String> = pending_wire
                     .iter()
@@ -3181,12 +3320,11 @@ fn chat_response(conv: &AiConversationRow, outcome: LoopOutcome) -> Value {
     response
 }
 
-pub async fn chat_h(
-    State(st): State<Arc<AppState>>,
-    auth: AuthUser,
-    Json(body): Json<Value>,
-) -> ApiResult {
-    require_admin(&auth)?;
+fn prepare_chat(
+    st: &AppState,
+    auth: &AuthUser,
+    body: &Value,
+) -> Result<(AiConversationRow, AiProviderRow), (StatusCode, Json<Value>)> {
     let message = body["message"].as_str().unwrap_or("").trim().to_string();
     if message.is_empty() {
         return Err(bad("message is required"));
@@ -3245,13 +3383,79 @@ pub async fn chat_h(
     st.store
         .ai_conversation_touch(conv.id, Some(provider.id), &provider.name, &provider.model)
         .map_err(|e| bad(&e))?;
-    let outcome = run_loop(&st, auth.id, conv.id, &provider).await?;
+    Ok((conv, provider))
+}
+
+pub async fn chat_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    require_admin(&auth)?;
+    let (conv, provider) = prepare_chat(&st, &auth, &body)?;
+    let outcome = run_loop(&st, auth.id, conv.id, &provider, None).await?;
     let conv = st
         .store
         .ai_conversation_get(conv.id)
         .map_err(|e| bad(&e))?
         .ok_or_else(not_found)?;
     Ok(Json(chat_response(&conv, outcome)))
+}
+
+/// Streaming chat: same turn as `chat_h`, but progress events
+/// (stage / provider_reply with token usage / tool_start /
+/// tool_done / pending) are pushed as SSE while the loop runs, so
+/// the panel working bar fills from real work. The final event is
+/// `{"type":"done", ...chat_response}` or `{"type":"error",...}`.
+pub async fn chat_stream_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    let (conv, provider) = prepare_chat(&st, &auth, &body)?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let auth_id = auth.id;
+    tokio::spawn(async move {
+        let result = run_loop(&st, auth_id, conv.id, &provider, Some(&tx)).await;
+        let event = match result {
+            Ok(outcome) => match st.store.ai_conversation_get(conv.id) {
+                Ok(Some(conv)) => {
+                    let mut done = chat_response(&conv, outcome);
+                    done["type"] = json!("done");
+                    done
+                }
+                _ => json!({ "type": "error", "error": "conversation vanished" }),
+            },
+            Err((_, body)) => json!({
+                "type": "error",
+                "error": body["error"].as_str().unwrap_or("chat failed"),
+            }),
+        };
+        let _ = tx.send(event);
+    });
+    struct SseStream(tokio::sync::mpsc::UnboundedReceiver<Value>);
+    impl futures_core::Stream for SseStream {
+        type Item = Result<axum::body::Bytes, std::io::Error>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            match self.0.poll_recv(cx) {
+                std::task::Poll::Ready(Some(event)) => std::task::Poll::Ready(Some(Ok(
+                    axum::body::Bytes::from(format!("data: {event}\n\n")),
+                ))),
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        }
+    }
+    Ok(axum::response::Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+        .header(axum::http::header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(axum::body::Body::from_stream(SseStream(rx)))
+        .unwrap())
 }
 
 pub async fn chat_confirm_h(
@@ -3403,7 +3607,7 @@ pub async fn chat_confirm_h(
     st.store
         .ai_conversation_touch(conv.id, Some(provider.id), &provider.name, &provider.model)
         .map_err(|e| bad(&e))?;
-    let outcome = run_loop(&st, auth.id, conv.id, &provider).await?;
+    let outcome = run_loop(&st, auth.id, conv.id, &provider, None).await?;
     let conv = st
         .store
         .ai_conversation_get(conv.id)
@@ -3957,7 +4161,11 @@ mod tests {
         let names: Vec<&str> = tools().iter().map(|t| t.name).collect();
         assert!(names.contains(&"create_certificate"), "{names:?}");
         assert!(names.contains(&"update_certificate"), "{names:?}");
-        assert_eq!(names.len(), 63, "{names:?}");
+        assert_eq!(names.len(), 66, "{names:?}");
+        for net in ["net_ping", "net_dig", "net_curl"] {
+            assert!(names.contains(&net), "{names:?}");
+            assert!(!tool_is_write(net), "{net} must be a read tool");
+        }
         assert!(tool_is_write("create_certificate"));
         assert!(tool_is_write("update_certificate"));
         // Summary never carries PEM material.
