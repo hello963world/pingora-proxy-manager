@@ -74,6 +74,7 @@ fn listen_port(addr: &str, default: u16) -> u16 {
 }
 
 fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     env_logger::init();
     metrics::init();
     let data_dir = PathBuf::from(env_or("PPM_DATA_DIR", "/data"));

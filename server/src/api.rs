@@ -4039,7 +4039,7 @@ async fn settings_put_h(
             }
         }
         // Internal companion keys are preserved untouched.
-        for k in ["cf_api_token_hmac", "__encryption_key_check"] {
+        for k in ["cf_api_token_hmac", "__encryption_key_check", crate::notifications::STATE_KEY] {
             if let Some(v) = existing_doc.get(k) {
                 merged_obj.insert(k.to_string(), v.clone());
             }
@@ -4064,6 +4064,10 @@ async fn settings_put_h(
         obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
         obj.remove("cf_api_token_hmac");
         obj.remove("__encryption_key_check");
+        let sentry_set = obj.get("sentry_dsn").and_then(|v| v.as_str()).map(|v| !v.trim().is_empty()).unwrap_or(false);
+        obj.remove("sentry_dsn");
+        obj.insert("sentry_configured".into(), json!(sentry_set));
+        obj.remove(crate::notifications::STATE_KEY);
     }
     Ok(Json(merged))
 }

@@ -4469,7 +4469,7 @@ mod tests {
         let names: Vec<&str> = tools().iter().map(|t| t.name).collect();
         assert!(names.contains(&"create_certificate"), "{names:?}");
         assert!(names.contains(&"update_certificate"), "{names:?}");
-        assert_eq!(names.len(), 66, "{names:?}");
+        assert_eq!(names.len(), 93, "{names:?}");
         for net in ["net_ping", "net_dig", "net_curl"] {
             assert!(names.contains(&net), "{names:?}");
             assert!(!tool_is_write(net), "{net} must be a read tool");

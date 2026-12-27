@@ -84,7 +84,7 @@ const UDP_BUF: usize = 65_535;
 
 /// The parts of a stream that decide its listener. Two specs that differ
 /// in any field cannot share a running listener — the stream restarts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StreamSpec {
     pub incoming_port: u16,
     /// "tcp" | "udp" (normalized lowercase).
@@ -144,13 +144,13 @@ fn tls_acceptor(cert_id: i64) -> Option<tokio_rustls::TlsAcceptor> {
     if certs.is_empty() { return None; }
     let key_der=["PRIVATE KEY","RSA PRIVATE KEY","EC PRIVATE KEY"].iter().find_map(|label| pem_blocks(&key,label).into_iter().next())?;
     let private=rustls::pki_types::PrivateKeyDer::try_from(key_der).ok()?;
-    let config=rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(certs,private).ok()?;
+    let config=rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().ok()?.with_no_client_auth().with_single_cert(certs,private).ok()?;
     Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 fn tls_connector() -> tokio_rustls::TlsConnector {
     let mut roots=rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config=rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let config=rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().expect("tls versions").with_root_certificates(roots).with_no_client_auth();
     tokio_rustls::TlsConnector::from(Arc::new(config))
 }
 
@@ -1262,6 +1262,7 @@ mod tests {
             protocol: "tcp".to_string(),
             forward_host: "127.0.0.1".to_string(),
             forward_port: 9000,
+            ..Default::default()
         }
     }
 
@@ -1422,6 +1423,7 @@ mod tests {
             protocol: "tcp".to_string(),
             forward_host: "127.0.0.1".to_string(),
             forward_port: echo_port,
+            ..Default::default()
         };
         let running = start_listener(98, spec, allow_private.clone())
             .await
@@ -1493,6 +1495,7 @@ mod tests {
             protocol: "tcp".to_string(),
             forward_host: "127.0.0.1".to_string(),
             forward_port: echo_port,
+            ..Default::default()
         };
         let running = start_listener(99, spec, Arc::new(AtomicBool::new(true)))
             .await
@@ -1566,6 +1569,7 @@ mod tests {
             protocol: "udp".to_string(),
             forward_host: "127.0.0.1".to_string(),
             forward_port: echo_port,
+            ..Default::default()
         };
         let running = start_listener(97, spec, Arc::new(AtomicBool::new(true)))
             .await

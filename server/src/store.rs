@@ -411,7 +411,10 @@ CREATE TABLE IF NOT EXISTS request_logs (
     response_bytes INTEGER NOT NULL DEFAULT 0,
     client_ip TEXT NOT NULL DEFAULT '',
     upstream TEXT NOT NULL DEFAULT '',
-    user_agent TEXT NOT NULL DEFAULT ''
+    user_agent TEXT NOT NULL DEFAULT '',
+    request_id TEXT NOT NULL DEFAULT '',
+    upstream_ms INTEGER NOT NULL DEFAULT 0,
+    timing TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs (created_at);
 CREATE TABLE IF NOT EXISTS system_samples (

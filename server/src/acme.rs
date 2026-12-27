@@ -1895,6 +1895,7 @@ mod tests {
     /// client's connector is https-only, so the mock terminates TLS
     /// itself. Returns (base URL, root PEM path for the client config).
     async fn start_mock_ca(mode: MockMode, dir: &Path) -> (String, PathBuf) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         use rustls::pki_types::pem::PemObject;
         let (cert_path, key_path, root_path) = gen_mock_ca_cert(dir);
         let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
