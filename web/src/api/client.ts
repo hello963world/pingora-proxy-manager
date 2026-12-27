@@ -590,6 +590,15 @@ export const api = {
 	perfTest: (body: PerfTestInput) =>
 		request<PerfTestResult>("/perf/test", { method: "POST", body: JSON.stringify(body) }),
 	perfRuns: (limit = 20) => request<PerfRun[]>(`/perf/runs?limit=${limit}`),
+	cacheStats: () => request<CacheStats>("/cache/stats"),
+	cachePurgeAll: () => request<CachePurgeResult>("/cache/purge", { method: "POST" }),
+	cachePurgeHost: (hostId: number) =>
+		request<CachePurgeResult>(`/proxy-hosts/${hostId}/cache/purge`, { method: "POST" }),
+	cachePurgeUrl: (hostId: number, url: string) =>
+		request<CachePurgeResult>("/cache/purge-url", {
+			method: "POST",
+			body: JSON.stringify({ host_id: hostId, url }),
+		}),
 	getPanelDomain: () => request<import("./types").PanelDomain>("/panel-domain"),
 	setPanelDomain: (domain: string) =>
 		request<import("./types").PanelDomain>("/panel-domain", {
@@ -960,4 +969,44 @@ export interface PerfRun {
 	avg_ms: number;
 	p95_ms: number;
 	created_at: number | string;
+}
+
+/* ---------- HTTP response cache ---------- */
+
+/** Per-host cache state inside GET /api/cache/stats. `enabled` and
+    `ttl_secs` mirror the host's http_cache_enabled /
+    http_cache_ttl_secs fields; `entries` is this host's share of the
+    shared cache. */
+export interface CacheHostStats {
+	host_id: number;
+	domains: string[];
+	enabled: boolean;
+	ttl_secs: number;
+	entries: number;
+}
+
+/** GET /api/cache/stats: live counters of the shared in-memory HTTP
+    response cache. `hit_ratio` is 0..1; `backend` / `storage` /
+    `eviction` are the engine's own identifiers, shown verbatim. */
+export interface CacheStats {
+	entries: number;
+	bytes: number;
+	max_bytes: number;
+	hits: number;
+	misses: number;
+	stores: number;
+	evictions: number;
+	hit_ratio: number;
+	backend: string;
+	storage: string;
+	eviction: string;
+	max_entry_bytes: number;
+	hosts: CacheHostStats[];
+}
+
+/** Purge answers: how many entries were removed (`host_id` echoes
+    the target on the per-host endpoint). */
+export interface CachePurgeResult {
+	purged: number;
+	host_id?: number;
 }

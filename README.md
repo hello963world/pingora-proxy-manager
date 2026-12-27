@@ -167,7 +167,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(Prebuilt tarballs are the 0.1.2 release.)
+(Prebuilt tarballs are the 0.1.3 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -176,7 +176,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.1.2 .
+docker build -t pingora-proxy-manager:0.1.3 .
 docker compose up -d
 ```
 
@@ -199,12 +199,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.1.2 .
+docker build -t pingora-proxy-manager:0.1.3 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.1.2
+  pingora-proxy-manager:0.1.3
 ```
 
 ## CLI and MCP
@@ -270,18 +270,25 @@ only for filenames that really carry a content hash, `no-cache` for
 HTML, and never under `/api/` or on Cookie/Authorization/Set-Cookie
 responses. An upstream `Cache-Control` is never overridden.
 
-`http_cache_enabled` (default **off**, opt-in) adds an in-memory
-HTTP response cache: only public GET/HEAD responses are stored
-(never Authorization/Cookie/Range/conditional requests, never
+`http_cache_enabled` (default **off**, opt-in) enables Pingora's
+**native HTTP cache** (`pingora-cache` 0.9: the `HttpCache` state
+machine, `MemCache` storage, the official `simple_lru` eviction
+manager and `CacheLock` stampede protection — no hand-rolled
+store). Only public GET/HEAD responses are stored (never
+Authorization/Cookie/Range/conditional requests, never
 Set-Cookie/`private`/`no-store`/`no-cache` responses or
 non-Accept-Encoding `Vary`). Freshness is upstream
 `s-maxage`/`max-age` capped by `http_cache_ttl_secs` (default
 300); static assets without explicit headers use that TTL.
-Bodies are stored identity and compressed per hit. Responses
-carry `X-PPM-Cache: HIT|MISS|BYPASS` (and `Age` on hits).
-Global cap `PPM_HTTP_CACHE_MAX_MB` (default 256, 0 disables),
-8 MiB per entry, LRU eviction. Admin API: `GET /api/cache/stats`,
-`POST /api/cache/purge`, `POST /api/proxy-hosts/{id}/cache/purge`.
+`stale-while-revalidate`/`stale-if-error` are honored by Pingora's
+`CacheMeta`. Bodies are stored identity and compressed per hit.
+Responses carry `X-PPM-Cache: HIT|MISS|BYPASS|STALE` (and `Age`
+on hits). Global cap `PPM_HTTP_CACHE_MAX_MB` (default 256,
+0 disables), 8 MiB per entry, LRU eviction. The panel has an
+independent **Cache** page (live stats, per-host opt-in/TTL,
+purge all/per-host/per-URL). Admin API: `GET /api/cache/stats`,
+`POST /api/cache/purge`, `POST /api/cache/purge-url`,
+`POST /api/proxy-hosts/{id}/cache/purge`.
 
 Two opt-in per-host switches default off:
 
@@ -360,7 +367,7 @@ Upgrading is rebuilding the image and recreating the container with the
 same volume; the database migrates itself on boot.
 
 Upgrade notes for the 2026-12-26 root-audit build (`cba6329`, still
-tagged `0.1.2`):
+tagged `0.1.3`):
 
 - Existing bot-challenge pass cookies are invalidated once; visitors
   solve one fresh challenge.
@@ -390,7 +397,7 @@ Design contract that lives in this repository: [ACME.md](ACME.md)
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 272 tests
+cd server && source build-env.sh && cargo test   # 279 tests
 cd web && npm ci && npm run build                # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios

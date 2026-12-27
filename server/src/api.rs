@@ -6140,6 +6140,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/cache/stats", get(crate::perf::http_cache_stats_h))
         .route("/api/cache/purge", post(crate::perf::http_cache_purge_h))
         .route(
+            "/api/cache/purge-url",
+            post(crate::perf::http_cache_purge_url_h),
+        )
+        .route(
             "/api/proxy-hosts/{id}/cache/purge",
             post(crate::perf::http_cache_purge_host_h),
         )

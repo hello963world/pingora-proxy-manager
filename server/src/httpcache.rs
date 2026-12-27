@@ -1,4 +1,11 @@
-//! In-memory HTTP response cache (data plane).
+//! HTTP response cache on Pingora's native cache stack
+//! (`pingora-cache` 0.9: `HttpCache` state machine + `MemCache`
+//! storage + official `simple_lru` eviction manager + `CacheLock`
+//! stampede protection). The proxy hooks live in proxy.rs
+//! (`request_cache_filter` / `cache_key_callback` /
+//! `response_cache_filter` / `cache_hit_filter`); this module owns
+//! the shared backend singletons, the key registry used for
+//! purge/stats, and the cacheability policy.
 //!
 //! Opt-in per proxy host (`http_cache_enabled`, default off).
 //! Only public GET/HEAD responses are stored: requests carrying
@@ -6,180 +13,214 @@
 //! responses with Set-Cookie, `private`/`no-store`/`no-cache`,
 //! a non-Accept-Encoding `Vary`, or a non-identity
 //! Content-Encoding are never stored. Bodies are stored identity
-//! (uncompressed); compression is applied per-hit by proxy.rs.
+//! (uncompressed); compression is applied per-hit by proxy.rs
+//! through the normal `response_filter` path.
 //!
 //! Bounds: global byte cap from `PPM_HTTP_CACHE_MAX_MB`
-//! (default 256, 0 disables storage), per-entry cap 8 MiB,
-//! LRU eviction. TTL: upstream `s-maxage`/`max-age` capped by
-//! the host TTL; without explicit freshness only static-asset
-//! paths are stored, for the host TTL.
+//! (default 256, 0 disables the cache), per-entry cap 8 MiB
+//! (known Content-Length), official LRU eviction. TTL: upstream
+//! `s-maxage`/`max-age` capped by the host TTL; without explicit
+//! freshness only static-asset paths are stored, for the host
+//! TTL. `stale-while-revalidate` / `stale-if-error` directives
+//! are passed to Pingora's `CacheMeta` (capped at one day).
 
+use pingora_cache::eviction::simple_lru::Manager as LruManager;
+use pingora_cache::eviction::EvictionManager;
+use pingora_cache::key::CompactCacheKey;
+use pingora_cache::lock::CacheLock;
+use pingora_cache::storage::{PurgeOutcome, PurgeTarget, PurgeType, Storage};
+use pingora_cache::trace::Span;
+use pingora_cache::{CacheKey, MemCache};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_MB: u64 = 256;
 
-#[derive(Clone)]
-pub struct CachedResponse {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-    stored_at: Instant,
-    ttl: Duration,
-}
-
-impl CachedResponse {
-    pub fn age_secs(&self) -> u64 {
-        self.stored_at.elapsed().as_secs()
-    }
-    fn fresh(&self) -> bool {
-        self.stored_at.elapsed() < self.ttl
-    }
-    fn size(&self) -> usize {
-        self.body.len()
-            + self
-                .headers
-                .iter()
-                .map(|(k, v)| k.len() + v.len() + 4)
-                .sum::<usize>()
-            + 128
-    }
-}
-
-struct Inner {
-    map: HashMap<String, CachedResponse>,
-    /// LRU order, least-recently-used first.
-    order: Vec<String>,
-    bytes: usize,
-}
-
-pub struct HttpCache {
-    inner: Mutex<Inner>,
-    max_bytes: usize,
-    hits: AtomicU64,
-    misses: AtomicU64,
-    stores: AtomicU64,
-    evictions: AtomicU64,
-}
-
-impl HttpCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            inner: Mutex::new(Inner {
-                map: HashMap::new(),
-                order: Vec::new(),
-                bytes: 0,
-            }),
-            max_bytes,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            stores: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
-        }
-    }
-
-    pub fn get(&self, key: &str) -> Option<CachedResponse> {
-        let mut inner = self.inner.lock().unwrap();
-        let fresh = inner.map.get(key).map(|e| e.fresh());
-        match fresh {
-            Some(true) => {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                if let Some(pos) = inner.order.iter().position(|k| k == key) {
-                    let k = inner.order.remove(pos);
-                    inner.order.push(k);
-                }
-                inner.map.get(key).cloned()
-            }
-            Some(false) => {
-                self.remove_locked(&mut inner, key);
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-            None => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        }
-    }
-
-    pub fn put(&self, key: String, entry: CachedResponse) {
-        if self.max_bytes == 0 || entry.body.len() > MAX_ENTRY_BYTES {
-            return;
-        }
-        let size = entry.size();
-        if size > self.max_bytes {
-            return;
-        }
-        let mut inner = self.inner.lock().unwrap();
-        self.remove_locked(&mut inner, &key);
-        while inner.bytes + size > self.max_bytes {
-            let Some(victim) = inner.order.first().cloned() else {
-                break;
-            };
-            self.remove_locked(&mut inner, &victim);
-            self.evictions.fetch_add(1, Ordering::Relaxed);
-        }
-        inner.bytes += size;
-        inner.order.push(key.clone());
-        inner.map.insert(key, entry);
-        self.stores.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn remove_locked(&self, inner: &mut Inner, key: &str) {
-        if let Some(old) = inner.map.remove(key) {
-            inner.bytes = inner.bytes.saturating_sub(old.size());
-            inner.order.retain(|k| k != key);
-        }
-    }
-
-    /// Purge all entries, or only one host's (key prefix `h<id>:`).
-    pub fn purge(&self, host_id: Option<i64>) -> usize {
-        let mut inner = self.inner.lock().unwrap();
-        let prefix = host_id.map(|id| format!("h{id}:"));
-        let keys: Vec<String> = inner
-            .map
-            .keys()
-            .filter(|k| prefix.as_deref().is_none_or(|p| k.starts_with(p)))
-            .cloned()
-            .collect();
-        let n = keys.len();
-        for k in &keys {
-            self.remove_locked(&mut inner, k);
-        }
-        n
-    }
-
-    pub fn stats(&self) -> serde_json::Value {
-        let inner = self.inner.lock().unwrap();
-        serde_json::json!({
-            "entries": inner.map.len(),
-            "bytes": inner.bytes,
-            "max_bytes": self.max_bytes,
-            "hits": self.hits.load(Ordering::Relaxed),
-            "misses": self.misses.load(Ordering::Relaxed),
-            "stores": self.stores.load(Ordering::Relaxed),
-            "evictions": self.evictions.load(Ordering::Relaxed),
-        })
-    }
-}
-
-pub fn global() -> &'static HttpCache {
-    static CACHE: OnceLock<HttpCache> = OnceLock::new();
-    CACHE.get_or_init(|| {
+pub fn max_bytes() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
         let mb = std::env::var("PPM_HTTP_CACHE_MAX_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_MAX_MB)
             .min(8192);
-        HttpCache::new((mb as usize) * 1024 * 1024)
+        (mb as usize) * 1024 * 1024
+    })
+}
+
+pub fn enabled() -> bool {
+    max_bytes() > 0
+}
+
+fn storage() -> &'static MemCache {
+    static STORAGE: OnceLock<MemCache> = OnceLock::new();
+    STORAGE.get_or_init(MemCache::new)
+}
+
+fn eviction() -> &'static LruManager {
+    static EVICTION: OnceLock<LruManager> = OnceLock::new();
+    EVICTION.get_or_init(|| LruManager::new(max_bytes()))
+}
+
+fn cache_lock() -> &'static CacheLock {
+    static LOCK: OnceLock<Box<CacheLock>> = OnceLock::new();
+    LOCK.get_or_init(|| CacheLock::new_boxed(Duration::from_secs(10)))
+}
+
+/// Enable Pingora's native cache on this session. Called from
+/// `request_cache_filter` only for opt-in, eligible requests.
+pub fn enable_session(session: &mut pingora::proxy::Session) {
+    session.cache.enable(
+        storage(),
+        Some(eviction()),
+        None,
+        Some(cache_lock()),
+        None,
+    );
+}
+
+#[derive(Default)]
+struct Counters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    stores: AtomicU64,
+    bypasses: AtomicU64,
+}
+
+fn counters() -> &'static Counters {
+    static C: OnceLock<Counters> = OnceLock::new();
+    C.get_or_init(Counters::default)
+}
+
+pub fn note_hit() {
+    counters().hits.fetch_add(1, Ordering::Relaxed);
+}
+pub fn note_miss() {
+    counters().misses.fetch_add(1, Ordering::Relaxed);
+}
+pub fn note_store() {
+    counters().stores.fetch_add(1, Ordering::Relaxed);
+}
+pub fn note_bypass() {
+    counters().bypasses.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Registry of admitted keys (key string -> (host id, compact
+/// key)) so the panel can purge all / per-host / per-URL and
+/// report per-host entry counts. The response bodies and meta
+/// live in Pingora's storage, never here.
+fn registry() -> &'static Mutex<HashMap<String, (i64, CompactCacheKey)>> {
+    static REG: OnceLock<Mutex<HashMap<String, (i64, CompactCacheKey)>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn register(key: &str, host_id: i64) {
+    let compact = CacheKey::new(key.to_string(), host_id.to_string()).to_compact();
+    registry()
+        .lock()
+        .unwrap()
+        .insert(key.to_string(), (host_id, compact));
+}
+
+pub fn host_entries(host_id: i64) -> usize {
+    registry()
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|(id, _)| *id == host_id)
+        .count()
+}
+
+/// Purge registered entries: all, one host's, or one exact key.
+/// Returns how many entries storage actually removed.
+pub async fn purge(host_id: Option<i64>, exact_key: Option<&str>) -> usize {
+    let targets: Vec<(String, CompactCacheKey)> = {
+        let mut reg = registry().lock().unwrap();
+        let keys: Vec<String> = reg
+            .iter()
+            .filter(|(k, (id, _))| match (host_id, exact_key) {
+                (_, Some(exact)) => k.as_str() == exact,
+                (Some(id_filter), None) => *id == id_filter,
+                (None, None) => true,
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| reg.remove(&k).map(|(_, compact)| (k, compact)))
+            .collect()
+    };
+    let mut removed = 0;
+    for (_, compact) in &targets {
+        let outcome = storage()
+            .purge(
+                PurgeTarget::Active(compact),
+                PurgeType::Invalidation,
+                &Span::inactive().handle(),
+            )
+            .await;
+        if matches!(outcome, Ok(PurgeOutcome::Purged(_))) {
+            removed += 1;
+        }
+        eviction().remove(pingora_cache::CacheEntryKeyRef::from_entry_id(compact, None));
+    }
+    removed
+}
+
+pub fn stats() -> serde_json::Value {
+    let c = counters();
+    let hits = c.hits.load(Ordering::Relaxed);
+    let misses = c.misses.load(Ordering::Relaxed);
+    let lookups = hits + misses;
+    serde_json::json!({
+        "backend": "pingora-cache",
+        "storage": "MemCache",
+        "eviction": "simple_lru",
+        "enabled": enabled(),
+        "entries": eviction().total_items(),
+        "bytes": eviction().total_size(),
+        "max_bytes": max_bytes(),
+        "max_entry_bytes": MAX_ENTRY_BYTES,
+        "hits": hits,
+        "misses": misses,
+        "stores": c.stores.load(Ordering::Relaxed),
+        "bypasses": c.bypasses.load(Ordering::Relaxed),
+        "evictions": eviction().evicted_items(),
+        "evicted_bytes": eviction().evicted_size(),
+        "hit_ratio": if lookups > 0 { hits as f64 / lookups as f64 } else { 0.0 },
+        "registered_keys": registry().lock().unwrap().len(),
     })
 }
 
 pub fn make_key(host_id: i64, domain: &str, path_and_query: &str) -> String {
     format!("h{host_id}:{domain}{path_and_query}")
+}
+
+/// `stale-while-revalidate` / `stale-if-error` seconds from a
+/// Cache-Control value, each capped at one day. Pingora's
+/// CacheMeta serves stale inside these windows natively.
+pub fn stale_windows(cache_control: Option<&str>) -> (u32, u32) {
+    let (mut swr, mut sie) = (0u32, 0u32);
+    if let Some(cc) = cache_control {
+        for part in cc.split(',') {
+            if let Some((name, value)) = part.trim().split_once('=') {
+                let secs = value
+                    .trim()
+                    .trim_matches('"')
+                    .parse::<u64>()
+                    .unwrap_or(0)
+                    .min(86_400) as u32;
+                if name.trim().eq_ignore_ascii_case("stale-while-revalidate") {
+                    swr = secs;
+                } else if name.trim().eq_ignore_ascii_case("stale-if-error") {
+                    sie = secs;
+                }
+            }
+        }
+    }
+    (swr, sie)
 }
 
 /// Request-side eligibility. Any credential/conditional/range
@@ -326,47 +367,6 @@ pub fn response_ttl(
     Some(Duration::from_secs(ttl))
 }
 
-/// Headers safe to replay from cache.
-pub fn storable_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    const KEEP: &[&str] = &[
-        "content-type",
-        "cache-control",
-        "etag",
-        "last-modified",
-        "expires",
-        "content-language",
-        "content-disposition",
-        "vary",
-        "x-content-type-options",
-        "referrer-policy",
-        "content-security-policy",
-        "permissions-policy",
-        "cross-origin-resource-policy",
-        "cross-origin-opener-policy",
-        "cross-origin-embedder-policy",
-    ];
-    headers
-        .iter()
-        .filter(|(k, _)| KEEP.iter().any(|h| k.eq_ignore_ascii_case(h)))
-        .cloned()
-        .collect()
-}
-
-pub fn new_entry(
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    ttl: Duration,
-) -> CachedResponse {
-    CachedResponse {
-        status,
-        headers,
-        body,
-        stored_at: Instant::now(),
-        ttl,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,31 +476,30 @@ mod tests {
     }
 
     #[test]
-    fn lru_eviction_and_purge() {
-        let cache = HttpCache::new(1200);
-        let entry = |n: usize| new_entry(200, vec![], vec![0u8; n], Duration::from_secs(60));
-        cache.put("h1:a".into(), entry(400));
-        cache.put("h1:b".into(), entry(400));
-        assert!(cache.get("h1:a").is_some()); // a now MRU
-        cache.put("h2:c".into(), entry(400)); // evicts b
-        assert!(cache.get("h1:b").is_none());
-        assert!(cache.get("h1:a").is_some());
-        assert_eq!(cache.purge(Some(1)), 1);
-        assert!(cache.get("h2:c").is_some());
-        assert_eq!(cache.purge(None), 1);
-        let s = cache.stats();
-        assert_eq!(s["entries"], 0);
-        assert!(s["hits"].as_u64().unwrap() >= 3);
+    fn stale_window_parsing() {
+        assert_eq!(
+            stale_windows(Some("public, max-age=60, stale-while-revalidate=30, stale-if-error=120")),
+            (30, 120)
+        );
+        assert_eq!(stale_windows(Some("max-age=60")), (0, 0));
+        assert_eq!(stale_windows(None), (0, 0));
+        // Capped at one day.
+        assert_eq!(
+            stale_windows(Some("stale-if-error=99999999")),
+            (0, 86_400)
+        );
     }
 
-    #[test]
-    fn expired_entry_misses() {
-        let cache = HttpCache::new(1 << 20);
-        cache.put(
-            "h1:x".into(),
-            new_entry(200, vec![], vec![1], Duration::from_millis(1)),
-        );
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(cache.get("h1:x").is_none());
+    #[tokio::test]
+    async fn registry_and_purge_without_entries() {
+        register("h4242:example.test/a.css", 4242);
+        assert_eq!(host_entries(4242), 1);
+        // Nothing was admitted to storage, so purge removes 0
+        // from storage but clears the registry entry.
+        assert_eq!(purge(Some(4242), None).await, 0);
+        assert_eq!(host_entries(4242), 0);
+        let s = stats();
+        assert_eq!(s["backend"], "pingora-cache");
+        assert_eq!(s["max_entry_bytes"], MAX_ENTRY_BYTES);
     }
 }

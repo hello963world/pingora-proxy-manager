@@ -502,7 +502,7 @@ pub async fn cache_clear_h(
     crate::cloudflare::clear_zones_cache();
     crate::errpage::clear_proxied_cache();
     crate::proxy::clear_dns_cache();
-    crate::httpcache::global().purge(None);
+    crate::httpcache::purge(None, None).await;
     st.store.audit(auth.id, "cache_clear", "cache", 0);
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
@@ -523,34 +523,112 @@ pub async fn cache_clear_h(
     ))
 }
 
-/// HTTP response cache stats (httpcache.rs). Admin-only.
-pub async fn http_cache_stats_h(auth: AuthUser) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+/// Native Pingora HTTP cache stats + per-host state. Admin-only.
+pub async fn http_cache_stats_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_admin(&auth)?;
-    Ok(Json(crate::httpcache::global().stats()))
+    let mut stats = crate::httpcache::stats();
+    let hosts: Vec<Value> = st
+        .store
+        .list(Kind::ProxyHosts)
+        .map_err(|e| bad(&e))?
+        .iter()
+        .map(|h| {
+            let id = h["id"].as_i64().unwrap_or(0);
+            json!({
+                "host_id": id,
+                "domains": h["domain_names"].clone(),
+                "enabled": h["http_cache_enabled"].as_bool().unwrap_or(false),
+                "ttl_secs": h["http_cache_ttl_secs"].as_u64().unwrap_or(300),
+                "entries": crate::httpcache::host_entries(id),
+            })
+        })
+        .collect();
+    stats["hosts"] = json!(hosts);
+    Ok(Json(stats))
 }
 
-/// Purge the whole HTTP response cache. Admin-only.
+/// Purge the whole native HTTP cache. Admin-only.
 pub async fn http_cache_purge_h(
     State(st): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_admin(&auth)?;
-    let purged = crate::httpcache::global().purge(None);
+    let purged = crate::httpcache::purge(None, None).await;
     st.store.audit(auth.id, "http_cache_purge", "cache", 0);
     Ok(Json(json!({ "purged": purged })))
 }
 
-/// Purge one proxy host's HTTP cache entries. Admin-only.
+/// Purge one proxy host's cache entries. Admin-only.
 pub async fn http_cache_purge_host_h(
     State(st): State<Arc<AppState>>,
     auth: AuthUser,
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_admin(&auth)?;
-    let purged = crate::httpcache::global().purge(Some(id));
+    let purged = crate::httpcache::purge(Some(id), None).await;
     st.store
         .audit(auth.id, "http_cache_purge_host", "proxy_host", id);
     Ok(Json(json!({ "purged": purged, "host_id": id })))
+}
+
+/// Purge one URL (full URL or absolute path) of one host.
+/// Admin-only.
+pub async fn http_cache_purge_url_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    let host_id = body["host_id"].as_i64().ok_or_else(|| bad("host_id required"))?;
+    let url = body["url"].as_str().ok_or_else(|| bad("url required"))?.trim();
+    let host = st
+        .store
+        .get(Kind::ProxyHosts, host_id)
+        .map_err(|e| bad(&e))?
+        .ok_or_else(|| bad("proxy host not found"))?;
+    let domains: Vec<String> = host["domain_names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| d.as_str().map(|s| s.to_ascii_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Accept a full URL or an absolute path. The cache key uses
+    // the request Host exactly as routed (lowercase hostname).
+    let (domain, path) = if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    {
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let domain = authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        (domain, path.to_string())
+    } else if url.starts_with('/') {
+        (
+            domains.first().cloned().unwrap_or_default(),
+            url.to_string(),
+        )
+    } else {
+        return Err(bad("url must be a full URL or absolute path"));
+    };
+    if !domains.iter().any(|d| d == &domain) {
+        return Err(bad("url host is not one of this proxy host's domains"));
+    }
+    let key = crate::httpcache::make_key(host_id, &domain, &path);
+    let purged = crate::httpcache::purge(None, Some(&key)).await;
+    st.store
+        .audit(auth.id, "http_cache_purge_url", "proxy_host", host_id);
+    Ok(Json(json!({ "purged": purged, "host_id": host_id })))
 }
 
 #[cfg(test)]

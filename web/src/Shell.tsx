@@ -1,5 +1,6 @@
 import {
 	IconDashboard,
+	IconDatabase,
 	IconFileText,
 	IconGauge,
 	IconHistory,
@@ -67,6 +68,7 @@ const MonitoringPage = lazy(() => import("./pages/Monitoring").then((m) => ({ de
 const CloudflarePage = lazy(() => import("./pages/Cloudflare").then((m) => ({ default: m.CloudflarePage })));
 const SecurityPage = lazy(() => import("./pages/Security").then((m) => ({ default: m.SecurityPage })));
 const PerformancePage = lazy(() => import("./pages/Performance").then((m) => ({ default: m.PerformancePage })));
+const CachePage = lazy(() => import("./pages/Cache").then((m) => ({ default: m.CachePage })));
 const AssistantPage = lazy(() => import("./pages/Assistant").then((m) => ({ default: m.AssistantPage })));
 const GeodnsPage = lazy(() => import("./pages/Geodns").then((m) => ({ default: m.GeodnsPage })));
 const ChecklistsPage = lazy(() => import("./pages/Checklists").then((m) => ({ default: m.ChecklistsPage })));
@@ -206,6 +208,11 @@ function Shell({
 					icon: <IconGauge size={16} stroke={1.5} className="text-icon" />,
 					label: t("performance"),
 				},
+				{
+					to: "/cache",
+					icon: <IconDatabase size={16} stroke={1.5} className="text-icon" />,
+					label: t("cache"),
+				},
 				{ to: "/settings", icon: <IconSettings size={16} />, label: t("settings") },
 				{
 					to: "/security",
@@ -231,6 +238,7 @@ function Shell({
 		"/audit-log",
 		"/logs",
 		"/performance",
+		"/cache",
 		"/settings",
 		"/security",
 		"/checklists",
@@ -404,6 +412,7 @@ export default function PanelShell() {
 							<Route path="/settings" element={admin(<SettingsPage />)} />
 							<Route path="/security" element={admin(<SecurityPage />)} />
 							<Route path="/performance" element={admin(<PerformancePage />)} />
+							<Route path="/cache" element={admin(<CachePage />)} />
 							<Route path="/cloudflare" element={admin(<CloudflarePage />)} />
 							<Route path="/assistant" element={admin(<AssistantPage />)} />
 							<Route path="/geodns" element={<GeodnsPage />} />
