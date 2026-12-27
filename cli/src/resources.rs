@@ -537,7 +537,7 @@ fn proxy_args() -> Vec<Arg> {
     ));
     args.push(a_append(
         "upstream", "upstream", "HOST:PORT[:WEIGHT]",
-        "Load-balancer upstream (repeatable; replaces single forward target)",
+        "Load-balancer upstream HOST:PORT[:WEIGHT][:drain] (repeatable; replaces single forward target)",
     ));
     args.push(
         Arg::new("lb-algorithm")
@@ -565,6 +565,36 @@ fn proxy_args() -> Vec<Arg> {
     args.push(a_u16(
         "health-expected-status", "health-expected-status", "CODE",
         "Expected probe status (0 = any below 500)",
+    ));
+    for (name, help) in [
+        ("health-timeout", "Probe timeout in seconds (1..60, default 3)"),
+        ("health-healthy-threshold", "Consecutive probe successes to mark up (default 1)"),
+        ("health-unhealthy-threshold", "Consecutive probe failures to mark down (default 2)"),
+        ("lb-passive-max-fails", "Consecutive passive failures (connect/5xx/read timeout) before ejection (default 1)"),
+    ] {
+        args.push(
+            Arg::new(name)
+                .long(name)
+                .value_name("N")
+                .value_parser(clap::value_parser!(u64))
+                .help(help),
+        );
+    }
+    args.push(a_u16(
+        "health-port", "health-port", "PORT",
+        "Probe port override (0 = member port)",
+    ));
+    args.push(a_str(
+        "health-expected-body", "health-expected-body", "TEXT",
+        "Response body substring a probe must see",
+    ));
+    args.extend(a_bool_pair(
+        "health-verify-tls", "health-verify-tls", "no-health-verify-tls", "no-health-verify-tls",
+        "Verify the upstream TLS certificate on https health probes (default on)",
+    ));
+    args.extend(a_bool_pair(
+        "lb-sticky-cookie", "lb-sticky-cookie", "no-lb-sticky-cookie", "no-lb-sticky-cookie",
+        "Sticky sessions via the PPM_STICKY cookie (default off)",
     ));
     args.extend(a_bool_pair(
         "upstream-mtls", "upstream-mtls", "no-upstream-mtls", "no-upstream-mtls",
@@ -652,8 +682,13 @@ fn proxy_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
     if !upstreams.is_empty() {
         let mut pool = Vec::new();
         for raw in &upstreams {
-            // HOST:PORT or HOST:PORT:WEIGHT (weight only when the
-            // last segment parses and a port segment remains).
+            // HOST:PORT[:WEIGHT][:drain] (weight only when the
+            // segment parses and a port segment remains).
+            let (raw, drain) = match raw.strip_suffix(":drain") {
+                Some(r) => (r.to_string(), true),
+                None => (raw.clone(), false),
+            };
+            let raw = &raw;
             let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
             let (host_port, weight) = if parts.len() == 3 {
                 match parts[0].trim().parse::<u64>() {
@@ -664,7 +699,7 @@ fn proxy_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
                 (raw.clone(), 1)
             };
             let (host, port) = parse_host_port(&host_port)?;
-            pool.push(json!({ "host": host, "port": port, "weight": weight }));
+            pool.push(json!({ "host": host, "port": port, "weight": weight, "drain": drain }));
         }
         obj["upstreams"] = json!(pool);
     }
@@ -694,7 +729,13 @@ fn proxy_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
     let hc_touched = flag_bool(m, "health-check", "no-health-check").is_some()
         || get_str(m, "health-path").is_some()
         || m.get_one::<u64>("health-interval").is_some()
-        || get_u16(m, "health-expected-status").is_some();
+        || get_u16(m, "health-expected-status").is_some()
+        || m.get_one::<u64>("health-timeout").is_some()
+        || m.get_one::<u64>("health-healthy-threshold").is_some()
+        || m.get_one::<u64>("health-unhealthy-threshold").is_some()
+        || get_u16(m, "health-port").is_some()
+        || get_str(m, "health-expected-body").is_some()
+        || flag_bool(m, "health-verify-tls", "no-health-verify-tls").is_some();
     if hc_touched {
         if !obj["health_check"].is_object() {
             obj["health_check"] = json!({});
@@ -711,6 +752,28 @@ fn proxy_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
         if let Some(v) = get_u16(m, "health-expected-status") {
             obj["health_check"]["expected_status"] = json!(v);
         }
+        if let Some(v) = m.get_one::<u64>("health-timeout") {
+            obj["health_check"]["timeout_seconds"] = json!(v);
+        }
+        if let Some(v) = m.get_one::<u64>("health-healthy-threshold") {
+            obj["health_check"]["healthy_threshold"] = json!(v);
+        }
+        if let Some(v) = m.get_one::<u64>("health-unhealthy-threshold") {
+            obj["health_check"]["unhealthy_threshold"] = json!(v);
+        }
+        if let Some(v) = get_u16(m, "health-port") {
+            obj["health_check"]["port"] = json!(v);
+        }
+        if let Some(v) = get_str(m, "health-expected-body") {
+            obj["health_check"]["expected_body"] = json!(v);
+        }
+        if let Some(v) = flag_bool(m, "health-verify-tls", "no-health-verify-tls") {
+            obj["health_check"]["verify_tls"] = json!(v);
+        }
+    }
+    set_bool(m, obj, "lb-sticky-cookie", "no-lb-sticky-cookie", "lb_sticky_cookie");
+    if let Some(v) = m.get_one::<u64>("lb-passive-max-fails") {
+        obj["lb_passive_max_fails"] = json!(v);
     }
     set_bool(m, obj, "upstream-mtls", "no-upstream-mtls", "upstream_mtls_enabled");
     set_i64(m, obj, "upstream-client-cert-id", "upstream_client_cert_id");
@@ -740,6 +803,7 @@ const PROXY_SPEC: Spec = Spec {
         "certificate_id", "ssl_forced", "http2_support", "hsts_enabled",
         "block_exploits", "websocket_support", "access_list_id", "locations",
         "error_pages", "upstreams", "lb_algorithm", "health_check", "geo_rules",
+        "lb_sticky_cookie", "lb_passive_max_fails",
         "ddos_protection", "ddos_rate_per_minute", "bot_protection",
         "compression_enabled", "cache_headers_enabled",
         "exploit_block_strict", "branding_enabled",

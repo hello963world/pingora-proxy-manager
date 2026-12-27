@@ -111,7 +111,7 @@ const schemeOptions = [
 
 /* ================= Load balancing + geo routing editors ================= */
 
-const DEFAULT_HEALTH: HealthCheck = { enabled: false, path: "/health", interval_seconds: 30, expected_status: 200 };
+const DEFAULT_HEALTH: HealthCheck = { enabled: false, path: "/health", interval_seconds: 30, expected_status: 200, timeout_seconds: 3, healthy_threshold: 1, unhealthy_threshold: 2, port: 0, expected_body: "", verify_tls: true };
 
 const asUpstreams = (v: unknown): ProxyUpstream[] => (Array.isArray(v) ? (v as ProxyUpstream[]) : []);
 const asGeoRules = (v: unknown): GeoRule[] => (Array.isArray(v) ? (v as GeoRule[]) : []);
@@ -334,11 +334,14 @@ function LbGeoSection({
 								<span className="min-w-0 flex-1">
 									<RowLabel icon={<IconServer size={16} stroke={1.5} />}>{t("hostShort")}</RowLabel>
 								</span>
-								<span className="w-[72px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none">
+								<span className="w-[60px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none">
 									<RowLabel icon={<IconRoute size={16} stroke={1.5} />}>{t("portShort")}</RowLabel>
 								</span>
-								<span className="w-[60px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none">
+								<span className="w-[50px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none">
 									<RowLabel icon={<IconWeight size={16} stroke={1.5} />}>{t("upstreamWeight")}</RowLabel>
+								</span>
+								<span className="w-[42px] shrink-0">
+									<RowLabel icon={<IconArrowsExchange size={16} stroke={1.5} />}>{t("lbDrain")}</RowLabel>
 								</span>
 								<span className="w-9 shrink-0" />
 							</div>
@@ -354,7 +357,7 @@ function LbGeoSection({
 									onChange={(e) => patchUpstream(i, { host: e.target.value })}
 								/>
 								<Input
-									className="w-[72px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+									className="w-[60px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
 									dir="ltr"
 									type="number"
 									min={1}
@@ -365,7 +368,7 @@ function LbGeoSection({
 									onChange={(e) => patchUpstream(i, { port: num(e.target.value) })}
 								/>
 								<Input
-									className="w-[60px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+									className="w-[50px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
 									dir="ltr"
 									type="number"
 									min={1}
@@ -374,7 +377,10 @@ function LbGeoSection({
 									value={u.weight || ""}
 									onChange={(e) => patchUpstream(i, { weight: num(e.target.value) })}
 								/>
-								<Button
+									<span className="shrink-0" title={t("lbDrainDesc")}>
+										<Switch checked={Boolean(u.drain)} onChange={(c) => patchUpstream(i, { drain: c })} />
+									</span>
+									<Button
 									variant="ghost-danger"
 									iconOnly
 									className="shrink-0"
@@ -428,7 +434,7 @@ function LbGeoSection({
 										<Switch checked={health.enabled} onChange={(c) => patchHealth({ enabled: c })} />
 									</div>
 									{health.enabled && (
-										<div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1.6fr)_76px_64px]">
+										<div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
 											<div className="min-w-0">
 												<RowLabel icon={<IconRoute size={16} stroke={1.5} />}>{t("path")}</RowLabel>
 												<Input
@@ -465,9 +471,100 @@ function LbGeoSection({
 													onChange={(e) => patchHealth({ expected_status: num(e.target.value) })}
 												/>
 											</div>
+											<div className="min-w-0">
+												<RowLabel icon={<IconClock size={16} stroke={1.5} />}>{t("healthTimeout")}</RowLabel>
+												<Input
+													className="[&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+													dir="ltr"
+													type="number"
+													min={1}
+													max={60}
+													aria-label={t("healthTimeout")}
+													value={health.timeout_seconds || ""}
+													onChange={(e) => patchHealth({ timeout_seconds: num(e.target.value) })}
+												/>
+											</div>
+											<div className="min-w-0">
+												<RowLabel icon={<IconHeartbeat size={16} stroke={1.5} />}>{t("healthHealthyThreshold")}</RowLabel>
+												<Input
+													className="[&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+													dir="ltr"
+													type="number"
+													min={1}
+													aria-label={t("healthHealthyThreshold")}
+													value={health.healthy_threshold || ""}
+													onChange={(e) => patchHealth({ healthy_threshold: num(e.target.value) })}
+												/>
+											</div>
+											<div className="min-w-0">
+												<RowLabel icon={<IconAlertTriangle size={16} stroke={1.5} />}>{t("healthUnhealthyThreshold")}</RowLabel>
+												<Input
+													className="[&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+													dir="ltr"
+													type="number"
+													min={1}
+													aria-label={t("healthUnhealthyThreshold")}
+													value={health.unhealthy_threshold || ""}
+													onChange={(e) => patchHealth({ unhealthy_threshold: num(e.target.value) })}
+												/>
+											</div>
+											<div className="min-w-0">
+												<RowLabel icon={<IconRoute size={16} stroke={1.5} />}>{t("healthPort")}</RowLabel>
+												<Input
+													className="[&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+													dir="ltr"
+													type="number"
+													min={0}
+													max={65535}
+													aria-label={t("healthPort")}
+													value={health.port || ""}
+													onChange={(e) => patchHealth({ port: num(e.target.value) })}
+												/>
+											</div>
+											<div className="min-w-0 sm:col-span-2">
+												<RowLabel icon={<IconFileText size={16} stroke={1.5} />}>{t("healthExpectedBody")}</RowLabel>
+												<Input
+													dir="ltr"
+													aria-label={t("healthExpectedBody")}
+													value={health.expected_body ?? ""}
+													onChange={(e) => patchHealth({ expected_body: e.target.value })}
+												/>
+											</div>
+											<div className="flex items-center justify-between gap-3 sm:col-span-3">
+												<span className="min-w-0">
+													<span className="block text-[13.5px] font-medium">{t("healthVerifyTls")}</span>
+													<span className="mt-0.5 block text-[12px] leading-normal text-muted-foreground">{t("healthVerifyTlsDesc")}</span>
+												</span>
+												<Switch checked={health.verify_tls !== false} onChange={(c) => patchHealth({ verify_tls: c })} />
+											</div>
 										</div>
 									)}
 								</div>
+							<div className="rounded-xl border bg-muted p-3">
+								<div className="flex items-center justify-between gap-3">
+									<div className="min-w-0">
+										<span className="flex items-center gap-1.5 text-[13.5px] font-medium">
+											<IconArrowsExchange size={16} stroke={1.5} className="shrink-0 text-icon" />
+											{t("lbStickyCookie")}
+										</span>
+										<span className="mt-0.5 block text-[12px] leading-normal text-muted-foreground">{t("lbStickyCookieDesc")}</span>
+									</div>
+									<Switch checked={Boolean(values.lb_sticky_cookie)} onChange={(c) => set("lb_sticky_cookie", c)} />
+								</div>
+								<div className="mt-3">
+									<RowLabel icon={<IconAlertTriangle size={16} stroke={1.5} />}>{t("lbPassiveMaxFails")}</RowLabel>
+									<Input
+										className="[&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+										dir="ltr"
+										type="number"
+										min={1}
+										aria-label={t("lbPassiveMaxFails")}
+										value={(values.lb_passive_max_fails as number) || 1}
+										onChange={(e) => set("lb_passive_max_fails", num(e.target.value))}
+									/>
+									<span className="mt-0.5 block text-[12px] leading-normal text-muted-foreground">{t("lbPassiveMaxFailsDesc")}</span>
+								</div>
+							</div>
 							</>
 						)}
 					</div>
@@ -534,7 +631,7 @@ function LbGeoSection({
 										onChange={(e) => patchRule(i, { host: e.target.value })}
 									/>
 									<Input
-										className="w-[72px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+										className="w-[60px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
 										dir="ltr"
 										type="number"
 										min={1}
@@ -769,6 +866,7 @@ export function ProxyHostsPage() {
 					host: u.host.trim(),
 					port: Number(u.port),
 					weight: Number(u.weight),
+					drain: Boolean(u.drain),
 				}));
 			if (Array.isArray(out.geo_rules))
 				out.geo_rules = (out.geo_rules as GeoRule[]).map((r) => ({
@@ -783,6 +881,12 @@ export function ProxyHostsPage() {
 					path: h.path,
 					interval_seconds: Number(h.interval_seconds),
 					expected_status: Number(h.expected_status),
+					timeout_seconds: Number(h.timeout_seconds ?? 3),
+					healthy_threshold: Number(h.healthy_threshold ?? 1),
+					unhealthy_threshold: Number(h.unhealthy_threshold ?? 2),
+					port: Number(h.port ?? 0),
+					expected_body: h.expected_body ?? "",
+					verify_tls: h.verify_tls !== false,
 				};
 			}
 			return out as Partial<ProxyHost>;

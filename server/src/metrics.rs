@@ -311,7 +311,7 @@ mod tests {
 
     fn input() -> MetricsInput {
         MetricsInput {
-            version: "0.1.7",
+            version: "0.1.8",
             host_cache: vec![(
                 "app.example.com".to_string(),
                 serde_json::json!({"hits": 7, "misses": 3, "stores": 3, "bypasses": 1,
@@ -349,7 +349,7 @@ mod tests {
             "ppm_cache_entries 9\n",
             "ppm_proxy_hosts 2\n",
             "ppm_proxy_hosts_enabled 1\n",
-            "ppm_build_info{version=\"0.1.7\"} 1\n",
+            "ppm_build_info{version=\"0.1.8\"} 1\n",
             "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"2xx\"} 1\n",
             "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"4xx\"} 1\n",
             "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"5xx\"} 1\n",
@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn summary_shape() {
         let s = summary(&input(), &cache());
-        assert_eq!(s["version"], "0.1.7");
+        assert_eq!(s["version"], "0.1.8");
         assert_eq!(s["proxy_hosts"], 2);
         assert_eq!(s["cache"]["hits"], 10);
         assert_eq!(s["cache"]["evictions"], 5);

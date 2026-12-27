@@ -167,7 +167,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(Prebuilt tarballs are the 0.1.7 release.)
+(Prebuilt tarballs are the 0.1.8 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -176,7 +176,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.1.7 .
+docker build -t pingora-proxy-manager:0.1.8 .
 docker compose up -d
 ```
 
@@ -199,12 +199,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.1.7 .
+docker build -t pingora-proxy-manager:0.1.8 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.1.7
+  pingora-proxy-manager:0.1.8
 ```
 
 ## CLI and MCP
@@ -403,6 +403,48 @@ behaviour except that banned IPs are now also dropped before
 the handshake instead of only receiving the branded 403 after
 it.
 
+Phase 5 part 2 (0.1.8) makes load balancing correct under
+failure. **Active health checks** now probe https upstreams for
+real — a BoringSSL TLS handshake (certificate chain + hostname
+verified unless `health_check.verify_tls` is turned off for
+self-signed origins; IP-literal hosts skip only the name check,
+mirroring the data plane) and an HTTP `GET` whose status must
+match `expected_status` (0 = any below 500) and whose body must
+contain `expected_body` when set (de-chunked, bounded read).
+`health_check.timeout_seconds` (default 3) bounds connect,
+handshake and response; `healthy_threshold` /
+`unhealthy_threshold` (defaults 1/2, the previous hardcoded
+behaviour) count consecutive probe successes/failures;
+`health_check.port` overrides the probe port (0 = member port).
+**Passive failover**: an upstream 5xx answer or read timeout now
+counts toward ejection exactly like a connect failure —
+`lb_passive_max_fails` consecutive failures (default 1) eject
+the member for the existing backoff ladder (30s doubling to
+5min, reset by any non-5xx response). **Retry excludes the
+failed member**: connect-phase failures retry the next candidate
+for any method (no request bytes were sent); a pre-response
+read timeout retries the next candidate only for idempotent
+methods with an intact retry buffer and nothing written
+downstream — non-idempotent requests are never replayed.
+Pingora 0.9.1 cannot retry once a response header exists, so
+5xx failover applies to subsequent requests. PPM's pool is its
+own (not `pingora-load-balancing`), so the ordered candidate
+list walked forward on retry is the `select_with` equivalent:
+a failed member is never re-selected within the request, and
+the attempt budget is the pool size capped at 3. **Per-member
+drain** (`upstreams[].drain`, panel toggle per member): a
+drained member receives no new requests and is not a retry
+fallback, in-flight requests finish, and a pool with every
+member drained answers 503. **Sticky sessions**
+(`lb_sticky_cookie`, opt-in per host, default off): responses
+carry `Set-Cookie: PPM_STICKY=<FNV-1a hash of member host:port>;
+Path=/; HttpOnly; SameSite=Lax` (plus `Secure` on TLS), and
+requests bearing it return to that member while it is healthy
+and not drained; otherwise the algorithm picks and the cookie
+is re-issued. Defaults preserve pre-0.1.8 behaviour except that
+a 5xx-answering or read-timing-out member is no longer declared
+healthy.
+
 The AI assistant chat (0.1.5) keeps confirmation cards inline in
 the conversation timeline (similar proposals grouped into one
 card with one decision, continuation replies below the card),
@@ -519,7 +561,7 @@ Design contract that lives in this repository: [ACME.md](ACME.md)
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 308 tests
+cd server && source build-env.sh && cargo test   # 313 tests
 cd web && npm ci && npm run build                # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios

@@ -659,6 +659,21 @@ pub(crate) fn prepare(
             {
                 return Err("health_check.expected_status: must be 0 or 100-599".into());
             }
+            // Phase 5 part 2 LB correctness fields: clamp to the
+            // documented ranges instead of rejecting, like the
+            // interval above.
+            h.health_check.timeout_seconds = h.health_check.timeout_seconds.clamp(1, 60);
+            h.health_check.healthy_threshold = h.health_check.healthy_threshold.clamp(1, 100);
+            h.health_check.unhealthy_threshold =
+                h.health_check.unhealthy_threshold.clamp(1, 100);
+            if h.health_check.expected_body.len() > 256
+                || h.health_check.expected_body.chars().any(|c| c.is_control())
+            {
+                return Err(
+                    "health_check.expected_body: at most 256 chars, no control characters".into(),
+                );
+            }
+            h.lb_passive_max_fails = h.lb_passive_max_fails.clamp(1, 100);
             // Pending one-click SSL intent is server-managed: keep
             // the stored value, ignore whatever the client sent.
             match existing {
@@ -5604,6 +5619,8 @@ pub(crate) mod security_checks {
                 upstreams: Vec::new(),
                 lb_algorithm: "round_robin".into(),
                 health_check: Default::default(),
+                lb_sticky_cookie: false,
+                lb_passive_max_fails: 1,
                 geo_rules: Vec::new(),
                 ddos_protection: true,
                 ddos_rate_per_minute: None,

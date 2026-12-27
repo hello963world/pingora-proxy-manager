@@ -21,7 +21,13 @@ pub struct Upstream {
     pub port: u16,
     #[serde(default = "default_weight")]
     pub weight: u32,
+    /// Drain (phase 5 part 2): a drained member receives no new
+    /// requests; in-flight requests finish normally. Default off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub drain: bool,
 }
+
+fn is_false(v: &bool) -> bool { !*v }
 
 fn default_weight() -> u32 {
     1
@@ -42,7 +48,33 @@ pub struct HealthCheck {
     /// status below 500.
     #[serde(default = "default_expected_status")]
     pub expected_status: u16,
+    /// Per-probe timeout in seconds (connect + TLS + response).
+    #[serde(default = "default_health_timeout")]
+    pub timeout_seconds: u32,
+    /// Consecutive probe successes required to mark a member up.
+    #[serde(default = "default_healthy_threshold")]
+    pub healthy_threshold: u32,
+    /// Consecutive probe failures required to mark a member down.
+    #[serde(default = "default_unhealthy_threshold")]
+    pub unhealthy_threshold: u32,
+    /// Probe port override; 0 = the member's own port.
+    #[serde(default)]
+    pub port: u16,
+    /// Optional response-body substring a probe must see (empty =
+    /// status only). Read is bounded; see proxy.rs probe_one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expected_body: String,
+    /// Verify the upstream TLS certificate on https probes
+    /// (chain + hostname; IP-literal hosts skip the name check,
+    /// mirroring the data plane). Default on; turn off only for
+    /// self-signed origins.
+    #[serde(default = "default_true")]
+    pub verify_tls: bool,
 }
+
+fn default_health_timeout() -> u32 { 3 }
+fn default_healthy_threshold() -> u32 { 1 }
+fn default_unhealthy_threshold() -> u32 { 2 }
 
 fn default_health_path() -> String {
     "/".to_string()
@@ -63,6 +95,12 @@ impl Default for HealthCheck {
             path: default_health_path(),
             interval_seconds: default_health_interval(),
             expected_status: default_expected_status(),
+            timeout_seconds: default_health_timeout(),
+            healthy_threshold: default_healthy_threshold(),
+            unhealthy_threshold: default_unhealthy_threshold(),
+            port: 0,
+            expected_body: String::new(),
+            verify_tls: true,
         }
     }
 }
@@ -78,6 +116,8 @@ pub struct GeoRule {
     pub host: String,
     pub port: u16,
 }
+
+fn default_passive_max_fails() -> u32 { 1 }
 
 fn default_lb_algorithm() -> String {
     "round_robin".to_string()
@@ -158,6 +198,19 @@ pub struct ProxyHost {
     pub lb_algorithm: String,
     #[serde(default)]
     pub health_check: HealthCheck,
+    /// Cookie sticky sessions (phase 5 part 2): opt-in per host,
+    /// default off. When on, responses from a pool member carry
+    /// `Set-Cookie: PPM_STICKY=<member hash>` and requests bearing
+    /// it return to that member while it is healthy and not
+    /// drained. See proxy.rs.
+    #[serde(default)]
+    pub lb_sticky_cookie: bool,
+    /// Passive failover (phase 5 part 2): consecutive connect
+    /// failures / upstream 5xx responses / read timeouts that
+    /// eject a member (then the existing 30s→5min backoff
+    /// applies). Default 1, the pre-0.1.8 connect behaviour.
+    #[serde(default = "default_passive_max_fails")]
+    pub lb_passive_max_fails: u32,
     /// GeoIP country routing rules (Wave G); empty = no geo routing.
     #[serde(default)]
     pub geo_rules: Vec<GeoRule>,
@@ -631,6 +684,8 @@ mod tests {
             upstreams: Vec::new(),
             lb_algorithm: "round_robin".into(),
             health_check: HealthCheck::default(),
+            lb_sticky_cookie: false,
+            lb_passive_max_fails: 1,
             geo_rules: Vec::new(),
             ddos_protection: true,
             ddos_rate_per_minute: None,

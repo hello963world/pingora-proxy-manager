@@ -10,6 +10,8 @@ export interface ProxyUpstream {
 	host: string;
 	port: number;
 	weight: number;
+	/** Drain: no new requests; in-flight finish. Absent = off. */
+	drain?: boolean;
 }
 
 export type LbAlgorithm = "round_robin" | "least_connections" | "weighted" | "ip_hash" | "ketama";
@@ -20,6 +22,13 @@ export interface HealthCheck {
 	path: string;
 	interval_seconds: number;
 	expected_status: number;
+	timeout_seconds?: number;
+	healthy_threshold?: number;
+	unhealthy_threshold?: number;
+	/** Probe port override; 0/absent = member port. */
+	port?: number;
+	expected_body?: string;
+	verify_tls?: boolean;
 }
 
 /** Country-based routing rule: clients from `countries` (ISO 3166
@@ -98,6 +107,8 @@ export interface ProxyHost {
 	upstreams?: ProxyUpstream[];
 	lb_algorithm?: LbAlgorithm;
 	health_check?: HealthCheck;
+	lb_sticky_cookie?: boolean;
+	lb_passive_max_fails?: number;
 	geo_rules?: GeoRule[];
 	locations: HostLocation[];
 	advanced_config: string;

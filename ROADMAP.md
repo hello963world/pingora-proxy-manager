@@ -9,7 +9,7 @@ repo already builds against it, so no upgrade was needed).
 | Pingora capability | PPM state |
 |---|---|
 | HTTP/1.1 + HTTP/2 proxy, TLS termination (BoringSSL), per-SNI certs | Done (data plane, dynamic cert store) |
-| Load balancing (round-robin/weighted/least-conn/IP-hash/ketama, health checks) | Done (own pool on Pingora peers; ketama in 0.1.6) |
+| Load balancing (round-robin/weighted/least-conn/IP-hash/ketama, health checks) | Done (own pool on Pingora peers; ketama in 0.1.6, LB correctness in 0.1.8) |
 | Native HTTP cache (`pingora-cache`: HttpCache, MemCache, simple_lru eviction, CacheLock, stale windows, revalidation) | **Done in 0.1.3** (per-host opt-in + Cache page) |
 | Cache predictor (`predictor::Predictor`) | **Done in 0.1.4** (bypass counted global + per-host) |
 | File-backed cache storage (custom `Storage` impl; upstream MemCache is in-memory) | **Done in 0.1.4** (`PPM_HTTP_CACHE_DIR`, restart persistence) |
@@ -112,9 +112,23 @@ in priority order:
    header is read, so header-phase slowloris keeps Pingora's
    built-in 60s H1 read timeout; read/min-send-rate setters are
    H1-only upstream (write timeout also covers H2).
-2. LB correctness — real HTTPS health checks with configurable
-   thresholds, passive failover on 5xx/read-timeout, retry with
-   `select_with`, per-member drain, cookie sticky.
+2. **LB correctness — Done in 0.1.8.** Real HTTPS health probes
+   (BoringSSL handshake + HTTP GET; chain/hostname verified
+   unless `verify_tls` off) with configurable timeout,
+   healthy/unhealthy thresholds (defaults 1/2 = previous
+   hardcoded), probe-port override, status + body-substring
+   validators. Passive failover: 5xx answers and read timeouts
+   count toward `lb_passive_max_fails` (default 1) ejection on
+   the existing 30s→5min backoff. Retry excludes the failed
+   member (ordered candidate list walked forward — the
+   `select_with` equivalent in PPM's own pool, since PPM does
+   not use `pingora-load-balancing`): connect-phase for any
+   method, pre-response read timeout only for idempotent
+   methods with intact retry buffer; Pingora 0.9.1 cannot retry
+   after a response header, so 5xx failover is next-request.
+   Per-member drain (no new requests, not a fallback,
+   all-drained = 503). Opt-in cookie sticky (`PPM_STICKY`,
+   FNV-1a member hash, default off).
 3. Cache depth 2 — real variance/CacheKey, negative caching,
    per-host cap, admission policy, sharded eviction, background
    revalidation via subrequest.

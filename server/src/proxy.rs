@@ -448,6 +448,10 @@ pub struct Ctx {
     /// fail_to_connect already charged passive health for the
     /// current failure; fail_to_proxy must not double-mark it.
     connect_failure_marked: bool,
+    /// LB correctness (phase 5 part 2), captured at routing:
+    /// cookie sticky on/off and the passive-failure threshold.
+    lb_sticky_cookie: bool,
+    lb_passive_max_fails: u32,
     /// Host has WebSocket support: long-lived upgraded connections
     /// keep the longer read-idle timeout (see apply_peer_timeouts).
     websocket_support: bool,
@@ -1207,10 +1211,15 @@ struct MemberHealth {
     /// Next passive backoff, seconds: starts 30, doubles per
     /// consecutive connect failure, capped at 300 (5min).
     backoff_secs: u64,
-    /// Consecutive active-probe failures.
+    /// Consecutive active-probe failures / successes (phase 5
+    /// part 2 thresholds are configurable per host).
     probe_fails: u32,
-    /// Active-health down mark (2 consecutive probe failures; one
-    /// probe success clears it).
+    probe_oks: u32,
+    /// Consecutive passive failures (connect / 5xx / read
+    /// timeout) since the last success or ejection.
+    passive_fails: u32,
+    /// Active-health down mark (unhealthy_threshold consecutive
+    /// probe failures; healthy_threshold successes clear it).
     active_down: bool,
 }
 
@@ -1230,6 +1239,8 @@ impl MemberState {
                 down_until: None,
                 backoff_secs: 30,
                 probe_fails: 0,
+                probe_oks: 0,
+                passive_fails: 0,
                 active_down: false,
             }),
         }
@@ -1240,12 +1251,26 @@ impl MemberState {
         !h.active_down && h.down_until.map(|t| t <= now).unwrap_or(true)
     }
 
-    /// Passive health: a connect (or DNS) failure marks the member
-    /// down for the current backoff, then doubles it (30s → 5min).
-    fn mark_connect_failure(&self, now: Instant) {
+    /// Passive health (phase 5 part 2): a connect/DNS failure, an
+    /// upstream 5xx response or an upstream read timeout counts
+    /// toward the host's `lb_passive_max_fails` threshold
+    /// (default 1 = the pre-0.1.8 connect behaviour); reaching it
+    /// ejects the member for the current backoff, which then
+    /// doubles (30s → 5min, preserved). The counter resets on
+    /// ejection and on any non-5xx upstream response, so a
+    /// recovered member must fail the full threshold again.
+    fn mark_passive_failure(&self, now: Instant, max_fails: u32) {
         let mut h = self.health.lock().unwrap();
-        h.down_until = Some(now + Duration::from_secs(h.backoff_secs));
-        h.backoff_secs = (h.backoff_secs * 2).min(300);
+        h.passive_fails += 1;
+        if h.passive_fails >= max_fails.max(1) {
+            h.passive_fails = 0;
+            h.down_until = Some(now + Duration::from_secs(h.backoff_secs));
+            h.backoff_secs = (h.backoff_secs * 2).min(300);
+        }
+    }
+
+    fn mark_connect_failure(&self, now: Instant) {
+        self.mark_passive_failure(now, 1);
     }
 
     /// A real upstream response proves the member is up: clear both
@@ -1255,19 +1280,30 @@ impl MemberState {
         h.down_until = None;
         h.backoff_secs = 30;
         h.probe_fails = 0;
+        h.passive_fails = 0;
         h.active_down = false;
     }
 
-    /// Active health: 2 consecutive probe failures mark down, one
-    /// success marks up.
+    /// Active health: `unhealthy_threshold` consecutive probe
+    /// failures mark down (default 2), `healthy_threshold`
+    /// consecutive successes mark up (default 1) — the defaults
+    /// preserve the pre-0.1.8 behaviour exactly.
     fn probe_result(&self, ok: bool) {
+        self.probe_result_thresholds(ok, 1, 2);
+    }
+
+    fn probe_result_thresholds(&self, ok: bool, healthy: u32, unhealthy: u32) {
         let mut h = self.health.lock().unwrap();
         if ok {
             h.probe_fails = 0;
-            h.active_down = false;
+            h.probe_oks += 1;
+            if h.probe_oks >= healthy.max(1) {
+                h.active_down = false;
+            }
         } else {
+            h.probe_oks = 0;
             h.probe_fails += 1;
-            if h.probe_fails >= 2 {
+            if h.probe_fails >= unhealthy.max(1) {
                 h.active_down = true;
             }
         }
@@ -1339,10 +1375,14 @@ fn pick_index(
 ) -> usize {
     debug_assert_eq!(members.len(), states.len());
     let healthy: Vec<usize> = (0..members.len())
-        .filter(|&i| states[i].is_healthy(now))
+        .filter(|&i| !members[i].drain && states[i].is_healthy(now))
         .collect();
-    // Fail open over the whole pool when every member is down.
-    let all: Vec<usize> = (0..members.len()).collect();
+    // Fail open over the non-drained pool when every member is
+    // down; drained members never take new requests (phase 5
+    // part 2). build_candidates guarantees >=1 non-drained here.
+    let all: Vec<usize> = (0..members.len())
+        .filter(|&i| !members[i].drain)
+        .collect();
     let candidates: &[usize] = if healthy.is_empty() { &all } else { &healthy };
     match algorithm {
         "weighted" => {
@@ -1517,11 +1557,46 @@ struct Candidate {
 /// for the client's country → load-balancer pool pick (+ remaining
 /// members as connect-time fallbacks, healthy first) → legacy
 /// single forward target.
+/// Sticky-cookie name (phase 5 part 2). Value: 16 hex chars of
+/// FNV-1a over the member's `host:port` — stable across restarts
+/// and pool edits (never the pool index), opaque to clients.
+pub(crate) const STICKY_COOKIE: &str = "PPM_STICKY";
+
+fn sticky_value(host: &str, port: u16) -> String {
+    let key = format!("{}:{}", host.to_ascii_lowercase(), port);
+    format!("{:016x}", fnv1a64(0xcbf2_9ce4_8422_2325, key.as_bytes()))
+}
+
+/// Extract our sticky value from a Cookie header, if present.
+fn sticky_cookie_value(cookie_header: Option<&str>) -> Option<String> {
+    let header = cookie_header?;
+    for part in header.split(';') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix(STICKY_COOKIE).and_then(|r| r.strip_prefix('=')) {
+            let v = v.trim().trim_matches('"');
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn build_candidates(
     entry: &ProxyHost,
     path: &str,
     client_ip: Option<IpAddr>,
     country: Option<&str>,
+) -> Vec<Candidate> {
+    build_candidates_sticky(entry, path, client_ip, country, None)
+}
+
+fn build_candidates_sticky(
+    entry: &ProxyHost,
+    path: &str,
+    client_ip: Option<IpAddr>,
+    country: Option<&str>,
+    sticky: Option<&str>,
 ) -> Vec<Candidate> {
     if let Some((scheme, host, port)) = ManagerProxy::location_upstream(entry, path) {
         return vec![Candidate {
@@ -1540,6 +1615,14 @@ fn build_candidates(
         }];
     }
     if !entry.upstreams.is_empty() {
+        // Drain (phase 5 part 2): drained members take no new
+        // requests and are not retry fallbacks either. If every
+        // member is drained there is no candidate at all and the
+        // caller answers 503 — silently un-draining would defeat
+        // maintenance drains.
+        if entry.upstreams.iter().all(|u| u.drain) {
+            return Vec::new();
+        }
         let lb = host_lb(entry.id);
         let states: Vec<Arc<MemberState>> = entry
             .upstreams
@@ -1547,15 +1630,31 @@ fn build_candidates(
             .map(|u| member_state(entry.id, &u.host, u.port))
             .collect();
         let now = Instant::now();
-        let pick = pick_index(
-            &entry.lb_algorithm,
-            &entry.upstreams,
-            &states,
-            &lb,
-            client_ip,
-            now,
-        );
-        if states.iter().all(|s| !s.is_healthy(now)) {
+        // Sticky cookie (opt-in): a request bearing PPM_STICKY for
+        // a healthy, non-drained member returns to that member,
+        // whatever the algorithm; otherwise the algorithm picks
+        // and the response re-issues the cookie.
+        let sticky_pick = sticky.and_then(|v| {
+            entry.upstreams.iter().position(|u| {
+                !u.drain && sticky_value(&u.host, u.port) == v
+            })
+        }).filter(|&i| states[i].is_healthy(now));
+        let pick = sticky_pick.unwrap_or_else(|| {
+            pick_index(
+                &entry.lb_algorithm,
+                &entry.upstreams,
+                &states,
+                &lb,
+                client_ip,
+                now,
+            )
+        });
+        if entry
+            .upstreams
+            .iter()
+            .zip(&states)
+            .all(|(u, s)| u.drain || !s.is_healthy(now))
+        {
             log::warn!(
                 "proxy host {}: all {} upstream members marked down; failing open",
                 entry.id,
@@ -1563,11 +1662,16 @@ fn build_candidates(
             );
         }
         let mut order = vec![pick];
-        // Fallbacks: remaining healthy members first (configured
-        // order), then down members.
+        // Fallbacks (retry excludes the failed member by walking
+        // this list forward — the select_with equivalent in PPM's
+        // own pool): remaining healthy non-drained members first
+        // (configured order), then down non-drained members.
         for want_healthy in [true, false] {
             for i in 0..entry.upstreams.len() {
-                if i != pick && states[i].is_healthy(now) == want_healthy {
+                if i != pick
+                    && !entry.upstreams[i].drain
+                    && states[i].is_healthy(now) == want_healthy
+                {
                     order.push(i);
                 }
             }
@@ -1616,6 +1720,13 @@ struct ProbeConfig {
     path: String,
     interval: Duration,
     expected_status: u16,
+    timeout: Duration,
+    healthy_threshold: u32,
+    unhealthy_threshold: u32,
+    /// Probe port override; 0 = member port.
+    port: u16,
+    expected_body: String,
+    verify_tls: bool,
     allow_private: bool,
     panel_managed: bool,
 }
@@ -1638,11 +1749,17 @@ pub fn health_supervisor_tick(snapshot: &SharedSnapshot) {
             },
             interval: Duration::from_secs(host.health_check.interval_seconds.clamp(5, 600) as u64),
             expected_status: host.health_check.expected_status,
+            timeout: Duration::from_secs(host.health_check.timeout_seconds.clamp(1, 60) as u64),
+            healthy_threshold: host.health_check.healthy_threshold.clamp(1, 100),
+            unhealthy_threshold: host.health_check.unhealthy_threshold.clamp(1, 100),
+            port: host.health_check.port,
+            expected_body: host.health_check.expected_body.clone(),
+            verify_tls: host.health_check.verify_tls,
             allow_private: snap.allow_private_upstreams,
             panel_managed: snap.is_panel_host(host.id),
         };
         let fingerprint = format!(
-            "{}|{:?}|{}|{:?}|{}|{}|{}",
+            "{}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}",
             cfg.scheme,
             cfg.members
                 .iter()
@@ -1651,6 +1768,12 @@ pub fn health_supervisor_tick(snapshot: &SharedSnapshot) {
             cfg.path,
             cfg.interval,
             cfg.expected_status,
+            cfg.timeout,
+            cfg.healthy_threshold,
+            cfg.unhealthy_threshold,
+            cfg.port,
+            cfg.expected_body,
+            cfg.verify_tls,
             cfg.allow_private,
             cfg.panel_managed
         );
@@ -1693,7 +1816,11 @@ fn probe_loop(cfg: ProbeConfig, stop: Arc<AtomicBool>) {
                 return;
             }
             let ok = probe_one(&cfg, member);
-            member_state(cfg.host_id, &member.host, member.port).probe_result(ok);
+            member_state(cfg.host_id, &member.host, member.port).probe_result_thresholds(
+                ok,
+                cfg.healthy_threshold,
+                cfg.unhealthy_threshold,
+            );
         }
         // Sleep the interval in 1s slices so config changes stop
         // the task promptly.
@@ -1709,25 +1836,27 @@ fn probe_loop(cfg: ProbeConfig, stop: Arc<AtomicBool>) {
     }
 }
 
-/// One active probe: resolve, TCP connect (3s), and for plain-HTTP
-/// upstreams a real `GET <path>` whose status must match
-/// `expected_status` (0 = any status < 500). HTTPS upstreams are
-/// probed at TCP level only — terminating TLS in the probe would
-/// need a second TLS stack; connect success still catches dead
-/// members, and passive health covers the rest. The SSRF guard
-/// applies exactly as at connect time: a blocked target is reported
-/// down without connecting.
+/// One active probe (phase 5 part 2): resolve, TCP connect, and
+/// a real `GET <path>` — over TLS for https upstreams (BoringSSL
+/// client, the same stack as the data plane; certificate chain +
+/// hostname verified unless `verify_tls` is off, IP-literal hosts
+/// skip only the name check, mirroring upstream_peer). The status
+/// must match `expected_status` (0 = any status < 500) and, when
+/// `expected_body` is set, the (de-chunked) response must contain
+/// it. `port` overrides the member port; `timeout` bounds
+/// connect, handshake and response. The SSRF guard applies
+/// exactly as at connect time: a blocked target is reported down
+/// without connecting.
 fn probe_one(cfg: &ProbeConfig, member: &Upstream) -> bool {
     use std::io::{Read, Write};
     // S3 pinning, same as the data plane: resolve ONCE, SSRF-check
-    // every resolved address, connect to that exact IP. The old
-    // shape checked one resolution (forward_target_error) and then
-    // connected to a second, unchecked one.
+    // every resolved address, connect to that exact IP.
     use std::net::ToSocketAddrs;
+    let probe_port = if cfg.port != 0 { cfg.port } else { member.port };
     let ips: Vec<IpAddr> = if let Ok(ip) = member.host.parse::<IpAddr>() {
         vec![ip]
     } else {
-        match (member.host.as_str(), member.port).to_socket_addrs() {
+        match (member.host.as_str(), probe_port).to_socket_addrs() {
             Ok(addrs) => {
                 let mut ips: Vec<IpAddr> = Vec::new();
                 for addr in addrs {
@@ -1744,16 +1873,51 @@ fn probe_one(cfg: &ProbeConfig, member: &Upstream) -> bool {
     let Ok(ip) = pinned_ip(&ips, cfg.allow_private, exempt) else {
         return false;
     };
-    let addr = SocketAddr::new(ip, member.port);
-    let timeout = Duration::from_secs(3);
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+    let addr = SocketAddr::new(ip, probe_port);
+    let timeout = cfg.timeout;
+    let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
         return false;
     };
-    if cfg.scheme == "https" {
-        return true;
-    }
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
+    // Box the plain/TLS stream behind one Read+Write.
+    trait ReadWrite: Read + Write {}
+    impl<T: Read + Write> ReadWrite for T {}
+    let mut stream: Box<dyn ReadWrite> = if cfg.scheme == "https" {
+        let mut builder =
+            match boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()) {
+                Ok(b) => b,
+                Err(_) => return false,
+            };
+        if cfg.verify_tls {
+            // SslConnector::builder alone loads no trust roots:
+            // without default verify paths (SSL_CERT_FILE /
+            // system store, exactly what Pingora's connector
+            // sets) every https probe would fail verification.
+            builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+            if builder.set_default_verify_paths().is_err() {
+                return false;
+            }
+        } else {
+            builder.set_verify(boring::ssl::SslVerifyMode::NONE);
+        }
+        let connector = builder.build();
+        let mut conf = match connector.configure() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        // IP-literal SNI can never hostname-match (see
+        // upstream_peer); chain verification still applies.
+        if !cfg.verify_tls || member.host.parse::<IpAddr>().is_ok() {
+            conf.set_verify_hostname(false);
+        }
+        match conf.connect(&member.host, stream) {
+            Ok(tls) => Box::new(tls),
+            Err(_) => return false,
+        }
+    } else {
+        Box::new(stream)
+    };
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: PingoraProxyManager-HealthCheck\r\nConnection: close\r\n\r\n",
         cfg.path, member.host
@@ -1761,22 +1925,75 @@ fn probe_one(cfg: &ProbeConfig, member: &Upstream) -> bool {
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
-    let mut buf = [0u8; 1024];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return false,
-    };
-    let head = String::from_utf8_lossy(&buf[..n]);
-    let status: Option<u16> = head
+    // Bounded read: status line + enough body for the substring
+    // validator; a member streaming forever cannot pin the probe.
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() >= 65536 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if raw.is_empty() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let status: Option<u16> = text
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok());
-    match status {
+    let status_ok = match status {
         Some(code) if cfg.expected_status == 0 => code < 500,
         Some(code) => code == cfg.expected_status,
         None => false,
+    };
+    if !status_ok {
+        return false;
     }
+    if cfg.expected_body.is_empty() {
+        return true;
+    }
+    // Body = after the header block, de-chunked when needed so a
+    // substring split across chunks still matches.
+    let body = match text.split_once("\r\n\r\n") {
+        Some((head, rest)) => {
+            if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+                dechunk(rest)
+            } else {
+                rest.to_string()
+            }
+        }
+        None => return false,
+    };
+    body.contains(&cfg.expected_body)
+}
+
+/// Minimal HTTP chunked de-framing for the probe body validator.
+fn dechunk(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    loop {
+        let Some((line, after)) = rest.split_once("\r\n") else { break };
+        let Ok(size) = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)
+        else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let take = size.min(after.len());
+        out.push_str(&after[..take]);
+        rest = after[take..].strip_prefix("\r\n").unwrap_or(&after[take..]);
+    }
+    out
 }
 
 /// Segment-boundary location match: `/api` matches `/api` and
@@ -1836,6 +2053,8 @@ impl ProxyHttp for ManagerProxy {
             connect_attempts: 0,
             advance_candidate: false,
             connect_failure_marked: false,
+            lb_sticky_cookie: false,
+            lb_passive_max_fails: 1,
             websocket_support: false,
             compression_enabled: true,
             cache_headers_enabled: true,
@@ -2392,6 +2611,8 @@ impl ProxyHttp for ManagerProxy {
         ctx.upstream_mtls_enabled = entry.upstream_mtls_enabled;
         ctx.upstream_client_cert_id = entry.upstream_client_cert_id;
         ctx.proxy_host_id = entry.id;
+        ctx.lb_sticky_cookie = entry.lb_sticky_cookie;
+        ctx.lb_passive_max_fails = entry.lb_passive_max_fails.clamp(1, 100);
 
         ctx.grpc_request = entry.upstream_grpc
             && is_grpc_content_type(header_str(session, "content-type").as_deref());
@@ -2477,7 +2698,17 @@ impl ProxyHttp for ManagerProxy {
         } else {
             ip.and_then(crate::geoip::country)
         };
-        ctx.candidates = build_candidates(&entry, &path, ip, country.as_deref());
+        let sticky = if entry.lb_sticky_cookie {
+            sticky_cookie_value(header_str(session, "cookie").as_deref())
+        } else {
+            None
+        };
+        ctx.candidates =
+            build_candidates_sticky(&entry, &path, ip, country.as_deref(), sticky.as_deref());
+        if ctx.candidates.is_empty() && !entry.upstreams.is_empty() {
+            // Every pool member drained (phase 5 part 2).
+            ctx.error_override = Some(503);
+        }
         if let Some(first) = ctx.candidates.first() {
             ctx.upstream = Some((first.scheme.clone(), first.host.clone(), first.port));
             if let Some(member) = &first.member {
@@ -2645,7 +2876,9 @@ impl ProxyHttp for ManagerProxy {
         // error_while_proxy retry of a stale pooled connection)
         // re-serve the current candidate.
         let allow_private = self.snapshot.read().unwrap().allow_private_upstreams;
-        ctx.error_override = None;
+        if !ctx.candidates.is_empty() {
+            ctx.error_override = None;
+        }
         ctx.connect_failure_marked = false;
         let start = if ctx.advance_candidate {
             ctx.next_candidate
@@ -2666,7 +2899,7 @@ impl ProxyHttp for ManagerProxy {
                 log::warn!("upstream DNS resolution failed for {}", cand.host);
                 saw_dns_failure = true;
                 if let Some(member) = &cand.member {
-                    member.mark_connect_failure(Instant::now());
+                    member.mark_passive_failure(Instant::now(), ctx.lb_passive_max_fails);
                 }
                 continue;
             };
@@ -2846,9 +3079,35 @@ impl ProxyHttp for ManagerProxy {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        // The upstream answered (any status): the pool member is up.
+        // Passive failover (phase 5 part 2): a 5xx answer counts
+        // toward ejection (lb_passive_max_fails, then backoff) —
+        // the member is no longer declared healthy on a 5xx. Any
+        // other status proves the member up and resets counters.
+        // Note: Pingora 0.9.1 cannot retry a request once the
+        // response header exists, so 5xx failover applies to
+        // subsequent requests; in-request retry covers the
+        // connect phase and pre-response read timeouts.
         if let Some(member) = &ctx.lb_member {
-            member.mark_success();
+            if upstream_response.status.as_u16() >= 500 {
+                member.mark_passive_failure(Instant::now(), ctx.lb_passive_max_fails);
+            } else {
+                member.mark_success();
+            }
+        }
+        // Sticky cookie (opt-in): pin the client to the member
+        // that actually answered. HttpOnly + SameSite=Lax, Secure
+        // on TLS downstream; no expiry = session cookie.
+        if ctx.lb_sticky_cookie && ctx.lb_member.is_some() {
+            if let Some((_, host, port)) = &ctx.upstream {
+                let secure = if self.tls { "; Secure" } else { "" };
+                let _ = upstream_response.append_header(
+                    "Set-Cookie",
+                    format!(
+                        "{STICKY_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax{secure}",
+                        sticky_value(host, *port)
+                    ),
+                );
+            }
         }
         if self.tls && ctx.hsts {
             upstream_response
@@ -3108,7 +3367,7 @@ impl ProxyHttp for ManagerProxy {
     ) -> Box<Error> {
         if is_connect_phase_error(e.etype()) {
             if let Some(member) = &ctx.lb_member {
-                member.mark_connect_failure(Instant::now());
+                member.mark_passive_failure(Instant::now(), ctx.lb_passive_max_fails);
                 ctx.connect_failure_marked = true;
             }
         }
@@ -3129,6 +3388,62 @@ impl ProxyHttp for ManagerProxy {
             );
         }
         e.set_retry(retry);
+        e
+    }
+
+    /// Error after connect (phase 5 part 2): an upstream read
+    /// timeout counts toward passive ejection, and the request
+    /// retries on the NEXT candidate (the failed member is
+    /// excluded — advance_candidate walks the ordered list past
+    /// it, the select_with equivalent in PPM's own pool) only
+    /// when safe: idempotent method, retry buffer intact, no
+    /// response written downstream yet, attempt budget left.
+    /// Non-idempotent requests are never replayed. Other errors
+    /// keep Pingora's default policy (reused-connection retry
+    /// for idempotent methods, same member).
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut Session,
+        mut e: Box<Error>,
+        ctx: &mut Self::CTX,
+        client_reused: bool,
+    ) -> Box<Error> {
+        let upstream_read_timeout = matches!(e.esource(), pingora::ErrorSource::Upstream)
+            && matches!(e.etype(), pingora::ErrorType::ReadTimedout);
+        if upstream_read_timeout {
+            if let Some(member) = &ctx.lb_member {
+                member.mark_passive_failure(Instant::now(), ctx.lb_passive_max_fails);
+                ctx.connect_failure_marked = true;
+            }
+            let remaining = ctx.candidates.len().saturating_sub(ctx.next_candidate);
+            let safe_retry = session.req_header().method.is_idempotent()
+                && !session.as_ref().retry_buffer_truncated()
+                && session.response_written().is_none()
+                && remaining > 0
+                && ctx.connect_attempts < ctx.candidates.len().min(MAX_CONNECT_ATTEMPTS);
+            if safe_retry {
+                ctx.advance_candidate = true;
+                log::warn!(
+                    "upstream read timeout; retrying next pool member (attempt {} of {})",
+                    ctx.connect_attempts + 1,
+                    ctx.candidates.len().min(MAX_CONNECT_ATTEMPTS)
+                );
+                e.set_retry(true);
+                return e;
+            }
+            e.set_retry(false);
+            return e;
+        }
+        // Pingora's default policy, verbatim.
+        let mut e = e.more_context(format!("Peer: {peer}"));
+        if !session.req_header().method.is_idempotent()
+            || session.as_ref().retry_buffer_truncated()
+        {
+            e.set_retry(false);
+        } else {
+            e.retry.decide_reuse(client_reused);
+        }
         e
     }
 
@@ -3159,9 +3474,10 @@ impl ProxyHttp for ManagerProxy {
                             | ConnectNoRoute
                             | ConnectError
                             | SocketError
+                            | ReadTimedout
                     )
                 {
-                    member.mark_connect_failure(Instant::now());
+                    member.mark_passive_failure(Instant::now(), ctx.lb_passive_max_fails);
                 }
             }
         }
@@ -3595,6 +3911,8 @@ mod tests {
             upstreams: Vec::new(),
             lb_algorithm: "round_robin".into(),
             health_check: Default::default(),
+            lb_sticky_cookie: false,
+            lb_passive_max_fails: 1,
             geo_rules: Vec::new(),
             ddos_protection: true,
             ddos_rate_per_minute: None,
@@ -3683,6 +4001,7 @@ mod tests {
                 host: format!("10.0.0.{}", i + 1),
                 port: 8080,
                 weight: *w,
+                drain: false,
             })
             .collect();
         let states = members
@@ -3906,6 +4225,88 @@ mod tests {
     }
 
     #[test]
+    fn passive_threshold_counts_consecutive_failures() {
+        // Phase 5 part 2: 5xx/read-timeout/connect share one
+        // counter; ejection only at the configured threshold.
+        let m = MemberState::new();
+        let now = Instant::now();
+        m.mark_passive_failure(now, 3);
+        m.mark_passive_failure(now, 3);
+        assert!(m.is_healthy(now), "below threshold stays in rotation");
+        m.mark_success();
+        m.mark_passive_failure(now, 3);
+        m.mark_passive_failure(now, 3);
+        assert!(m.is_healthy(now), "success reset the counter");
+        m.mark_passive_failure(now, 3);
+        assert!(!m.is_healthy(now), "third consecutive failure ejects");
+        assert!(m.is_healthy(now + Duration::from_secs(31)), "30s backoff");
+    }
+
+    #[test]
+    fn probe_thresholds_are_configurable() {
+        let m = MemberState::new();
+        let now = Instant::now();
+        for _ in 0..2 {
+            m.probe_result_thresholds(false, 2, 3);
+        }
+        assert!(m.is_healthy(now));
+        m.probe_result_thresholds(false, 2, 3);
+        assert!(!m.is_healthy(now), "3 failures mark down");
+        m.probe_result_thresholds(true, 2, 3);
+        assert!(!m.is_healthy(now), "1 success < healthy_threshold 2");
+        m.probe_result_thresholds(true, 2, 3);
+        assert!(m.is_healthy(now), "2 successes mark up");
+    }
+
+    #[test]
+    fn drain_excludes_member_and_all_drained_is_empty() {
+        let mut h = host(vec![]);
+        h.id = 4243;
+        h.upstreams = vec![
+            Upstream { host: "10.0.0.1".into(), port: 8080, weight: 1, drain: true },
+            Upstream { host: "10.0.0.2".into(), port: 8080, weight: 1, drain: false },
+        ];
+        for _ in 0..10 {
+            let c = build_candidates(&h, "/", None, None);
+            assert_eq!(c.len(), 1, "drained member is not even a fallback");
+            assert_eq!(c[0].host, "10.0.0.2");
+        }
+        h.upstreams[1].drain = true;
+        assert!(build_candidates(&h, "/", None, None).is_empty());
+    }
+
+    #[test]
+    fn sticky_cookie_pins_and_falls_back_when_down() {
+        let mut h = host(vec![]);
+        h.id = 4244;
+        h.upstreams = vec![
+            Upstream { host: "10.0.0.1".into(), port: 8080, weight: 1, drain: false },
+            Upstream { host: "10.0.0.2".into(), port: 8080, weight: 1, drain: false },
+        ];
+        let v = sticky_value("10.0.0.2", 8080);
+        assert_eq!(sticky_cookie_value(Some(&format!("a=1; PPM_STICKY={v}; b=2"))), Some(v.clone()));
+        assert_eq!(sticky_cookie_value(Some("PPM_STICKY=")), None);
+        assert_eq!(sticky_cookie_value(None), None);
+        for _ in 0..10 {
+            let c = build_candidates_sticky(&h, "/", None, None, Some(&v));
+            assert_eq!(c[0].host, "10.0.0.2", "sticky member first");
+        }
+        // Member down: sticky no longer pins, algorithm picks.
+        member_state(4244, "10.0.0.2", 8080).mark_passive_failure(Instant::now(), 1);
+        let c = build_candidates_sticky(&h, "/", None, None, Some(&v));
+        assert_eq!(c[0].host, "10.0.0.1");
+        // Unknown value: ignored.
+        let c = build_candidates_sticky(&h, "/", None, None, Some("deadbeefdeadbeef"));
+        assert_eq!(c.len(), 2);
+    }
+
+    #[test]
+    fn probe_dechunk_joins_split_body() {
+        assert_eq!(dechunk("4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"), "Wikipedia");
+        assert_eq!(dechunk("garbage"), "");
+    }
+
+    #[test]
     fn geo_rule_beats_pool_and_location_beats_geo() {
         let mut h = host(vec![]);
         h.id = 4242; // registry key unique to this test
@@ -3914,11 +4315,13 @@ mod tests {
                 host: "10.0.0.1".into(),
                 port: 8080,
                 weight: 1,
+                drain: false,
             },
             Upstream {
                 host: "10.0.0.2".into(),
                 port: 8080,
                 weight: 1,
+                drain: false,
             },
         ];
         h.geo_rules = vec![GeoRule {
