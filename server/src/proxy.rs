@@ -109,7 +109,9 @@ fn client_ip(session: &Session) -> Option<IpAddr> {
     session
         .client_addr()
         .and_then(|a| a.as_inet())
-        .map(|inet| inet.ip())
+        // Bare IP only, never ip:port; an IPv4-mapped IPv6 peer
+        // is canonicalized to the plain IPv4 form.
+        .map(|inet| inet.ip().to_canonical())
 }
 
 /// Common exploit patterns (checked against the lowercased,
@@ -586,8 +588,10 @@ fn sanitize_upstream_headers(
         if proto == "https" { "on" } else { "off" },
     )?;
     if let Some(ip) = ip {
-        req.insert_header("X-Forwarded-For", ip.to_string())?;
-        req.insert_header("X-Real-IP", ip.to_string())?;
+        // Bare IP, no port, no IPv6 brackets (IpAddr Display).
+        let ip = ip.to_canonical().to_string();
+        req.insert_header("X-Forwarded-For", ip.clone())?;
+        req.insert_header("X-Real-IP", ip)?;
     }
     if strip_auth {
         let _ = req.remove_header("authorization");
@@ -1920,7 +1924,7 @@ impl ProxyHttp for ManagerProxy {
         // host, after DDoS/bot/access-list/branding gates so host
         // policy always applies first. Panel, access-listed,
         // branded and geo-routed hosts bypass (their answers can
-        // vary by caller); credential/conditional/range requests
+        // vary by caller); credential/conditional/If-Range requests
         // bypass inside request_eligible. Eligible requests only
         // capture the key here — Pingora's cache lookup runs
         // after request_filter via request_cache_filter.
@@ -1931,15 +1935,21 @@ impl ProxyHttp for ManagerProxy {
             && !entry.branding_enabled
             && entry.geo_rules.is_empty()
         {
+            // A plain Range stays eligible (206 served from
+            // cache); conditional and If-Range requests bypass.
             let eligible = httpcache::request_eligible(
                 &ctx.request_method,
                 ctx.request_has_authorization,
                 ctx.request_has_cookie,
-                ctx.request_has_range,
                 session.get_header(http::header::IF_NONE_MATCH).is_some()
                     || session
                         .get_header(http::header::IF_MODIFIED_SINCE)
+                        .is_some()
+                    || session.get_header(http::header::IF_MATCH).is_some()
+                    || session
+                        .get_header(http::header::IF_UNMODIFIED_SINCE)
                         .is_some(),
+                session.get_header(http::header::IF_RANGE).is_some(),
                 session.get_header(http::header::UPGRADE).is_some(),
                 header_str(session, "cache-control").as_deref(),
             );
@@ -1952,7 +1962,7 @@ impl ProxyHttp for ManagerProxy {
                 ctx.cache_host_id = entry.id;
             } else {
                 ctx.cache_status = Some("BYPASS");
-                httpcache::note_bypass();
+                httpcache::note_bypass(entry.id);
             }
         }
         // Mark the panel-managed host (id carried in the snapshot from
@@ -1994,6 +2004,14 @@ impl ProxyHttp for ManagerProxy {
         ctx: &mut Self::CTX,
     ) -> Result<pingora_cache::CacheKey> {
         let key = ctx.cache_key.clone().unwrap_or_default();
+        // Phase 2 predictor: Pingora bypasses the lookup for
+        // remembered-uncacheable keys right after this callback;
+        // surface that as BYPASS (a response that becomes
+        // cacheable re-labels itself MISS via cache_miss).
+        if httpcache::predicted_uncacheable(&key, ctx.cache_host_id) {
+            ctx.cache_status = Some("BYPASS");
+            httpcache::note_predictor_bypass(ctx.cache_host_id);
+        }
         Ok(pingora_cache::CacheKey::new(
             key,
             ctx.cache_host_id.to_string(),
@@ -2002,7 +2020,7 @@ impl ProxyHttp for ManagerProxy {
 
     fn cache_miss(&self, session: &mut Session, ctx: &mut Self::CTX) {
         ctx.cache_status = Some("MISS");
-        httpcache::note_miss();
+        httpcache::note_miss(ctx.cache_host_id);
         session.cache.cache_miss();
     }
 
@@ -2015,7 +2033,10 @@ impl ProxyHttp for ManagerProxy {
         ctx: &mut Self::CTX,
     ) -> Result<Option<pingora_cache::ForcedFreshness>> {
         ctx.cache_status = Some(if is_fresh { "HIT" } else { "STALE" });
-        httpcache::note_hit();
+        httpcache::note_hit(ctx.cache_host_id);
+        if ctx.request_has_range {
+            httpcache::note_range_hit(ctx.cache_host_id);
+        }
         Ok(None)
     }
 
@@ -2084,7 +2105,7 @@ impl ProxyHttp for ManagerProxy {
                 if let Some(key) = &ctx.cache_key {
                     httpcache::register(key, ctx.cache_host_id);
                 }
-                httpcache::note_store();
+                httpcache::note_store(ctx.cache_host_id);
                 let now = std::time::SystemTime::now();
                 Ok(RespCacheable::Cacheable(pingora_cache::CacheMeta::new(
                     now + ttl,
@@ -3210,6 +3231,28 @@ mod tests {
             get("x-forwarded-host"),
             Some("mail.example.com".to_string())
         );
+    }
+
+    #[test]
+    fn forwarded_for_is_bare_ip_ipv4_and_ipv6() {
+        // Regression (backend group): X-Forwarded-For / X-Real-IP
+        // must be the bare IP — never ip:port, never [ipv6]:port.
+        for (peer, expected) in [
+            ("203.0.113.9", "203.0.113.9"),
+            ("2001:db8::1", "2001:db8::1"),
+            ("::ffff:203.0.113.9", "203.0.113.9"),
+        ] {
+            let mut req = RequestHeader::build(http::Method::GET, b"/", None).unwrap();
+            req.insert_header("X-Forwarded-For", "6.6.6.6:1234").unwrap();
+            let ip: IpAddr = peer.parse().unwrap();
+            sanitize_upstream_headers(&mut req, "https", "app.example.com", 443, Some(ip), false)
+                .unwrap();
+            for name in ["x-forwarded-for", "x-real-ip"] {
+                let value = req.headers.get(name).unwrap().to_str().unwrap();
+                assert_eq!(value, expected, "{name} for peer {peer}");
+                assert_eq!(value.parse::<IpAddr>().unwrap().to_string(), expected);
+            }
+        }
     }
 
     #[test]

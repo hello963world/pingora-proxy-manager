@@ -17,7 +17,8 @@ import {
 import { Card, CardDescription, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
-import { api } from "../api/client";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { api, type CacheStats } from "../api/client";
 import type { SystemHistoryPoint, SystemInfo } from "../api/types";
 import { CfIcon } from "../components/CfIcon";
 import { Button, Segmented } from "../components/primitives";
@@ -569,6 +570,7 @@ export function MonitoringPage() {
 	const { t, lang } = useLocale();
 	const intl = localeMeta(lang)?.intl ?? "en-US";
 	const [sys, setSys] = useState<SystemInfo | null>(null);
+	const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
 	const [range, setRange] = useState<RangeKey>("5");
 	const [live, setLive] = useState(false);
 	const [history, setHistory] = useState<SystemHistoryPoint[] | null>(null);
@@ -599,6 +601,11 @@ export function MonitoringPage() {
 	useEffect(() => {
 		if (!liveAllowed && live) setLive(false);
 	}, [liveAllowed, live]);
+	const nf = useMemo(() => new Intl.NumberFormat(intl), [intl]);
+	const decimal = useMemo(
+		() => new Intl.NumberFormat(intl, { maximumFractionDigits: 2 }),
+		[intl],
+	);
 	const clockFmt = useMemo(
 		() => new Intl.DateTimeFormat(intl, { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
 		[intl],
@@ -620,6 +627,32 @@ export function MonitoringPage() {
 			} catch {
 				if (alive && !sysRef.current) setLoadError(true);
 				/* otherwise keep the last good payload */
+			}
+		};
+		fetchOnce();
+		const id = window.setInterval(fetchOnce, 10000);
+		const onVisible = () => {
+			if (!document.hidden) fetchOnce();
+		};
+		document.addEventListener("visibilitychange", onVisible);
+		return () => {
+			alive = false;
+			window.clearInterval(id);
+			document.removeEventListener("visibilitychange", onVisible);
+		};
+	}, [retryKey]);
+
+	/* HTTP cache per-host counters: same 10s poll discipline as the
+	   system tiles, last good payload kept on error. */
+	useEffect(() => {
+		let alive = true;
+		const fetchOnce = async () => {
+			if (document.hidden) return;
+			try {
+				const data = await api.cacheStats();
+				if (alive) setCacheStats(data);
+			} catch {
+				/* keep the last good payload */
 			}
 		};
 		fetchOnce();
@@ -890,6 +923,59 @@ export function MonitoringPage() {
 						windowSec={rangeSec}
 					/>
 				</div>
+				<Card>
+					<CardHeader className="border-b px-[18px] py-3">
+						<CardTitle className="flex items-center gap-2 text-[14px]">
+							<IconDatabase size={18} stroke={1.5} className="shrink-0 text-icon" />
+							{t("cacheMonitoringTitle")}
+						</CardTitle>
+						<CardDescription className="text-xs">{t("cacheMonitoringDesc")}</CardDescription>
+					</CardHeader>
+					<CardPanel className="overflow-hidden p-0">
+						{cacheStats === null ? (
+							<div className="p-[18px]">
+								<Skeleton className="h-[120px] w-full rounded-[9px]" />
+							</div>
+						) : cacheStats.hosts.length === 0 ? (
+							<ChartEmpty />
+						) : (
+							<Table>
+								<TableHeader>
+									<TableRow>
+										<TableHead>{t("cacheHost")}</TableHead>
+										<TableHead>{t("cacheEntries")}</TableHead>
+										<TableHead>{t("cacheHits")}</TableHead>
+										<TableHead>{t("cacheMisses")}</TableHead>
+										<TableHead>{t("cacheHitRatio")}</TableHead>
+										<TableHead>{t("cacheRangeHits")}</TableHead>
+										<TableHead>{t("cachePredictor")}</TableHead>
+									</TableRow>
+								</TableHeader>
+								<TableBody>
+									{cacheStats.hosts.map((host) => (
+										<TableRow key={host.host_id}>
+											<TableCell>
+												<span dir="ltr" className="block max-w-[360px] truncate font-medium">
+													{host.domains.join(", ") || `#${host.host_id}`}
+												</span>
+											</TableCell>
+											<TableCell className="tabular-nums">{nf.format(host.entries)}</TableCell>
+											<TableCell className="tabular-nums">{nf.format(host.hits)}</TableCell>
+											<TableCell className="tabular-nums">{nf.format(host.misses)}</TableCell>
+											<TableCell className="tabular-nums">
+												{decimal.format(Math.min(Math.max(host.hit_ratio, 0), 1) * 100)}%
+											</TableCell>
+											<TableCell className="tabular-nums">{nf.format(host.range_hits)}</TableCell>
+											<TableCell className="tabular-nums">
+												{nf.format(host.predictor_bypasses)}
+											</TableCell>
+										</TableRow>
+									))}
+								</TableBody>
+							</Table>
+						)}
+					</CardPanel>
+				</Card>
 					</>
 				)}
 			</div>

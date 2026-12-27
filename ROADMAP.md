@@ -11,9 +11,9 @@ repo already builds against it, so no upgrade was needed).
 | HTTP/1.1 + HTTP/2 proxy, TLS termination (BoringSSL), per-SNI certs | Done (data plane, dynamic cert store) |
 | Load balancing (round-robin/weighted/least-conn/IP-hash, health checks) | Done (own pool on Pingora peers) |
 | Native HTTP cache (`pingora-cache`: HttpCache, MemCache, simple_lru eviction, CacheLock, stale windows, revalidation) | **Done in 0.1.3** (per-host opt-in + Cache page) |
-| Cache predictor (`predictor::Predictor`) | Not wired — phase 2 |
-| File-backed cache storage (custom `Storage` impl; upstream MemCache is in-memory) | Not present — phase 2 |
-| Range serving from cache (native range filter) | Partial: Range requests bypass; phase 2 |
+| Cache predictor (`predictor::Predictor`) | **Done in 0.1.4** (bypass counted global + per-host) |
+| File-backed cache storage (custom `Storage` impl; upstream MemCache is in-memory) | **Done in 0.1.4** (`PPM_HTTP_CACHE_DIR`, restart persistence) |
+| Range serving from cache (native range filter) | **Done in 0.1.4** (Range eligible, If-Range bypasses, 206 from cache) |
 | Upstream connection pooling / keepalive tuning | Defaults only — phase 3 |
 | HTTP/2 upstream, gRPC proxying | Not exposed — phase 3 |
 | TCP/UDP proxy (`pingora` L4) | TCP streams done; UDP not — phase 3 |
@@ -25,7 +25,7 @@ repo already builds against it, so no upgrade was needed).
 
 ## Phases
 
-### Phase 1 — 0.1.3 (current)
+### Phase 1 — 0.1.3 (done)
 Native Pingora cache + independent Cache panel page (stats,
 per-host opt-in/TTL, purge all/host/URL), fa/en, release images
 amd64+arm64, deploy to all panels.
@@ -33,13 +33,16 @@ Acceptance: cargo test + frontend build green; functional
 HIT/MISS/purge/private/Set-Cookie proof; visual check of the
 Cache page; live version evidence on every panel.
 
-### Phase 2 — Cache depth
+### Phase 2 — 0.1.4 Cache depth (done)
 Cache predictor wiring, range-from-cache, optional file-backed
-storage with a size cap and restart persistence, per-host cache
-metrics in Monitoring.
-Acceptance: range request served from cache with correct
-206/Content-Range; predictor bypass measured; cache survives
-restart when file storage is enabled.
+storage (`PPM_HTTP_CACHE_DIR`) with a size cap and restart
+persistence, per-host cache metrics in Monitoring; bare-IP
+`X-Forwarded-For`/`X-Real-IP` regression fix.
+Acceptance met: range request served from cache with correct
+206/Content-Range (functional fixture, upstream hit once);
+predictor bypass measured (`predictor_bypasses` counter +
+BYPASS label); cache survives restart (SIGKILL) when file
+storage is enabled, purge after restart removes the entry.
 
 ### Phase 3 — Protocol depth
 Upstream HTTP/2 + gRPC toggle per host, connection-pool tuning

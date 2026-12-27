@@ -537,13 +537,23 @@ pub async fn http_cache_stats_h(
         .iter()
         .map(|h| {
             let id = h["id"].as_i64().unwrap_or(0);
-            json!({
+            let mut host = json!({
                 "host_id": id,
                 "domains": h["domain_names"].clone(),
                 "enabled": h["http_cache_enabled"].as_bool().unwrap_or(false),
                 "ttl_secs": h["http_cache_ttl_secs"].as_u64().unwrap_or(300),
-                "entries": crate::httpcache::host_entries(id),
-            })
+            });
+            // Per-host counters: hits/misses/stores/bypasses/
+            // range_hits/predictor_bypasses/hit_ratio/entries.
+            if let (Some(host_obj), Some(counters)) = (
+                host.as_object_mut(),
+                crate::httpcache::host_stats(id).as_object(),
+            ) {
+                for (k, v) in counters {
+                    host_obj.insert(k.clone(), v.clone());
+                }
+            }
+            host
         })
         .collect();
     stats["hosts"] = json!(hosts);

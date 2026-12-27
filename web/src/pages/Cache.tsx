@@ -470,6 +470,28 @@ export function CachePage() {
 											label={t("cacheMaxEntrySize")}
 											value={formatBytes(stats.max_entry_bytes)}
 										/>
+										<DetailRow
+											icon={<IconBolt size={16} stroke={1.5} />}
+											label={t("cachePredictor")}
+											value={nf.format(stats.predictor_bypasses)}
+										/>
+										<DetailRow
+											icon={<IconRoute size={16} stroke={1.5} />}
+											label={t("cacheRangeHits")}
+											value={nf.format(stats.range_hits)}
+										/>
+										<DetailRow
+											icon={<IconArchive size={16} stroke={1.5} />}
+											label={t("cachePersistent")}
+											value={stats.persistent ? t("cachePersistentYes") : t("cachePersistentNo")}
+										/>
+										{stats.storage_dir && (
+											<DetailRow
+												icon={<IconDatabase size={16} stroke={1.5} />}
+												label={t("cacheStorageDir")}
+												value={stats.storage_dir}
+											/>
+										)}
 									</div>
 									<Button variant="outline-danger" disabled={purgingAll} onClick={() => setConfirmPurgeAll(true)}>
 										<IconEraser size={16} stroke={1.5} />
@@ -565,6 +587,9 @@ export function CachePage() {
 												<TableHead>{t("cacheEnabled")}</TableHead>
 												<TableHead>{t("cacheTtl")}</TableHead>
 												<TableHead>{t("cacheEntries")}</TableHead>
+												<TableHead>{t("cacheHits")}</TableHead>
+												<TableHead>{t("cacheMisses")}</TableHead>
+												<TableHead>{t("cacheHitRatio")}</TableHead>
 												<TableHead>{t("actions")}</TableHead>
 											</TableRow>
 										</TableHeader>
@@ -625,6 +650,11 @@ export function CachePage() {
 															</div>
 														</TableCell>
 														<TableCell className="tabular-nums">{nf.format(host.entries)}</TableCell>
+														<TableCell className="tabular-nums">{nf.format(host.hits)}</TableCell>
+														<TableCell className="tabular-nums">{nf.format(host.misses)}</TableCell>
+														<TableCell className="tabular-nums">
+															{decimal.format(Math.min(Math.max(host.hit_ratio, 0), 1) * 100)}%
+														</TableCell>
 														<TableCell>
 															<Button
 																variant="outline-danger"

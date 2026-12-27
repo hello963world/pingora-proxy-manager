@@ -983,11 +983,20 @@ export interface CacheHostStats {
 	enabled: boolean;
 	ttl_secs: number;
 	entries: number;
+	hits: number;
+	misses: number;
+	stores: number;
+	bypasses: number;
+	range_hits: number;
+	predictor_bypasses: number;
+	hit_ratio: number;
 }
 
-/** GET /api/cache/stats: live counters of the shared in-memory HTTP
+/** GET /api/cache/stats: live counters of the shared HTTP
     response cache. `hit_ratio` is 0..1; `backend` / `storage` /
-    `eviction` are the engine's own identifiers, shown verbatim. */
+    `eviction` / `predictor` are the engine's own identifiers,
+    shown verbatim. `persistent` + `storage_dir` report the
+    optional file-backed storage (PPM_HTTP_CACHE_DIR). */
 export interface CacheStats {
 	entries: number;
 	bytes: number;
@@ -995,10 +1004,16 @@ export interface CacheStats {
 	hits: number;
 	misses: number;
 	stores: number;
+	bypasses: number;
+	range_hits: number;
+	predictor_bypasses: number;
 	evictions: number;
 	hit_ratio: number;
 	backend: string;
 	storage: string;
+	storage_dir: string | null;
+	persistent: boolean;
+	predictor: string;
 	eviction: string;
 	max_entry_bytes: number;
 	hosts: CacheHostStats[];

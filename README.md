@@ -167,7 +167,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(Prebuilt tarballs are the 0.1.3 release.)
+(Prebuilt tarballs are the 0.1.4 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -176,7 +176,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.1.3 .
+docker build -t pingora-proxy-manager:0.1.4 .
 docker compose up -d
 ```
 
@@ -199,12 +199,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.1.3 .
+docker build -t pingora-proxy-manager:0.1.4 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.1.3
+  pingora-proxy-manager:0.1.4
 ```
 
 ## CLI and MCP
@@ -272,10 +272,10 @@ responses. An upstream `Cache-Control` is never overridden.
 
 `http_cache_enabled` (default **off**, opt-in) enables Pingora's
 **native HTTP cache** (`pingora-cache` 0.9: the `HttpCache` state
-machine, `MemCache` storage, the official `simple_lru` eviction
-manager and `CacheLock` stampede protection — no hand-rolled
-store). Only public GET/HEAD responses are stored (never
-Authorization/Cookie/Range/conditional requests, never
+machine, the official `simple_lru` eviction manager, `CacheLock`
+stampede protection and the cacheability `Predictor` — no
+hand-rolled store). Only public GET/HEAD responses are stored
+(never Authorization/Cookie/conditional/If-Range requests, never
 Set-Cookie/`private`/`no-store`/`no-cache` responses or
 non-Accept-Encoding `Vary`). Freshness is upstream
 `s-maxage`/`max-age` capped by `http_cache_ttl_secs` (default
@@ -284,11 +284,28 @@ non-Accept-Encoding `Vary`). Freshness is upstream
 `CacheMeta`. Bodies are stored identity and compressed per hit.
 Responses carry `X-PPM-Cache: HIT|MISS|BYPASS|STALE` (and `Age`
 on hits). Global cap `PPM_HTTP_CACHE_MAX_MB` (default 256,
-0 disables), 8 MiB per entry, LRU eviction. The panel has an
-independent **Cache** page (live stats, per-host opt-in/TTL,
-purge all/per-host/per-URL). Admin API: `GET /api/cache/stats`,
-`POST /api/cache/purge`, `POST /api/cache/purge-url`,
-`POST /api/proxy-hosts/{id}/cache/purge`.
+0 disables), 8 MiB per entry, LRU eviction.
+
+Phase 2 (0.1.4) deepens the cache: **range-from-cache** (a
+`Range` request is cache-eligible; the full body is stored on a
+miss and `206`/`Content-Range` slices are served from cache,
+never re-compressed), the **predictor** (keys whose origin
+answered uncacheable bypass lookup next time; counted as
+`predictor_bypasses`), optional **file-backed storage**
+(`PPM_HTTP_CACHE_DIR=/data/http-cache`: one file per entry,
+atomic writes, same caps, entries survive restarts and the
+purge registry/LRU are rebuilt from disk at startup; unset
+keeps in-memory `MemCache`), and **per-host metrics**
+(hits/misses/stores/bypasses/range hits/predictor bypasses/hit
+ratio per host in `GET /api/cache/stats`, shown on the Cache
+page and in Monitoring). The panel has an independent **Cache**
+page (live stats, backend/predictor/range/persistence rows,
+per-host opt-in/TTL and counters, purge all/per-host/per-URL).
+Admin API: `GET /api/cache/stats`, `POST /api/cache/purge`,
+`POST /api/cache/purge-url`,
+`POST /api/proxy-hosts/{id}/cache/purge`. Upstream
+`X-Forwarded-For`/`X-Real-IP` always carry the bare client IP
+(no port, no IPv6 brackets).
 
 Two opt-in per-host switches default off:
 
@@ -367,7 +384,7 @@ Upgrading is rebuilding the image and recreating the container with the
 same volume; the database migrates itself on boot.
 
 Upgrade notes for the 2026-12-26 root-audit build (`cba6329`, still
-tagged `0.1.3`):
+tagged `0.1.4`):
 
 - Existing bot-challenge pass cookies are invalidated once; visitors
   solve one fresh challenge.
@@ -397,7 +414,7 @@ Design contract that lives in this repository: [ACME.md](ACME.md)
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 279 tests
+cd server && source build-env.sh && cargo test   # 285 tests
 cd web && npm ci && npm run build                # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios
