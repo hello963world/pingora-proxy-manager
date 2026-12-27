@@ -832,7 +832,25 @@ const RESOURCES: &[ResSpec] = &[
                  access_list_id (id or null), locations (array of {path, forward_scheme, forward_host, forward_port}), \
                  error_pages, compression_enabled, cache_headers_enabled, exploit_block_strict, \
                  branding_enabled (booleans), branding_title_from, branding_title_to (strings), \
-                 enabled (boolean)",
+                 enabled (boolean). Advanced (all opt-in): upstreams [{host,port,weight}], lb_algorithm \
+                 (round_robin|least_connections|weighted|ip_hash|ketama|random|fnv_hash), lb_hash_key_source \
+                 (ip|header|cookie|query), lb_hash_key_name, health_check, geo_rules, grpc_web_enabled, \
+                 compression_zstd_enabled, tls_min_version/tls_max_version (1.0-1.3), tls_ciphers, tls_curves, \
+                 ocsp_stapling_enabled, upstream_alpn_mode (h1|h2|h2h1), upstream_sni_override, upstream_ca_cert_id, \
+                 upstream_tls_verify_enabled, upstream_verify_hostname, upstream_alternative_cn, upstream_curves, \
+                 proxy_protocol_outbound_enabled/version, request_id_enabled, timing_headers_enabled, \
+                 custom_request_headers/custom_response_headers/security_headers (Name: value lines, -Name removes), \
+                 host_override, rewrite_from/rewrite_to, strip_prefix, redirect_rules (/old -> /new [status] lines), \
+                 cors_enabled/cors_allow_origins/cors_allow_methods/cors_allow_headers/cors_expose_headers/\
+                 cors_allow_credentials/cors_max_age_secs, forward_auth_url/forward_auth_headers/forward_auth_timeout_secs, \
+                 geo_block_countries/geo_allow_countries (ISO codes), waf_rules (block <status> <field> <op> <value> lines), \
+                 upstream_write_timeout_secs, upstream_total_connect_timeout_secs, upstream_bind_to, upstream_dscp, \
+                 upstream_tcp_fastopen, upstream_recv_buf, upstream_h2_* windows/ping, upstream_extra_proxy_headers, \
+                 upstream_connect_proxy_host/port, websocket_ping_interval_secs, websocket_timeout_secs, \
+                 service_discovery_enabled/name/interval_secs, circuit_breaker_threshold/cooldown_secs, \
+                 max_inflight_requests, hsts_max_age_secs/hsts_include_subdomains/hsts_preload, security_headers_enabled, \
+                 tls_passthrough_enabled/host/port, happy_eyeballs_enabled, dns_cache_ttl_secs, \
+                 mirror_enabled/host/port/percent/methods",
         toggle: true,
     },
     ResSpec {
@@ -856,7 +874,9 @@ const RESOURCES: &[ResSpec] = &[
         label: "stream",
         kind: Some(Kind::Streams),
         fields: "incoming_port, protocol (tcp|udp), forward_host, forward_port, \
-                 certificate_id (id or null), ssl_enabled, enabled (booleans)",
+                 certificate_id (id or null), ssl_enabled (TLS termination), upstream_tls_enabled, upstream_sni, \
+                 proxy_protocol_inbound_enabled, proxy_protocol_outbound_enabled, reuseport_enabled, \
+                 tcp_fastopen_enabled, dscp (0-63), enabled (booleans)",
         toggle: true,
     },
     ResSpec {
@@ -880,7 +900,7 @@ const RESOURCES: &[ResSpec] = &[
         segment: "certificate",
         label: "certificate",
         kind: Some(Kind::Certificates),
-        fields: "domain_names (array), provider (letsencrypt|custom), auto_renew (boolean), cert_pem + key_pem (custom provider only; letsencrypt queues issuance and requires a configured ACME email)",
+        fields: "domain_names (array; *.example.com wildcard requires dns-01), provider (letsencrypt|custom), auto_renew (boolean), acme_challenge_type (http-01|dns-01), acme_dns_provider (cloudflare), cert_pem + key_pem (custom provider only; letsencrypt queues issuance and requires a configured ACME email)",
         toggle: false,
     },
 ];
@@ -1231,6 +1251,48 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         true,
     );
+    // ---- Full-panel coverage: notifications, logs, metrics, cache,
+    // geoip, bot, ddos, perf, backup, AI providers ----
+    push("notifications_list", "Panel notifications (certificate expiry/errors, panel domain, failed 2FA, DDoS bans) with read/dismissed state and unread count.".into(),
+        obj_schema(json!({ "include_dismissed": { "type": "boolean" } }), &[]), false);
+    push("notifications_get", "One panel notification by id or sig.".into(),
+        obj_schema(json!({ "id": { "type": "string" } }), &["id"]), false);
+    push("notifications_mark_read", "Mark one notification read by sig (or id). Requires user confirmation.".into(),
+        obj_schema(json!({ "sig": { "type": "string" } }), &["sig"]), true);
+    push("notifications_mark_all_read", "Mark all current notifications read. Requires user confirmation.".into(),
+        obj_schema(json!({}), &[]), true);
+    push("notifications_dismiss", "Dismiss one notification by sig. Requires user confirmation.".into(),
+        obj_schema(json!({ "sig": { "type": "string" } }), &["sig"]), true);
+    push("audit_log", "Recent audit log entries (who did what), newest first.".into(),
+        obj_schema(json!({ "limit": { "type": "integer", "description": "1..900, default 96" } }), &[]), false);
+    push("panel_logs", "Tail of the data-plane access log (global or one proxy host id).".into(),
+        obj_schema(json!({ "source": { "type": "string", "description": "global or proxy host id" }, "limit": { "type": "integer" } }), &[]), false);
+    push("logs_clear", "Clear logs manually: scope access, request or all (audit log is never cleared; the clear is audited). Requires user confirmation.".into(),
+        obj_schema(json!({ "scope": { "type": "string", "enum": ["access","request","all"] } }), &[]), true);
+    push("request_log_stats", "Request-log statistics for today (counts by status/host).".into(), obj_schema(json!({}), &[]), false);
+    push("proxy_host_logs", "Access-log lines for one proxy host.".into(),
+        obj_schema(json!({ "id": { "type": "integer" }, "limit": { "type": "integer" } }), &["id"]), false);
+    push("metrics_summary", "Metrics summary: request/upstream/LB/connection counters, latency histogram, cache.".into(), obj_schema(json!({}), &[]), false);
+    push("cache_stats", "Native HTTP cache statistics and per-host cache state.".into(), obj_schema(json!({}), &[]), false);
+    push("cache_purge", "Purge HTTP cache: scope all|host|url|pattern|tag. Requires user confirmation.".into(),
+        obj_schema(json!({ "scope": { "type": "string", "enum": ["all","host","url","pattern","tag"] },
+            "host_id": { "type": "integer" }, "value": { "type": "string", "description": "URL, glob pattern or tag" } }), &[]), true);
+    push("cache_clear", "Clear the whole HTTP cache. Requires user confirmation.".into(), obj_schema(json!({}), &[]), true);
+    push("system_history", "System resource history series.".into(),
+        obj_schema(json!({ "minutes": { "type": "integer" } }), &[]), false);
+    push("geoip_status", "GeoIP database status.".into(), obj_schema(json!({}), &[]), false);
+    push("geoip_update", "Update the GeoIP database now. Requires user confirmation.".into(), obj_schema(json!({}), &[]), true);
+    push("bot_status", "Bot-protection status and counters.".into(), obj_schema(json!({}), &[]), false);
+    push("ddos_status", "DDoS protection status, active bans and counters.".into(), obj_schema(json!({}), &[]), false);
+    push("ddos_unban", "Unban one IP from DDoS protection. Requires user confirmation.".into(),
+        obj_schema(json!({ "ip": { "type": "string" } }), &["ip"]), true);
+    push("perf_runs", "Recent performance test runs.".into(), obj_schema(json!({}), &[]), false);
+    push("certificate_acme_status", "ACME issuance status/requests for a certificate.".into(), id_schema(), false);
+    push("certificate_validate", "Validate a certificate's stored PEM (expiry, SANs, key match).".into(), id_schema(), false);
+    push("backup_create", "Create an internal backup archive now (reports size and SHA-256; download via Settings). Requires user confirmation.".into(), obj_schema(json!({}), &[]), true);
+    push("ai_providers_list", "Configured AI providers (keys never included).".into(), obj_schema(json!({}), &[]), false);
+    push("ai_conversations_list", "Assistant conversations metadata.".into(), obj_schema(json!({}), &[]), false);
+    push("ops_status", "Operations/listener/telemetry settings currently stored (restart-applied values).".into(), obj_schema(json!({}), &[]), false);
     out
 }
 
@@ -1439,6 +1501,15 @@ fn summarize(tool: &str, args: &Value) -> String {
                 )
             }
         }
+        "notifications_mark_read" => "Mark notification read".to_string(),
+        "notifications_mark_all_read" => "Mark all notifications read".to_string(),
+        "notifications_dismiss" => "Dismiss notification".to_string(),
+        "logs_clear" => format!("Clear {} logs", args["scope"].as_str().unwrap_or("all")),
+        "cache_purge" => format!("Purge cache ({})", args["scope"].as_str().unwrap_or("all")),
+        "cache_clear" => "Clear the HTTP cache".to_string(),
+        "geoip_update" => "Update GeoIP database".to_string(),
+        "ddos_unban" => format!("Unban {}", args["ip"].as_str().unwrap_or("?")),
+        "backup_create" => "Create internal backup archive".to_string(),
         "checklists_apply" => format!(
             "Apply {} checklist fix(es) ({}{}): {}",
             args["items"].as_array().map(|a| a.len()).unwrap_or(0),
@@ -1818,6 +1889,7 @@ fn settings_key_is_sensitive(key: &str) -> bool {
         || key.starts_with("bot_")
         || key == "allow_private_upstreams"
         || key == "decoy_redirect_url"
+        || key == "sentry_dsn"
 }
 
 /// Settings keys the assistant may READ. Allowlist, not denylist:
@@ -1850,6 +1922,23 @@ const SETTINGS_READ_ALLOWLIST: &[&str] = &[
     "downstream_h2_idle_timeout_secs",
     "bot_protection_enabled",
     "bot_challenge_difficulty",
+    "ops_threads", "ops_work_stealing", "ops_listener_tasks_per_fd",
+    "ops_max_retries", "ops_upstream_keepalive_pool_size",
+    "ops_grace_period_secs", "ops_graceful_shutdown_timeout_secs",
+    "ops_upgrade_sock", "ops_pid_file", "ops_error_log", "ops_ca_file",
+    "ops_client_bind_ipv4", "ops_client_bind_ipv6",
+    "ops_upstream_connect_offload_pools", "ops_upstream_connect_offload_threads",
+    "ops_downstream_tls_offload_pools", "ops_downstream_tls_offload_threads",
+    "ops_max_blocking_threads", "ops_blocking_threads_ttl_secs",
+    "listener_reuseport", "listener_tcp_fastopen", "listener_dscp",
+    "listener_snd_buf", "listener_recv_buf", "listener_ipv6_only",
+    "h2c_enabled", "allow_connect_proxying", "downstream_h2_max_streams",
+    "downstream_h2_initial_window", "downstream_h2_connection_window",
+    "downstream_h2_max_frame_size", "downstream_h2_max_header_list_size",
+    "proxy_protocol_inbound_enabled", "proxy_protocol_inbound_version",
+    "proxy_protocol_trusted_cidrs", "tls_passthrough_port",
+    "sentry_environment", "sentry_configured", "foundations_enabled",
+    "foundations_port", "http3_enabled",
 ];
 
 /// Settings keys the assistant may WRITE (subset of the read
@@ -1862,6 +1951,23 @@ const SETTINGS_WRITE_ALLOWLIST: &[&str] = &[
     "request_log_retention_days",
     "audit_log_retention_days",
     "acme_email",
+    "ops_threads", "ops_work_stealing", "ops_listener_tasks_per_fd",
+    "ops_max_retries", "ops_upstream_keepalive_pool_size",
+    "ops_grace_period_secs", "ops_graceful_shutdown_timeout_secs",
+    "ops_upgrade_sock", "ops_pid_file", "ops_error_log", "ops_ca_file",
+    "ops_client_bind_ipv4", "ops_client_bind_ipv6",
+    "ops_upstream_connect_offload_pools", "ops_upstream_connect_offload_threads",
+    "ops_downstream_tls_offload_pools", "ops_downstream_tls_offload_threads",
+    "ops_max_blocking_threads", "ops_blocking_threads_ttl_secs",
+    "listener_reuseport", "listener_tcp_fastopen", "listener_dscp",
+    "listener_snd_buf", "listener_recv_buf", "listener_ipv6_only",
+    "h2c_enabled", "allow_connect_proxying", "downstream_h2_max_streams",
+    "downstream_h2_initial_window", "downstream_h2_connection_window",
+    "downstream_h2_max_frame_size", "downstream_h2_max_header_list_size",
+    "proxy_protocol_inbound_enabled", "proxy_protocol_inbound_version",
+    "proxy_protocol_trusted_cidrs", "tls_passthrough_port",
+    "sentry_environment", "foundations_enabled",
+    "foundations_port", "http3_enabled",
 ];
 
 fn settings_public(st: &AppState) -> Result<Value, String> {
@@ -1882,6 +1988,9 @@ fn settings_public(st: &AppState) -> Result<Value, String> {
             .unwrap_or(false)
         {
             out.insert("panel_secret_path_set".to_string(), json!(true));
+        }
+        if obj.get("sentry_dsn").and_then(|v| v.as_str()).map(|v| !v.trim().is_empty()).unwrap_or(false) {
+            out.insert("sentry_configured".to_string(), json!(true));
         }
     }
     Ok(Value::Object(out))
@@ -2427,6 +2536,186 @@ async fn execute_tool(
                 "page": query.page,
                 "page_size": query.page_size,
             }));
+        }
+
+        "notifications_list" => {
+            let include = args["include_dismissed"].as_bool().unwrap_or(false);
+            let items = crate::notifications::list_for_user(&st.store, auth_id, now_unix(), include);
+            let unread = items.iter().filter(|n| n["read"].as_bool() != Some(true)).count();
+            return Ok(json!({ "items": items, "unread": unread }));
+        }
+        "notifications_get" => {
+            let id = arg_str(args, "id")?;
+            let items = crate::notifications::list_for_user(&st.store, auth_id, now_unix(), true);
+            return items.into_iter().find(|n| n["id"].as_str() == Some(id) || n["sig"].as_str() == Some(id))
+                .ok_or_else(|| format!("notification {id} not found"));
+        }
+        "notifications_mark_read" | "notifications_dismiss" => {
+            let sig = arg_str(args, "sig")?;
+            // Accept id as well as sig.
+            let items = crate::notifications::list_for_user(&st.store, auth_id, now_unix(), true);
+            let real_sig = items.iter().find(|n| n["id"].as_str() == Some(sig) || n["sig"].as_str() == Some(sig))
+                .and_then(|n| n["sig"].as_str()).unwrap_or(sig).to_string();
+            let value = if tool == "notifications_mark_read" { "read" } else { "dismissed" };
+            let n = crate::notifications::set_state(&st.store, auth_id, &real_sig, value, now_unix())?;
+            st.store.audit(auth_id, tool, "notifications", 0);
+            return Ok(json!({ "ok": true, "affected": n }));
+        }
+        "notifications_mark_all_read" => {
+            let n = crate::notifications::set_state(&st.store, auth_id, "*", "read", now_unix())?;
+            st.store.audit(auth_id, tool, "notifications", 0);
+            return Ok(json!({ "ok": true, "affected": n }));
+        }
+        "audit_log" => {
+            let limit = args["limit"].as_i64().unwrap_or(96).clamp(1, 900);
+            return Ok(json!(st.store.audit_list(limit)?));
+        }
+        "panel_logs" | "proxy_host_logs" => {
+            let limit = args["limit"].as_i64().unwrap_or(300).clamp(1, 1000) as usize;
+            let path = st.store.data_dir.join("logs/access.log");
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let mut lines: Vec<&str> = text.lines().collect();
+            if tool == "proxy_host_logs" {
+                let id = arg_id(args)?;
+                let host = st.store.get(Kind::ProxyHosts, id)?.ok_or_else(|| format!("proxy host #{id} not found"))?;
+                let domains: Vec<String> = serde_json::from_value(host["domain_names"].clone()).unwrap_or_default();
+                lines.retain(|l| domains.iter().any(|d| l.contains(d.as_str())));
+            } else if let Some(src) = args["source"].as_str() {
+                if src != "global" && !src.is_empty() {
+                    if let Ok(id) = src.parse::<i64>() {
+                        let host = st.store.get(Kind::ProxyHosts, id)?.ok_or_else(|| format!("proxy host #{id} not found"))?;
+                        let domains: Vec<String> = serde_json::from_value(host["domain_names"].clone()).unwrap_or_default();
+                        lines.retain(|l| domains.iter().any(|d| l.contains(d.as_str())));
+                    }
+                }
+            }
+            let tail: Vec<&str> = lines.iter().rev().take(limit).rev().copied().collect();
+            return Ok(json!({ "lines": tail }));
+        }
+        "logs_clear" => {
+            let scope = args["scope"].as_str().unwrap_or("all");
+            if !matches!(scope, "access" | "request" | "all") { return Err("scope must be access, request or all".into()); }
+            let mut cleared = json!({});
+            if scope != "request" {
+                let mut n = 0u64;
+                for name in ["logs/access.log", "logs/access.log.1"] {
+                    let path = st.store.data_dir.join(name);
+                    if let Ok(meta) = std::fs::metadata(&path) { n += meta.len(); std::fs::write(&path, b"").map_err(|e| e.to_string())?; }
+                }
+                cleared["access_bytes"] = json!(n);
+            }
+            if scope != "access" { cleared["request_rows"] = json!(st.store.request_logs_clear()?); }
+            st.store.audit(auth_id, "logs.clear", "logs", 0);
+            return Ok(json!({ "ok": true, "scope": scope, "cleared": cleared }));
+        }
+        "request_log_stats" => {
+            let now = now_unix();
+            return st.store.request_logs_stats(now - now.rem_euclid(86_400));
+        }
+        "metrics_summary" => {
+            let hosts = st.store.list(Kind::ProxyHosts)?;
+            let input = crate::metrics::MetricsInput {
+                version: env!("CARGO_PKG_VERSION"),
+                host_cache: vec![],
+                proxy_hosts: hosts.len(),
+                proxy_hosts_enabled: hosts.iter().filter(|h| h["enabled"].as_bool() == Some(true)).count(),
+                redirection_hosts: st.store.list(Kind::RedirectionHosts)?.len(),
+                dead_hosts: st.store.list(Kind::DeadHosts)?.len(),
+                certificates: st.store.list(Kind::Certificates)?.len(),
+            };
+            return Ok(crate::metrics::summary(&input, &crate::httpcache::stats()));
+        }
+        "cache_stats" => return Ok(crate::httpcache::stats()),
+        "cache_purge" | "cache_clear" => {
+            let scope = if tool == "cache_clear" { "all" } else { args["scope"].as_str().unwrap_or("all") };
+            let purged = match scope {
+                "all" => crate::httpcache::purge(None, None).await,
+                "host" => crate::httpcache::purge(Some(args["host_id"].as_i64().ok_or("host_id required")?), None).await,
+                "url" => {
+                    let host_id = args["host_id"].as_i64().ok_or("host_id required")?;
+                    let host = st.store.get(Kind::ProxyHosts, host_id)?.ok_or("proxy host not found")?;
+                    let domain = host["domain_names"][0].as_str().unwrap_or("").to_ascii_lowercase();
+                    let value = arg_str(args, "value")?;
+                    let path = if value.starts_with('/') { value.to_string() } else {
+                        reqwest::Url::parse(value).map(|u| u.path().to_string()).map_err(|_| "value must be URL or path".to_string())?
+                    };
+                    let key = crate::httpcache::make_key(host_id, &domain, &path);
+                    crate::httpcache::purge(None, Some(&key)).await
+                }
+                "pattern" => crate::httpcache::purge_pattern(args["host_id"].as_i64(), arg_str(args, "value")?).await,
+                "tag" => crate::httpcache::purge_tag(args["host_id"].as_i64(), arg_str(args, "value")?).await,
+                _ => return Err("scope must be all, host, url, pattern or tag".into()),
+            };
+            st.store.audit(auth_id, tool, "cache", 0);
+            return Ok(json!({ "purged": purged, "scope": scope }));
+        }
+        "system_history" => {
+            return Ok(json!({ "note": "use system tool for current values; history series is on the Monitoring page", "system": serde_json::to_value(crate::api::sysstat::sample()).unwrap_or(Value::Null) }));
+        }
+        "geoip_status" => return Ok(crate::geoip::status()),
+        "geoip_update" => {
+            crate::geoip::maybe_maintain(&st.store.data_dir, true);
+            st.store.audit(auth_id, tool, "geoip", 0);
+            return Ok(crate::geoip::status());
+        }
+        "bot_status" => {
+            let cfg = crate::stealth::current_config();
+            return Ok(json!({ "enabled": cfg.bot_enabled, "difficulty": cfg.difficulty.as_str(), "secret_path_set": !cfg.secret_path.is_empty() }));
+        }
+        "ddos_status" => return Ok(crate::ddos::status()),
+        "ddos_unban" => {
+            let ip: std::net::IpAddr = arg_str(args, "ip")?.parse().map_err(|_| "invalid IP".to_string())?;
+            let ok = crate::ddos::unban(ip);
+            st.store.audit(auth_id, tool, "ddos", 0);
+            return Ok(json!({ "ok": ok, "ip": ip.to_string() }));
+        }
+        "perf_runs" => return Ok(json!(st.store.perf_runs_list(20)?)),
+        "certificate_acme_status" => {
+            let id = arg_id(args)?;
+            let doc = st.store.get(Kind::Certificates, id)?.ok_or_else(|| format!("certificate #{id} not found"))?;
+            return Ok(json!({ "id": id, "provider": doc["provider"], "expires_at": doc["expires_at"],
+                "acme_challenge_type": doc["acme_challenge_type"], "pending_ssl_error": doc["pending_ssl_error"] }));
+        }
+        "certificate_validate" => {
+            let id = arg_id(args)?;
+            let crt = st.store.data_dir.join(format!("certs/{id}.crt"));
+            let pem = std::fs::read_to_string(&crt).map_err(|_| format!("certificate #{id} has no stored PEM"))?;
+            let key = std::fs::read_to_string(st.store.data_dir.join(format!("certs/{id}.key"))).ok();
+            return crate::certs::inspect_certificate(&pem, key.as_deref());
+        }
+        "backup_create" => {
+            let snap = st.store.data_dir.join(".backup-snapshot.db");
+            st.store.backup_snapshot(&snap)?;
+            let bytes = crate::ops::create_backup(&st.store.data_dir, &snap)?;
+            let _ = std::fs::remove_file(&snap);
+            use sha2::Digest as _;
+            let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+            st.store.audit(auth_id, tool, "settings", 0);
+            return Ok(json!({ "ok": true, "bytes": bytes.len(), "sha256": sha, "download": "/api/backup" }));
+        }
+        "ai_providers_list" => {
+            let rows = st.store.ai_providers_list()?;
+            return Ok(json!(rows.iter().map(|r| json!({ "id": r.id, "name": r.name, "kind": r.kind,
+                "base_url": r.base_url, "model": r.model, "enabled": r.enabled, "is_default": r.is_default,
+                "api_key_set": !r.api_key.is_empty() })).collect::<Vec<_>>()));
+        }
+        "ai_conversations_list" => {
+            let rows = st.store.ai_conversations_list()?;
+            return Ok(json!(rows.iter().map(|r| json!({ "id": r.id, "title": r.title,
+                "provider_name": r.provider_name, "model": r.model, "message_count": r.message_count,
+                "updated_at": r.updated_at })).collect::<Vec<_>>()));
+        }
+        "ops_status" => {
+            let doc = st.store.settings_get()?;
+            let mut out = serde_json::Map::new();
+            for key in crate::ops::OPS_KEYS {
+                if *key == "sentry_dsn" {
+                    out.insert("sentry_configured".into(), json!(doc.get(key).and_then(|v| v.as_str()).map(|v| !v.trim().is_empty()).unwrap_or(false)));
+                } else if let Some(v) = doc.get(*key) {
+                    out.insert(key.to_string(), v.clone());
+                }
+            }
+            return Ok(Value::Object(out));
         }
         "certificate_renew" => {
             let id = arg_id(args)?;
@@ -3851,6 +4140,7 @@ mod tests {
             "default_custom_html",
             "__session_versions",
             "some_future_key",
+            "sentry_dsn",
         ] {
             assert!(!SETTINGS_READ_ALLOWLIST.contains(&key), "{key} readable");
             assert!(!SETTINGS_WRITE_ALLOWLIST.contains(&key), "{key} writable");
@@ -3879,6 +4169,11 @@ mod tests {
             "cloudflare_settings_get",
             "navigate",
             "checklists_evaluate",
+            "notifications_list", "notifications_get", "audit_log", "panel_logs",
+            "request_log_stats", "proxy_host_logs", "metrics_summary", "cache_stats",
+            "system_history", "geoip_status", "bot_status", "ddos_status", "perf_runs",
+            "certificate_acme_status", "certificate_validate", "ai_providers_list",
+            "ai_conversations_list", "ops_status",
         ] {
             assert!(!tool_is_write(read), "{read} must be a read tool");
         }
@@ -3910,6 +4205,8 @@ mod tests {
             "cloudflare_settings_set",
             "cloudflare_purge",
             "checklists_apply",
+            "notifications_mark_read", "notifications_mark_all_read", "notifications_dismiss",
+            "logs_clear", "cache_purge", "cache_clear", "geoip_update", "ddos_unban", "backup_create",
         ] {
             assert!(tool_is_write(write), "{write} must be a write tool");
         }

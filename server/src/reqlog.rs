@@ -97,6 +97,9 @@ pub struct RequestLog {
     pub client_ip: String,
     pub upstream: String,
     pub user_agent: String,
+    pub request_id: String,
+    pub upstream_ms: i64,
+    pub timing: String,
 }
 
 /// Cloneable producer handle shared by both data-plane instances.
@@ -211,6 +214,8 @@ fn sanitize_row(mut row: RequestLog) -> RequestLog {
     row.client_ip = cap_field(row.client_ip, 64);
     row.upstream = cap_field(row.upstream, MAX_FIELD_LEN);
     row.user_agent = cap_field(row.user_agent, MAX_FIELD_LEN);
+    row.request_id = cap_field(row.request_id, 128);
+    row.timing = cap_field(row.timing, 512);
     row
 }
 
@@ -490,7 +495,7 @@ mod tests {
             response_bytes: 0,
             client_ip: "1.2.3.4".into(),
             upstream: "u".repeat(5000),
-            user_agent: "ua\n".repeat(1000),
+            request_id: String::new(), upstream_ms: 0, timing: String::new(), user_agent: "ua\n".repeat(1000),
         });
         assert!(!row.method.contains('\n'));
         assert!(row.host.len() <= MAX_FIELD_LEN);

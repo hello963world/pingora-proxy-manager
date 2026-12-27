@@ -528,19 +528,21 @@ struct Issued {
 /// the shared store before the CA is told to validate, and are removed
 /// in a finally-style cleanup on every exit path (ACME.md §4 step 9).
 async fn issue(
+    store: &Store,
     account: &Account,
-    domains: &[String],
+    cert: &Certificate,
     challenges: &ChallengeStore,
 ) -> Result<Issued, Failure> {
+    let domains = &cert.domain_names;
+    let dns01 = cert.acme_challenge_type.eq_ignore_ascii_case("dns-01")
+        || domains.iter().any(|d| d.starts_with("*."));
+    if dns01 {
+        return issue_dns01(store, account, domains).await;
+    }
     if domains.is_empty() {
         return Err(Failure::NoRetry(
             "certificate record has no domain names".into(),
         ));
-    }
-    if let Some(w) = domains.iter().find(|d| d.starts_with("*.")) {
-        return Err(Failure::NoRetry(format!(
-            "wildcard domain {w} requires DNS-01 (phase 2); HTTP-01 cannot validate it"
-        )));
     }
     let identifiers: Vec<Identifier> = domains.iter().map(|d| Identifier::Dns(d.clone())).collect();
     let mut order = account
@@ -594,6 +596,92 @@ async fn issue(
         challenges.remove(token);
     }
     result
+}
+
+
+/// DNS-01 issuance (wildcards + opt-in): TXT records are created via
+/// the connected Cloudflare account (longest-suffix zone match),
+/// both apex and wildcard authorizations publish under the same
+/// `_acme-challenge` name as separate TXT values, and every created
+/// record is deleted on every exit path.
+async fn issue_dns01(store: &Store, account: &Account, domains: &[String]) -> Result<Issued, Failure> {
+    let token = crate::cloudflare::stored_token(store)
+        .ok_or_else(|| Failure::NoRetry("DNS-01 requires a connected Cloudflare account (Cloudflare page)".into()))?;
+    let identifiers: Vec<Identifier> = domains.iter().map(|d| Identifier::Dns(d.clone())).collect();
+    let mut order = account.new_order(&NewOrder::new(&identifiers)).await.map_err(|e| classify(&e))?;
+    let mut created: Vec<(String, String)> = Vec::new(); // (zone_id, record_id)
+    let flow = async {
+        {
+            let mut auths = order.authorizations();
+            while let Some(next) = auths.next().await {
+                let mut auth = next.map_err(|e| classify(&e))?;
+                if auth.status == AuthorizationStatus::Valid { continue; }
+                let mut ch = auth.challenge(ChallengeType::Dns01)
+                    .ok_or_else(|| Failure::NoRetry("CA offered no dns-01 challenge".into()))?;
+                let ident = ch.identifier().to_string();
+                let base = ident.trim_start_matches("*.").to_string();
+                let txt_name = format!("_acme-challenge.{base}");
+                let value = ch.key_authorization().dns_value();
+                let (zone_id, record_id) = cf_create_txt(&token, &base, &txt_name, &value).await
+                    .map_err(Failure::NoRetry)?;
+                created.push((zone_id, record_id));
+                ch.set_ready().await.map_err(|e| classify(&e))?;
+            }
+        }
+        // Propagation: Cloudflare is usually seconds; poll order
+        // readiness with a generous timeout instead of guessing.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let policy = RetryPolicy::new().initial_delay(Duration::from_secs(2)).timeout(Duration::from_secs(300));
+        let status = order.poll_ready(&policy).await.map_err(|e| classify(&e))?;
+        if status == OrderStatus::Invalid {
+            return Err(Failure::NoRetry("order became invalid: DNS-01 validation failed".into()));
+        }
+        let key_pem = order.finalize().await.map_err(|e| classify(&e))?;
+        let cert_pem = order.poll_certificate(&policy).await.map_err(|e| classify(&e))?;
+        Ok(Issued { cert_pem, key_pem })
+    };
+    let result = flow.await;
+    for (zone_id, record_id) in &created {
+        cf_delete_record(&token, zone_id, record_id).await;
+    }
+    result
+}
+
+async fn cf_api(token: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, String> {
+    let client = crate::outbound::client_for("cloudflare", Duration::from_secs(20), false);
+    let mut req = client.request(method, format!("https://api.cloudflare.com/client/v4{path}")).bearer_auth(token);
+    if let Some(b) = body { req = req.json(&b); }
+    let resp = req.send().await.map_err(|e| format!("cloudflare request failed: {e}"))?;
+    let parsed: Value = resp.json().await.map_err(|e| format!("cloudflare invalid response: {e}"))?;
+    if parsed["success"].as_bool() != Some(true) {
+        return Err(format!("cloudflare: {}", parsed["errors"][0]["message"].as_str().unwrap_or("unknown error")));
+    }
+    Ok(parsed["result"].clone())
+}
+
+async fn cf_create_txt(token: &str, base: &str, name: &str, value: &str) -> Result<(String, String), String> {
+    let zones = cf_api(token, reqwest::Method::GET, "/zones?per_page=100", None).await?;
+    let mut best: Option<(usize, String)> = None;
+    if let Some(arr) = zones.as_array() {
+        for z in arr {
+            if let (Some(zname), Some(zid)) = (z["name"].as_str(), z["id"].as_str()) {
+                if base == zname || base.ends_with(&format!(".{zname}")) {
+                    if best.as_ref().map(|(len, _)| zname.len() > *len).unwrap_or(true) {
+                        best = Some((zname.len(), zid.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let zone_id = best.map(|(_, id)| id).ok_or_else(|| format!("no Cloudflare zone matches {base}"))?;
+    let record = cf_api(token, reqwest::Method::POST, &format!("/zones/{zone_id}/dns_records"),
+        Some(json!({"type":"TXT","name":name,"content":value,"ttl":60}))).await?;
+    let record_id = record["id"].as_str().ok_or("cloudflare TXT create returned no id")?.to_string();
+    Ok((zone_id, record_id))
+}
+
+async fn cf_delete_record(token: &str, zone_id: &str, record_id: &str) {
+    let _ = cf_api(token, reqwest::Method::DELETE, &format!("/zones/{zone_id}/dns_records/{record_id}"), None).await;
 }
 
 /// Write unique-tmp-in-same-dir + fsync + rename, so a reader only
@@ -964,7 +1052,7 @@ pub async fn process_request(
             }
         }
     }
-    let mut outcome = issue(account.as_ref().unwrap(), &cert.domain_names, challenges).await;
+    let mut outcome = issue(store, account.as_ref().unwrap(), &cert, challenges).await;
     if matches!(outcome, Err(Failure::Deactivated(_))) {
         // ACME.md §3: exactly one recreation, then the same attempt
         // continues on the new account.
@@ -974,7 +1062,7 @@ pub async fn process_request(
             Ok(a) => {
                 *account = Some(a);
                 store.audit(0, "acme-account-recreated", "certificates", cert.id);
-                outcome = issue(account.as_ref().unwrap(), &cert.domain_names, challenges).await;
+                outcome = issue(store, account.as_ref().unwrap(), &cert, challenges).await;
                 if matches!(outcome, Err(Failure::Deactivated(_))) {
                     outcome = Err(Failure::NoRetry(
                         "account deactivated again after recreation".to_string(),

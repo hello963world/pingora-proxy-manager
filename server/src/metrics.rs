@@ -99,6 +99,43 @@ pub fn record_request(host: &str, status: u16) {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+// ---- Phase 5 part 6: latency histogram + upstream/LB/connection ----
+pub const LATENCY_BUCKETS: [f64; 11] = [0.005,0.01,0.025,0.05,0.1,0.25,0.5,1.0,2.5,5.0,10.0];
+static LATENCY_COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static LATENCY_SUM_MS: AtomicU64 = AtomicU64::new(0);
+static UPSTREAM_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static UPSTREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
+static UPSTREAM_CONNECT_ERRORS: AtomicU64 = AtomicU64::new(0);
+static LB_RETRIES: AtomicU64 = AtomicU64::new(0);
+static LB_EJECTIONS: AtomicU64 = AtomicU64::new(0);
+static INFLIGHT: AtomicU64 = AtomicU64::new(0);
+static TLS_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static BYTES_IN: AtomicU64 = AtomicU64::new(0);
+static BYTES_OUT: AtomicU64 = AtomicU64::new(0);
+static WAF_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static GEO_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static CIRCUIT_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+static MIRROR_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+pub fn record_latency(duration: std::time::Duration) {
+    let secs = duration.as_secs_f64();
+    let idx = LATENCY_BUCKETS.iter().position(|b| secs <= *b).unwrap_or(11);
+    LATENCY_COUNTS[idx].fetch_add(1, Ordering::Relaxed);
+    LATENCY_SUM_MS.fetch_add(duration.as_millis() as u64, Ordering::Relaxed);
+}
+pub fn record_upstream(error: bool) { UPSTREAM_REQUESTS.fetch_add(1, Ordering::Relaxed); if error { UPSTREAM_ERRORS.fetch_add(1, Ordering::Relaxed); } }
+pub fn record_upstream_connect_error() { UPSTREAM_CONNECT_ERRORS.fetch_add(1, Ordering::Relaxed); }
+pub fn record_lb_retry() { LB_RETRIES.fetch_add(1, Ordering::Relaxed); }
+pub fn record_lb_ejection() { LB_EJECTIONS.fetch_add(1, Ordering::Relaxed); }
+pub fn inflight_inc() { INFLIGHT.fetch_add(1, Ordering::Relaxed); }
+pub fn inflight_dec() { let _ = INFLIGHT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1)); }
+pub fn record_tls_request() { TLS_REQUESTS.fetch_add(1, Ordering::Relaxed); }
+pub fn record_bytes(input: u64, output: u64) { BYTES_IN.fetch_add(input, Ordering::Relaxed); BYTES_OUT.fetch_add(output, Ordering::Relaxed); }
+pub fn record_waf_block() { WAF_BLOCKS.fetch_add(1, Ordering::Relaxed); }
+pub fn record_geo_block() { GEO_BLOCKS.fetch_add(1, Ordering::Relaxed); }
+pub fn record_circuit_rejection() { CIRCUIT_REJECTIONS.fetch_add(1, Ordering::Relaxed); }
+pub fn record_mirror() { MIRROR_REQUESTS.fetch_add(1, Ordering::Relaxed); }
+
 /// Total recorded requests across all hosts/classes.
 pub fn requests_total() -> u64 {
     request_counters()
@@ -278,6 +315,30 @@ pub fn render(input: &MetricsInput, cache: &serde_json::Value) -> String {
         "Completed data-plane requests, all hosts and status classes.",
         requests_total(),
     );
+    // Latency histogram (cumulative buckets, Prometheus format).
+    out.push_str("# HELP ppm_http_request_duration_seconds Data-plane request latency.\n# TYPE ppm_http_request_duration_seconds histogram\n");
+    let mut cumulative = 0u64;
+    for (i, bucket) in LATENCY_BUCKETS.iter().enumerate() {
+        cumulative += LATENCY_COUNTS[i].load(Ordering::Relaxed);
+        out.push_str(&format!("ppm_http_request_duration_seconds_bucket{{le=\"{bucket}\"}} {cumulative}\n"));
+    }
+    cumulative += LATENCY_COUNTS[11].load(Ordering::Relaxed);
+    out.push_str(&format!("ppm_http_request_duration_seconds_bucket{{le=\"+Inf\"}} {cumulative}\n"));
+    out.push_str(&format!("ppm_http_request_duration_seconds_sum {:.3}\n", LATENCY_SUM_MS.load(Ordering::Relaxed) as f64 / 1000.0));
+    out.push_str(&format!("ppm_http_request_duration_seconds_count {cumulative}\n"));
+    counter(&mut out, "ppm_upstream_requests_total", "Requests sent to an upstream.", UPSTREAM_REQUESTS.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_upstream_errors_total", "Upstream 5xx/error responses.", UPSTREAM_ERRORS.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_upstream_connect_errors_total", "Upstream connect failures.", UPSTREAM_CONNECT_ERRORS.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_lb_retries_total", "Load-balancer retries to another member.", LB_RETRIES.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_lb_ejections_total", "Passive-health member ejections.", LB_EJECTIONS.load(Ordering::Relaxed));
+    gauge(&mut out, "ppm_inflight_requests", "Requests currently in flight.", INFLIGHT.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_tls_requests_total", "Requests over downstream TLS.", TLS_REQUESTS.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_bytes_in_total", "Estimated request bytes received.", BYTES_IN.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_bytes_out_total", "Response body bytes sent.", BYTES_OUT.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_waf_blocks_total", "Requests blocked by custom WAF rules.", WAF_BLOCKS.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_geo_blocks_total", "Requests blocked by geo policy.", GEO_BLOCKS.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_circuit_rejections_total", "Requests rejected by an open circuit breaker.", CIRCUIT_REJECTIONS.load(Ordering::Relaxed));
+    counter(&mut out, "ppm_mirror_requests_total", "Mirrored requests sent.", MIRROR_REQUESTS.load(Ordering::Relaxed));
     out
 }
 
@@ -313,6 +374,18 @@ pub fn summary(input: &MetricsInput, cache: &serde_json::Value) -> serde_json::V
             "per_host_evictions": json_u64(cache, "per_host_evictions"),
             "entries": json_u64(cache, "entries"),
             "bytes": json_u64(cache, "bytes"),
+        },
+        "latency": {
+            "count": LATENCY_COUNTS.iter().map(|c| c.load(Ordering::Relaxed)).sum::<u64>(),
+            "sum_ms": LATENCY_SUM_MS.load(Ordering::Relaxed),
+        },
+        "upstream": {
+            "requests_total": UPSTREAM_REQUESTS.load(Ordering::Relaxed),
+            "errors_total": UPSTREAM_ERRORS.load(Ordering::Relaxed),
+            "connect_errors_total": UPSTREAM_CONNECT_ERRORS.load(Ordering::Relaxed),
+            "lb_retries_total": LB_RETRIES.load(Ordering::Relaxed),
+            "lb_ejections_total": LB_EJECTIONS.load(Ordering::Relaxed),
+            "inflight": INFLIGHT.load(Ordering::Relaxed),
         },
         "scrape_path": "/api/metrics",
     })
@@ -377,7 +450,7 @@ mod tests {
                 assert!(families.insert(rest.split(' ').next().unwrap().to_string()));
             } else if !line.starts_with('#') {
                 let (series, value) = line.rsplit_once(' ').expect("sample has a value");
-                assert!(value.parse::<u64>().is_ok(), "bad sample {line:?}");
+                assert!(value.parse::<f64>().is_ok(), "bad sample {line:?}");
                 assert!(!series.is_empty());
             }
         }

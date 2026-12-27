@@ -349,6 +349,7 @@ export function NotificationsBell() {
 	const visible = allItems.filter((n) => dismissedMap[n.id] !== n.sig);
 	const unreadCount = visible.filter((n) => readMap[n.id] !== n.sig).length;
 	const markRead = (n: Notif) => {
+		void api.notificationState(n.sig, "read").catch(() => {});
 		setReadMap((prev) => {
 			const next = { ...prev, [n.id]: n.sig };
 			saveMap("ppm-notif-read", next);
@@ -356,6 +357,7 @@ export function NotificationsBell() {
 		});
 	};
 	const markAllRead = () => {
+		void api.notificationState("*", "read").catch(() => {});
 		setReadMap((prev) => {
 			const next = { ...prev };
 			for (const n of visible) next[n.id] = n.sig;
@@ -364,6 +366,7 @@ export function NotificationsBell() {
 		});
 	};
 	const dismiss = (n: Notif) => {
+		void api.notificationState(n.sig, "dismissed").catch(() => {});
 		setDismissedMap((prev) => {
 			const next = { ...prev, [n.id]: n.sig };
 			saveMap("ppm-notif-dismissed", next);
@@ -386,6 +389,40 @@ export function NotificationsBell() {
 	   source silently so one broken endpoint never breaks the panel. */
 	const refresh = useCallback(async () => {
 		const out: Notif[] = [];
+		/* Server-side notifications (shared with the AI assistant):
+		   same derivation, per-user read/dismissed state. When this
+		   succeeds it replaces the legacy client-side aggregation. */
+		try {
+			const server = await api.notifications();
+			const titles: Record<string, string> = {
+				certificate_expired: t("certExpired"),
+				certificate_expiring: t("certExpiringSoon"),
+				certificate_error: t("certExpired"),
+				panel_domain_failed: t("panelDomainIssue"),
+				failed_2fa_logins: t("failedLogins"),
+				ddos_ban: t("ddosBanAlert"),
+			};
+			for (const n of server.items) {
+				if (n.dismissed) continue;
+				out.push({
+					id: n.id,
+					severity: n.severity === "danger" ? "danger" : "warning",
+					title: titles[n.title] ?? n.title,
+					subtitle: n.subtitle || undefined,
+					sig: n.sig,
+					to: n.to,
+					icon: <IconAlertTriangle size={18} stroke={1.5} />,
+				});
+				if (n.read) {
+					setReadMap((prev) => (prev[n.id] === n.sig ? prev : { ...prev, [n.id]: n.sig }));
+				}
+			}
+			polledRef.current = true;
+			setItems(out);
+			return;
+		} catch {
+			// fall through to legacy aggregation
+		}
 		try {
 			const certs = await certRes.list();
 			for (const c of certs) {

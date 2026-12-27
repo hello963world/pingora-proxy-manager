@@ -8,6 +8,8 @@ use base64::Engine;
 use pingora::http::{RequestHeader, ResponseHeader, StatusCode};
 use pingora::listeners::TlsAccept;
 use pingora::prelude::*;
+use foreign_types_shared::ForeignTypeRef;
+use pingora::protocols::GetSocketDigest;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use pingora::tls::ext;
 use pingora::tls::pkey::{PKey, Private};
@@ -118,12 +120,11 @@ fn path_and_query(session: &Session) -> String {
 }
 
 fn client_ip(session: &Session) -> Option<IpAddr> {
-    session
-        .client_addr()
-        .and_then(|a| a.as_inet())
-        // Bare IP only, never ip:port; an IPv4-mapped IPv6 peer
-        // is canonicalized to the plain IPv4 form.
-        .map(|inet| inet.ip().to_canonical())
+    let raw = session.client_addr().and_then(|a| a.as_inet()).copied()?;
+    if let Some(asserted) = crate::advanced::proxy_source(raw) {
+        return Some(asserted.ip().to_canonical());
+    }
+    Some(raw.ip().to_canonical())
 }
 
 /// Common exploit patterns (checked against the lowercased,
@@ -529,6 +530,15 @@ pub struct Ctx {
     /// Armed only when the upstream Content-Length was known and
     /// within the rewrite cap, so overflow cannot corrupt framing.
     branding_compress: Option<compress::Encoding>,
+    adv: Option<ProxyHost>,
+    request_id: String,
+    upstream_started: Option<Instant>,
+    upstream_ms: i64,
+    inflight_guard: Option<pingora_limits::inflight::Guard>,
+    inflight_host: Option<i64>,
+    grpc_web_original_content_type: Option<String>,
+    mirror_body: Vec<u8>,
+    mirror_overflow: bool,
 }
 
 /// Client-supplied forwarding/identity headers are spoofable and must
@@ -803,6 +813,172 @@ pub fn request_header_bytes(
     total + 2 // final "\r\n"
 }
 
+
+fn inflight_registry() -> &'static pingora_limits::inflight::Inflight {
+    static R: OnceLock<pingora_limits::inflight::Inflight> = OnceLock::new();
+    R.get_or_init(pingora_limits::inflight::Inflight::new)
+}
+fn exact_inflight() -> &'static Mutex<HashMap<i64, i64>> {
+    static R: OnceLock<Mutex<HashMap<i64, i64>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn apply_header_lines_req(req: &mut RequestHeader, text: &str) {
+    for (name, value) in crate::advanced::parse_header_lines(text) {
+        // Never let custom headers override routing/security identity.
+        if ["host","content-length","transfer-encoding","connection","x-forwarded-for","x-real-ip"].contains(&name.as_str()) { continue; }
+        let _ = req.remove_header(name.as_str());
+        if let Some(v) = value { let _ = req.insert_header(name, v); }
+    }
+}
+fn apply_header_lines_resp(resp: &mut ResponseHeader, text: &str) {
+    for (name, value) in crate::advanced::parse_header_lines(text) {
+        if ["content-length","transfer-encoding","connection"].contains(&name.as_str()) { continue; }
+        let _ = resp.remove_header(name.as_str());
+        if let Some(v) = value { let _ = resp.insert_header(name, v); }
+    }
+}
+fn cookie_value(header: Option<&str>, name: &str) -> Option<String> {
+    header?.split(';').find_map(|part| {
+        let (k,v)=part.trim().split_once('=')?;
+        (k.trim()==name).then(|| v.trim().trim_matches('"').to_string())
+    }).filter(|v| !v.is_empty())
+}
+fn query_value(query: Option<&str>, name: &str) -> Option<String> {
+    query?.split('&').find_map(|part| {
+        let (k,v)=part.split_once('=').unwrap_or((part,""));
+        (k==name).then(|| percent_decode(v))
+    }).filter(|v| !v.is_empty())
+}
+#[derive(Debug)]
+struct ProxyOutboundL4 { source: SocketAddr, destination: SocketAddr, version: u32 }
+#[async_trait]
+impl pingora::connectors::L4Connect for ProxyOutboundL4 {
+    async fn connect(&self, addr: &pingora::protocols::l4::socket::SocketAddr) -> Result<pingora::protocols::l4::stream::Stream> {
+        use tokio::io::AsyncWriteExt;
+        let target = addr.as_inet().copied().ok_or_else(|| Error::new_str("PROXY protocol requires inet upstream"))?;
+        let mut stream = tokio::net::TcpStream::connect(target).await.map_err(|e| Error::because(pingora::ErrorType::ConnectError, "PROXY protocol connect", e))?;
+        let header = if self.version == 1 {
+            crate::advanced::build_proxy_v1(self.source, self.destination).into_bytes()
+        } else {
+            crate::advanced::build_proxy_v2(self.source, self.destination)
+        };
+        stream.write_all(&header).await.map_err(|e| Error::because(pingora::ErrorType::WriteError, "PROXY protocol write", e))?;
+        Ok(stream.into())
+    }
+}
+
+#[derive(Debug)]
+struct ConnectProxyL4 { proxy: SocketAddr, target_host: String, target_port: u16, headers: Vec<(String,String)> }
+#[async_trait]
+impl pingora::connectors::L4Connect for ConnectProxyL4 {
+    async fn connect(&self, _addr: &pingora::protocols::l4::socket::SocketAddr) -> Result<pingora::protocols::l4::stream::Stream> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(self.proxy).await.map_err(|e| Error::because(pingora::ErrorType::ConnectError,"CONNECT proxy connect",e))?;
+        let authority = if self.target_host.contains(':') && !self.target_host.starts_with('[') { format!("[{}]:{}",self.target_host,self.target_port) } else { format!("{}:{}",self.target_host,self.target_port) };
+        let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n");
+        for (k,v) in &self.headers { req.push_str(&format!("{k}: {v}\r\n")); }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.map_err(|e| Error::because(pingora::ErrorType::WriteError,"CONNECT proxy write",e))?;
+        // Byte-at-a-time header read: never consume tunneled bytes.
+        let mut buf=Vec::new(); let mut byte=[0u8;1];
+        loop {
+            let n=tokio::time::timeout(Duration::from_secs(10),stream.read(&mut byte)).await.map_err(|_| Error::new_str("CONNECT proxy timeout"))?.map_err(|e| Error::because(pingora::ErrorType::ReadError,"CONNECT proxy read",e))?;
+            if n==0 { return Err(Error::new_str("CONNECT proxy closed")); }
+            buf.push(byte[0]);
+            if buf.len()>16384 { return Err(Error::new_str("CONNECT proxy header too large")); }
+            if buf.ends_with(b"\r\n\r\n") { break; }
+        }
+        let text=String::from_utf8_lossy(&buf);
+        let status=text.split_whitespace().nth(1).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+        if !(200..300).contains(&status) { return Err(Error::explain(pingora::ErrorType::ConnectError, format!("CONNECT proxy status {status}"))); }
+        Ok(stream.into())
+    }
+}
+pub struct ProxyProtocolInbound { pub version: u32, pub trusted_cidrs: String }
+#[async_trait]
+impl pingora::listeners::PreTlsProcess for ProxyProtocolInbound {
+    async fn process(&self, stream: &mut pingora::protocols::l4::stream::Stream) -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        // Only trusted peers may assert a client address. Untrusted
+        // peers are left untouched (their bytes are the TLS ClientHello).
+        let peer = stream.get_socket_digest().and_then(|d| d.peer_addr().and_then(|a| a.as_inet()).copied());
+        let trusted = peer.map(|p| {
+            self.trusted_cidrs.split(',').map(str::trim).filter(|x| !x.is_empty()).any(|cidr| {
+                crate::advanced::ip_in_cidr(p.ip(), cidr)
+            })
+        }).unwrap_or(false);
+        if !trusted { return Ok(()); }
+        let mut buf = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await
+            .map_err(|_| Error::new_str("PROXY protocol timeout"))?
+            .map_err(|e| Error::because(pingora::ErrorType::ReadError, "PROXY protocol read", e))?;
+        buf.truncate(n);
+        if buf.is_empty() { return Err(Error::new_str("PROXY protocol empty")); }
+        let (info, consumed) = if buf.starts_with(crate::advanced::PROXY_V2_SIGNATURE) {
+            crate::advanced::parse_proxy_v2(&buf).ok_or_else(|| Error::new_str("invalid PROXY v2 header"))?
+        } else {
+            let text = String::from_utf8_lossy(&buf);
+            let end = text.find("\r\n").ok_or_else(|| Error::new_str("invalid PROXY v1 header"))?;
+            (crate::advanced::parse_proxy_v1(&text[..end]).ok_or_else(|| Error::new_str("invalid PROXY v1 header"))?, end + 2)
+        };
+        if consumed < buf.len() { stream.rewind(&buf[consumed..]); }
+        if let (Some(source), Some(real)) = (info.source, peer) {
+            crate::advanced::remember_proxy_source(real, source);
+        }
+        Ok(())
+    }
+}
+
+
+async fn resolve_checked(host: &str, port: u16, allow_private: bool) -> Result<Vec<IpAddr>, String> {
+    let ips = resolve_upstream_ips(host, port).await.ok_or_else(|| format!("DNS failed for {host}"))?;
+    if !allow_private && ips.iter().any(|ip| crate::validate::ip_is_blocked(*ip)) {
+        return Err(format!("{host} resolves to a blocked address"));
+    }
+    Ok(ips)
+}
+async fn forward_auth_check(entry: &ProxyHost, session: &Session, host: &str, path: &str, allow_private: bool) -> Result<bool, String> {
+    let url = reqwest::Url::parse(entry.forward_auth_url.trim()).map_err(|_| "forward_auth_url invalid".to_string())?;
+    if !matches!(url.scheme(), "http"|"https") { return Err("forward_auth_url scheme".into()); }
+    let auth_host = url.host_str().ok_or("forward_auth_url host")?.to_string();
+    let port = url.port_or_known_default().unwrap_or(80);
+    let ips = resolve_checked(&auth_host, port, allow_private).await?;
+    let timeout = Duration::from_secs(if entry.forward_auth_timeout_secs==0 {5} else {entry.forward_auth_timeout_secs.min(60) as u64});
+    let mut builder = reqwest::Client::builder().timeout(timeout).no_proxy().redirect(reqwest::redirect::Policy::none());
+    if auth_host.parse::<IpAddr>().is_err() {
+        builder = builder.resolve(&auth_host, SocketAddr::new(ips[0], port));
+    }
+    let client = builder.build().map_err(|e| e.to_string())?;
+    let mut req = client.get(url)
+        .header("X-Forwarded-Method", session.req_header().method.as_str())
+        .header("X-Forwarded-Host", host)
+        .header("X-Forwarded-Uri", path)
+        .header("X-Forwarded-Proto", if session.as_downstream().digest().and_then(|d| d.ssl_digest.as_ref()).is_some() {"https"} else {"http"});
+    if let Some(ip)=client_ip(session) { req=req.header("X-Forwarded-For", ip.to_string()); }
+    // Only operator-listed headers are forwarded (default: cookie+authorization).
+    let names: Vec<String> = if entry.forward_auth_headers.trim().is_empty() {
+        vec!["cookie".into(),"authorization".into()]
+    } else {
+        entry.forward_auth_headers.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()).collect()
+    };
+    for name in names {
+        if ["host","content-length","connection"].contains(&name.as_str()) { continue; }
+        if let Some(v)=header_str(session,&name) { req=req.header(name,v); }
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    Ok(resp.status().is_success())
+}
+fn spawn_mirror(entry: ProxyHost, method: String, path: String, body: Vec<u8>, allow_private: bool) {
+    tokio::spawn(async move {
+        let Ok(ips)=resolve_checked(&entry.mirror_host, entry.mirror_port, allow_private).await else { return };
+        let url = format!("http://{}:{}{}", if ips[0].is_ipv6() {format!("[{}]",ips[0])} else {ips[0].to_string()}, entry.mirror_port, path);
+        let client = crate::outbound::direct_client(Duration::from_secs(5), true);
+        let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+        let _ = client.request(m,url).header("Host", entry.mirror_host.clone()).body(body).send().await;
+        crate::metrics::record_mirror();
+    });
+}
+
 pub struct ManagerProxy {
     pub snapshot: SharedSnapshot,
     /// true for the TLS-terminating instance, false for plain HTTP.
@@ -875,13 +1051,16 @@ pub(crate) fn clear_dns_cache() {
 /// builds the peer from one of them, so there is no second
 /// resolution between check and connect for DNS rebinding to race.
 async fn resolve_upstream_ips(host: &str, port: u16) -> Option<Vec<IpAddr>> {
+    resolve_upstream_ips_ttl(host, port, 60).await
+}
+async fn resolve_upstream_ips_ttl(host: &str, port: u16, ttl_secs: u64) -> Option<Vec<IpAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(vec![ip]);
     }
     {
         let cache = dns_cache().lock().unwrap();
         if let Some((at, ips)) = cache.get(host) {
-            let ttl = if ips.is_some() { 60 } else { 10 };
+            let ttl = if ips.is_some() { ttl_secs } else { 10 };
             if at.elapsed() < std::time::Duration::from_secs(ttl) {
                 return ips.clone();
             }
@@ -1378,6 +1557,7 @@ fn pick_index(
     lb: &HostLb,
     client_ip: Option<IpAddr>,
     now: Instant,
+    hash_key: Option<&str>,
 ) -> usize {
     debug_assert_eq!(members.len(), states.len());
     let healthy: Vec<usize> = (0..members.len())
@@ -1429,10 +1609,23 @@ fn pick_index(
         "ip_hash" => {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            client_ip.hash(&mut hasher);
+            match hash_key.filter(|k| !k.is_empty()) {
+                Some(k) => k.hash(&mut hasher),
+                None => client_ip.hash(&mut hasher),
+            }
             candidates[(hasher.finish() as usize) % candidates.len()]
         }
         "ketama" => ketama_pick(members, candidates, lb, client_ip),
+        "random" => {
+            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+                ^ lb.rr.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
+            candidates[(crate::advanced::fnv_hash(&seed.to_string()) as usize) % candidates.len()]
+        }
+        "fnv_hash" => {
+            let key = hash_key.filter(|k| !k.is_empty()).map(str::to_string)
+                .unwrap_or_else(|| client_ip.map(|ip| ip.to_string()).unwrap_or_default());
+            candidates[(crate::advanced::fnv_hash(&key) as usize) % candidates.len()]
+        }
         // "round_robin" and anything unknown (validation whitelists
         // the stored value; this is the safe fallback).
         _ => candidates[(lb.rr.fetch_add(1, Ordering::Relaxed) as usize) % candidates.len()],
@@ -1604,6 +1797,16 @@ fn build_candidates_sticky(
     country: Option<&str>,
     sticky: Option<&str>,
 ) -> Vec<Candidate> {
+    build_candidates_hash(entry, path, client_ip, country, sticky, None)
+}
+fn build_candidates_hash(
+    entry: &ProxyHost,
+    path: &str,
+    client_ip: Option<IpAddr>,
+    country: Option<&str>,
+    sticky: Option<&str>,
+    hash_key: Option<&str>,
+) -> Vec<Candidate> {
     if let Some((scheme, host, port)) = ManagerProxy::location_upstream(entry, path) {
         return vec![Candidate {
             scheme,
@@ -1653,6 +1856,7 @@ fn build_candidates_sticky(
                 &lb,
                 client_ip,
                 now,
+                hash_key,
             )
         });
         if entry
@@ -1691,6 +1895,33 @@ fn build_candidates_sticky(
                 member: Some(states[i].clone()),
             })
             .collect();
+    }
+    if entry.service_discovery_enabled && !entry.service_discovery_name.trim().is_empty() {
+        let name = entry.service_discovery_name.trim().to_string();
+        if crate::advanced::discovery_stale(&name, entry.service_discovery_interval_secs) {
+            // Background refresh; current request uses last good set
+            // (or legacy target until first refresh lands).
+            let lookup = name.clone();
+            let port = entry.forward_port;
+            tokio::spawn(async move {
+                if let Ok(addrs) = tokio::net::lookup_host((lookup.as_str(), port)).await {
+                    let mut ips: Vec<IpAddr> = Vec::new();
+                    for a in addrs { if !ips.contains(&a.ip()) { ips.push(a.ip()); } }
+                    crate::advanced::store_discovered(&lookup, ips);
+                }
+            });
+        }
+        let discovered = crate::advanced::discovered_addresses(&name);
+        if !discovered.is_empty() {
+            // Rotate start by hash/rr so discovered set is load-balanced.
+            let start = (crate::advanced::fnv_hash(&format!("{}:{}", entry.id, client_ip.map(|i| i.to_string()).unwrap_or_default())) as usize) % discovered.len();
+            return (0..discovered.len()).map(|i| Candidate {
+                scheme: entry.forward_scheme.clone(),
+                host: discovered[(start+i)%discovered.len()].to_string(),
+                port: entry.forward_port,
+                member: None,
+            }).collect();
+        }
     }
     vec![Candidate {
         scheme: entry.forward_scheme.clone(),
@@ -2098,10 +2329,27 @@ impl ProxyHttp for ManagerProxy {
             branding_buffer: None,
             branding_overflow: false,
             branding_compress: None,
+            adv: None,
+            request_id: String::new(),
+            upstream_started: None,
+            upstream_ms: 0,
+            inflight_guard: None,
+            inflight_host: None,
+            grpc_web_original_content_type: None,
+            mirror_body: Vec::new(),
+            mirror_overflow: false,
             start: std::time::Instant::now(),
         }
     }
 
+    fn init_downstream_modules(&self, modules: &mut pingora::modules::http::HttpModules) {
+        modules.add_module(Box::new(pingora::modules::http::grpc_web::GrpcWeb));
+        modules.add_module(pingora::modules::http::compression::ResponseCompressionBuilder::enable(0));
+    }
+    fn init_upstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {
+        // upstream_modules feature enabled; no upstream module is
+        // registered by default (compression/cache stay in PPM hooks).
+    }
     /// Phase 5 part 1: apply the global downstream timeouts to
     /// this session (hot-applied from settings; defaults are
     /// Pingora's own) and register the connection with the cap
@@ -2126,6 +2374,22 @@ impl ProxyHttp for ManagerProxy {
         downstream.set_min_send_rate(
             (cfg.min_send_rate_bps > 0).then_some(cfg.min_send_rate_bps as usize),
         );
+        // gRPC-Web bridge is opt-in per host: downstream modules run
+        // before request_filter, so hide the media type from the
+        // bridge unless the routed host enabled it; request_filter
+        // restores it for non-bridged hosts.
+        {
+            let host = request_host(session);
+            let enabled = self.snapshot.read().unwrap().proxy_host_for(&host).map(|h| h.grpc_web_enabled).unwrap_or(false);
+            if !enabled {
+                if let Some(ct) = header_str(session, "content-type") {
+                    if ct.to_ascii_lowercase().starts_with("application/grpc-web") {
+                        ctx.grpc_web_original_content_type = Some(ct);
+                        let _ = session.req_header_mut().insert_header("content-type", "application/x-ppm-grpc-web-passthrough");
+                    }
+                }
+            }
+        }
         ctx.conn_addr = session.client_addr().and_then(|a| a.as_inet()).copied();
         crate::conn::session_started(ctx.conn_addr);
         Ok(())
@@ -2145,6 +2409,13 @@ impl ProxyHttp for ManagerProxy {
         _end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        if ctx.adv.as_ref().map(|h| h.mirror_enabled).unwrap_or(false) {
+            if let Some(chunk) = body.as_ref() {
+                if ctx.mirror_body.len() + chunk.len() <= 65_536 {
+                    ctx.mirror_body.extend_from_slice(chunk);
+                } else { ctx.mirror_overflow = true; }
+            }
+        }
         if ctx.max_request_body_bytes > 0 {
             if let Some(chunk) = body.as_ref() {
                 ctx.request_body_seen =
@@ -2594,6 +2865,90 @@ impl ProxyHttp for ManagerProxy {
             }
         }
 
+
+        // ---- Phase 5 parts 5-14 per-host policies ----
+        ctx.adv = Some(entry.clone());
+        if let Some(ct) = ctx.grpc_web_original_content_type.take() {
+            let _ = session.req_header_mut().insert_header("content-type", ct);
+        }
+        if entry.request_id_enabled {
+            let incoming = header_str(session, "x-request-id").filter(|v| crate::advanced::valid_request_id(v));
+            ctx.request_id = incoming.unwrap_or_else(crate::advanced::new_request_id);
+        }
+        if let Some((status, target)) = crate::advanced::redirect_for(&entry.redirect_rules, &path, session.req_header().uri.query()) {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::FOUND);
+            let mut headers = vec![("Location", target)];
+            if hsts { headers.push(("Strict-Transport-Security", HSTS_VALUE.to_string())); }
+            if !ctx.request_id.is_empty() { headers.push(("X-Request-Id", ctx.request_id.clone())); }
+            return respond(session, code, &headers).await;
+        }
+        // CORS preflight answered here; simple CORS headers are
+        // added in response_filter.
+        if entry.cors_enabled && session.req_header().method == http::Method::OPTIONS
+            && session.get_header("access-control-request-method").is_some() {
+            let origin = header_str(session, "origin");
+            match crate::advanced::cors_headers(origin.as_deref(), &entry.cors_allow_origins, &entry.cors_allow_methods, &entry.cors_allow_headers, &entry.cors_expose_headers, entry.cors_allow_credentials, entry.cors_max_age_secs, true) {
+                Some(headers) => {
+                    let mut resp = ResponseHeader::build(StatusCode::NO_CONTENT, Some(headers.len()+1))?;
+                    for (k,v) in headers { resp.insert_header(k, v)?; }
+                    if !ctx.request_id.is_empty() { resp.insert_header("X-Request-Id", ctx.request_id.clone())?; }
+                    session.write_response_header(Box::new(resp), true).await?;
+                    return Ok(true);
+                }
+                None => return respond_branded_hsts(session, 403, entry.error_pages, &[], hsts).await,
+            }
+        }
+        if !entry.geo_block_countries.trim().is_empty() || !entry.geo_allow_countries.trim().is_empty() {
+            let country = client_ip(session).and_then(crate::geoip::country);
+            if !crate::advanced::geo_allowed(country.as_deref(), &entry.geo_block_countries, &entry.geo_allow_countries) {
+                crate::metrics::record_geo_block();
+                return respond_branded_hsts(session, 403, entry.error_pages, &[], hsts).await;
+            }
+        }
+        if !entry.waf_rules.trim().is_empty() {
+            let query = session.req_header().uri.query().unwrap_or("").to_string();
+            let headers = |name: &str| header_str(session, name);
+            if let Some(status) = crate::advanced::waf_block_status(&entry.waf_rules, session.req_header().method.as_str(), &path, &query, &headers) {
+                crate::metrics::record_waf_block();
+                return respond_branded_hsts(session, status, entry.error_pages, &[], hsts).await;
+            }
+        }
+        if entry.circuit_breaker_enabled
+            && !crate::advanced::breaker_allow(entry.id, entry.circuit_breaker_cooldown_secs) {
+            crate::metrics::record_circuit_rejection();
+            return respond_branded_hsts(session, 503, entry.error_pages, &[("Retry-After", entry.circuit_breaker_cooldown_secs.max(1).to_string())], hsts).await;
+        }
+        if entry.max_inflight_requests > 0 {
+            let (guard, _estimate) = inflight_registry().incr(entry.id, 1);
+            let exact = {
+                let mut map = exact_inflight().lock().unwrap();
+                let v = map.entry(entry.id).or_insert(0);
+                *v += 1;
+                *v
+            };
+            if exact > entry.max_inflight_requests as i64 {
+                exact_inflight().lock().unwrap().entry(entry.id).and_modify(|v| *v -= 1);
+                drop(guard);
+                return respond_branded_hsts(session, 503, entry.error_pages, &[("Retry-After", "1".to_string())], hsts).await;
+            }
+            ctx.inflight_guard = Some(guard);
+            ctx.inflight_host = Some(entry.id);
+            crate::metrics::inflight_inc();
+        }
+        if !entry.forward_auth_url.trim().is_empty() {
+            match forward_auth_check(&entry, session, &host, &path, snap.allow_private_upstreams).await {
+                Ok(true) => {}
+                Ok(false) => return respond_branded_hsts(session, 401, entry.error_pages, &[], hsts).await,
+                Err(e) => {
+                    log::warn!("proxy host {}: forward-auth failed closed: {e}", entry.id);
+                    return respond_branded_hsts(session, 502, entry.error_pages, &[], hsts).await;
+                }
+            }
+        }
+        if entry.websocket_timeout_secs > 0 && session.get_header(http::header::UPGRADE).and_then(|v| v.to_str().ok()).map(|v| v.eq_ignore_ascii_case("websocket")).unwrap_or(false) {
+            session.as_downstream_mut().set_read_timeout(Some(Duration::from_secs(entry.websocket_timeout_secs as u64)));
+        }
+
         // Branding static routes (opt-in per host): answered from
         // <data>/branding/<host-id>/ after the access list, so host
         // policy still applies; a missing file falls through.
@@ -2730,8 +3085,15 @@ impl ProxyHttp for ManagerProxy {
         } else {
             None
         };
+        let hash_key = match entry.lb_hash_key_source.as_str() {
+            "header" => header_str(session, &entry.lb_hash_key_name),
+            "cookie" => cookie_value(header_str(session, "cookie").as_deref(), &entry.lb_hash_key_name),
+            "query" => query_value(session.req_header().uri.query(), &entry.lb_hash_key_name),
+            "ip" => ip.map(|v| v.to_string()),
+            _ => None,
+        };
         ctx.candidates =
-            build_candidates_sticky(&entry, &path, ip, country.as_deref(), sticky.as_deref());
+            build_candidates_hash(&entry, &path, ip, country.as_deref(), sticky.as_deref(), hash_key.as_deref());
         if ctx.candidates.is_empty() && !entry.upstreams.is_empty() {
             // Every pool member drained (phase 5 part 2).
             ctx.error_override = Some(503);
@@ -3005,7 +3367,7 @@ impl ProxyHttp for ManagerProxy {
 
     async fn upstream_peer(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
         if ctx.candidates.is_empty() {
@@ -3048,7 +3410,14 @@ impl ProxyHttp for ManagerProxy {
             // failure marks a pool member down (passive health) and
             // moves to the next candidate; 523 only when nothing
             // resolves.
-            let Some(ips) = resolve_upstream_ips(&cand.host, cand.port).await else {
+            let dns_ttl = ctx.adv.as_ref().map(|h| if h.dns_cache_ttl_secs==0 {60} else {h.dns_cache_ttl_secs.min(86400) as u64}).unwrap_or(60);
+            let resolved = resolve_upstream_ips_ttl(&cand.host, cand.port, dns_ttl).await;
+            let resolved = resolved.map(|ips| {
+                if ctx.adv.as_ref().map(|h| h.happy_eyeballs_enabled).unwrap_or(false) {
+                    crate::advanced::happy_eyeballs_order(&ips)
+                } else { ips }
+            });
+            let Some(ips) = resolved else {
                 log::warn!("upstream DNS resolution failed for {}", cand.host);
                 saw_dns_failure = true;
                 if let Some(member) = &cand.member {
@@ -3146,7 +3515,7 @@ impl ProxyHttp for ManagerProxy {
             // SNI + certificate hostname verification use the
             // configured hostname, never the pinned IP.
             let sni = if use_tls {
-                cand.host.clone()
+                ctx.adv.as_ref().map(|h| h.upstream_sni_override.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| cand.host.clone())
             } else {
                 String::new()
             };
@@ -3173,6 +3542,77 @@ impl ProxyHttp for ManagerProxy {
                 peer.options.verify_hostname = false;
             }
             apply_peer_options(&mut peer, ctx.websocket_support, ctx.websocket_upgrade, &ctx.upstream_tuning);
+            if let Some(h) = ctx.adv.clone() {
+                peer.options.verify_cert = h.upstream_tls_verify_enabled;
+                peer.options.verify_hostname = h.upstream_verify_hostname && !(use_tls && cand.host.parse::<IpAddr>().is_ok() && h.upstream_sni_override.trim().is_empty());
+                if !h.upstream_alternative_cn.trim().is_empty() { peer.options.alternative_cn = Some(h.upstream_alternative_cn.trim().to_string()); }
+                match h.upstream_alpn_mode.as_str() {
+                    "h1" => peer.options.alpn = pingora::protocols::ALPN::H1,
+                    "h2" => peer.options.alpn = pingora::protocols::ALPN::H2,
+                    "h2h1" => peer.options.alpn = pingora::protocols::ALPN::H2H1,
+                    _ => {}
+                }
+                if h.grpc_web_enabled { peer.options.alpn = pingora::protocols::ALPN::H2; }
+                if h.upstream_write_timeout_secs>0 { peer.options.write_timeout=Some(Duration::from_secs(h.upstream_write_timeout_secs as u64)); }
+                if h.upstream_total_connect_timeout_secs>0 { peer.options.total_connection_timeout=Some(Duration::from_secs(h.upstream_total_connect_timeout_secs as u64)); }
+                if h.websocket_timeout_secs>0 && ctx.websocket_upgrade { peer.options.read_timeout=Some(Duration::from_secs(h.websocket_timeout_secs as u64)); }
+                if h.websocket_ping_interval_secs>0 && ctx.websocket_upgrade {
+                    // Opaque upgraded tunnel: Pingora cannot inject WS
+                    // ping frames without terminating the protocol.
+                    // TCP keepalive probes at the configured interval
+                    // are the transport-level equivalent.
+                    let idle=Duration::from_secs(h.websocket_ping_interval_secs as u64);
+                    peer.options.tcp_keepalive=Some(pingora::protocols::TcpKeepalive{idle,interval:idle,count:3,#[cfg(target_os="linux")] user_timeout:Duration::ZERO});
+                }
+                if !h.upstream_bind_to.trim().is_empty() {
+                    if let Ok(ip)=h.upstream_bind_to.trim().parse::<IpAddr>() {
+                        let mut bind=pingora::connectors::l4::BindTo::default(); bind.addr=Some(SocketAddr::new(ip,0)); peer.options.bind_to=Some(bind);
+                    }
+                }
+                if h.upstream_dscp>0 { peer.options.dscp=Some(h.upstream_dscp.min(63) as u8); }
+                peer.options.tcp_fast_open = h.upstream_tcp_fast_open;
+                if h.upstream_tcp_recv_buf>0 { peer.options.tcp_recv_buf=Some(h.upstream_tcp_recv_buf as usize); }
+                if h.upstream_h2_stream_window>0 { peer.options.h2_stream_window_size=Some(h.upstream_h2_stream_window); }
+                if h.upstream_h2_connection_window>0 { peer.options.h2_connection_window_size=Some(h.upstream_h2_connection_window); }
+                if h.upstream_h2_ping_interval_secs>0 { peer.options.h2_ping_interval=Some(Duration::from_secs(h.upstream_h2_ping_interval_secs as u64)); }
+                if !h.upstream_curves.trim().is_empty() { peer.options.curves=Some(std::borrow::Cow::Owned(h.upstream_curves.trim().to_string())); }
+                peer.options.second_keyshare = h.upstream_second_keyshare;
+                for (name,value) in crate::advanced::parse_header_lines(&h.upstream_extra_proxy_headers) {
+                    if let Some(v)=value { peer.options.extra_proxy_headers.insert(name, v.into_bytes()); }
+                }
+                if let Some(ca_id)=h.upstream_ca_cert_id {
+                    match load_client_cert_key(&self.data_dir, ca_id) {
+                        Ok((_,Some(ca))) => peer.options.ca=Some(ca),
+                        Ok((cert_key,None)) => {
+                            // Leaf-only stored cert used as its own CA anchor.
+                            let _=cert_key;
+                            if let Ok(pem)=std::fs::read(self.data_dir.join(format!("certs/{ca_id}.crt"))) {
+                                if let Ok(chain)=X509::stack_from_pem(&pem) {
+                                    peer.options.ca=Some(Arc::new(chain.into_boxed_slice()));
+                                }
+                            }
+                        }
+                        Err(e)=>{ log::error!("proxy host {}: upstream CA load failed: {e}",h.id); ctx.error_override=Some(502); return Err(Error::new_str("upstream CA failed to load")); }
+                    }
+                }
+                if !h.upstream_connect_proxy_host.trim().is_empty() && h.upstream_connect_proxy_port>0 {
+                    // CONNECT proxy via Pingora's native Proxy support.
+                    let proxy_host=h.upstream_connect_proxy_host.trim().to_string();
+                    let proxy_ips=resolve_checked(&proxy_host,h.upstream_connect_proxy_port,allow_private).await;
+                    match proxy_ips {
+                        Ok(ips)=>{
+                            let headers=peer.options.extra_proxy_headers.iter().map(|(k,v)| (k.clone(),String::from_utf8_lossy(v).into_owned())).collect();
+                            peer.options.custom_l4=Some(Arc::new(ConnectProxyL4{proxy:SocketAddr::new(ips[0],h.upstream_connect_proxy_port),target_host:cand.host.clone(),target_port:cand.port,headers}));
+                        }
+                        Err(e)=>{ log::error!("proxy host {}: CONNECT proxy refused: {e}",h.id); ctx.error_override=Some(502); return Err(Error::new_str("CONNECT proxy target blocked")); }
+                    }
+                } else if h.proxy_protocol_outbound_enabled {
+                    let source=session.client_addr().and_then(|a| a.as_inet()).copied().unwrap_or(SocketAddr::from(([0,0,0,0],0)));
+                    let asserted=crate::advanced::proxy_source(source).unwrap_or(source);
+                    peer.options.custom_l4=Some(Arc::new(ProxyOutboundL4{source:asserted,destination:SocketAddr::new(ip,cand.port),version:if h.proxy_protocol_outbound_version==1 {1} else {2}}));
+                }
+            }
+            ctx.upstream_started = Some(Instant::now());
             return Ok(peer);
         }
         if saw_dns_failure {
@@ -3210,7 +3650,7 @@ impl ProxyHttp for ManagerProxy {
             && !ctx.grpc_request
             && !ctx.request_has_authorization
             && !ctx.request_has_cookie
-            && compress::negotiate(ctx.accept_encoding.as_deref()).is_some())
+            && compress::negotiate_with(ctx.accept_encoding.as_deref(), ctx.adv.as_ref().map(|h| h.compression_zstd_enabled).unwrap_or(false)).is_some())
             || branding_identity
             || ctx.cache_key.is_some()
         {
@@ -3223,7 +3663,23 @@ impl ProxyHttp for ManagerProxy {
             self.listen_port,
             client_ip(session),
             ctx.strip_auth,
-        )
+        )?;
+        if let Some(h)=ctx.adv.clone() {
+            apply_header_lines_req(upstream_request,&h.custom_request_headers);
+            if !h.host_override.trim().is_empty() {
+                let _=upstream_request.remove_header("host");
+                let _=upstream_request.insert_header("Host",h.host_override.trim().to_string());
+            }
+            if !h.rewrite_from.trim().is_empty() || !h.strip_prefix.trim().is_empty() {
+                let pq=upstream_request.uri.path_and_query().map(|v| v.as_str().to_string()).unwrap_or_else(|| "/".into());
+                let (path,query)=match pq.split_once('?') { Some((a,b))=>(a.to_string(),Some(b.to_string())), None=>(pq,None) };
+                let new_path=crate::advanced::rewrite_path(&path,&h.rewrite_from,&h.rewrite_to,&h.strip_prefix);
+                let new_pq=match query { Some(q)=>format!("{new_path}?{q}"), None=>new_path };
+                if let Ok(uri)=new_pq.parse::<http::Uri>() { upstream_request.set_uri(uri); }
+            }
+            if !ctx.request_id.is_empty() { let _=upstream_request.insert_header("X-Request-Id",ctx.request_id.clone()); }
+        }
+        Ok(())
     }
 
     async fn response_filter(
@@ -3262,9 +3718,38 @@ impl ProxyHttp for ManagerProxy {
                 );
             }
         }
+        ctx.upstream_ms = ctx.upstream_started.map(|t| t.elapsed().as_millis() as i64).unwrap_or(0);
+        crate::metrics::record_upstream(upstream_response.status.as_u16()>=500);
+        if let Some(h)=ctx.adv.clone() {
+            if h.circuit_breaker_enabled {
+                crate::advanced::breaker_record(h.id, upstream_response.status.as_u16()<500, h.circuit_breaker_threshold);
+            }
+            apply_header_lines_resp(upstream_response,&h.custom_response_headers);
+            if h.security_headers_enabled {
+                let text=if h.security_headers.trim().is_empty() { crate::advanced::DEFAULT_SECURITY_HEADERS } else { &h.security_headers };
+                for (name,value) in crate::advanced::parse_header_lines(text) {
+                    if !upstream_response.headers.contains_key(name.as_str()) {
+                        if let Some(v)=value { let _=upstream_response.insert_header(name,v); }
+                    }
+                }
+            }
+            if h.cors_enabled {
+                let origin=_session.get_header("origin").and_then(|v| v.to_str().ok()).map(str::to_string);
+                if let Some(headers)=crate::advanced::cors_headers(origin.as_deref(),&h.cors_allow_origins,&h.cors_allow_methods,&h.cors_allow_headers,&h.cors_expose_headers,h.cors_allow_credentials,h.cors_max_age_secs,false) {
+                    for (k,v) in headers { let _=upstream_response.insert_header(k,v); }
+                }
+            }
+            if !ctx.request_id.is_empty() { let _=upstream_response.insert_header("X-Request-Id",ctx.request_id.clone()); }
+            if h.timing_headers_enabled {
+                let total=ctx.start.elapsed().as_millis();
+                let _=upstream_response.insert_header("Server-Timing",format!("upstream;dur={}, total;dur={}",ctx.upstream_ms,total));
+                let _=upstream_response.insert_header("X-PPM-Timing",format!("upstream_ms={};total_ms={}",ctx.upstream_ms,total));
+            }
+        }
         if self.tls && ctx.hsts {
+            let value=ctx.adv.as_ref().map(|h| crate::advanced::hsts_value(h.hsts_max_age_secs,h.hsts_subdomains,h.hsts_preload,h.hsts_max_age_secs>0||h.hsts_preload)).unwrap_or_else(|| HSTS_VALUE.to_string());
             upstream_response
-                .insert_header("Strict-Transport-Security", HSTS_VALUE)?;
+                .insert_header("Strict-Transport-Security", value)?;
         }
         fn header(resp: &ResponseHeader, name: &str) -> Option<String> {
             resp.headers
@@ -3322,7 +3807,7 @@ impl ProxyHttp for ManagerProxy {
             upstream_response.insert_header("X-PPM-Cache", status_value)?;
         }
         let negotiated = if compressible {
-            compress::negotiate(ctx.accept_encoding.as_deref())
+            compress::negotiate_with(ctx.accept_encoding.as_deref(), ctx.adv.as_ref().map(|h| h.compression_zstd_enabled).unwrap_or(false))
         } else {
             None
         };
@@ -3531,7 +4016,10 @@ impl ProxyHttp for ManagerProxy {
             remaining,
             ctx.candidates.len(),
         );
+        crate::metrics::record_upstream_connect_error();
+        if let Some(h)=&ctx.adv { if h.circuit_breaker_enabled { crate::advanced::breaker_record(h.id,false,h.circuit_breaker_threshold); } }
         if retry {
+            crate::metrics::record_lb_retry();
             ctx.advance_candidate = true;
             log::warn!(
                 "upstream connect failed ({}); retrying next pool member (attempt {} of {})",
@@ -3666,6 +4154,11 @@ impl ProxyHttp for ManagerProxy {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Self::CTX) {
+        if let Some(host_id)=ctx.inflight_host.take() {
+            exact_inflight().lock().unwrap().entry(host_id).and_modify(|v| *v-=1);
+            crate::metrics::inflight_dec();
+        }
+        ctx.inflight_guard.take();
         // Session end: release the pool member's in-flight count
         // (least_connections). take() makes this exactly-once.
         if let Some(member) = ctx.lb_member.take() {
@@ -3752,6 +4245,23 @@ impl ProxyHttp for ManagerProxy {
         crate::reqlog::record_traffic(request_bytes, response_bytes as u64);
         // Prometheus request counters (phase 4, metrics.rs).
         crate::metrics::record_request(&host, status);
+        crate::metrics::record_latency(ctx.start.elapsed());
+        crate::metrics::record_bytes(request_bytes, response_bytes as u64);
+        if self.tls { crate::metrics::record_tls_request(); }
+        if let Some(h)=ctx.adv.clone() {
+            if h.mirror_enabled && !ctx.mirror_overflow && h.mirror_port>0 && !h.mirror_host.trim().is_empty() {
+                let methods: Vec<String>=h.mirror_methods.split(',').map(|x| x.trim().to_ascii_uppercase()).filter(|x| !x.is_empty()).collect();
+                let percent=if h.mirror_percent==0 {100} else {h.mirror_percent.min(100)};
+                let seed = if ctx.request_id.is_empty() {
+                    format!("{}:{}:{}:{}", h.id, path, ip, ctx.start.elapsed().as_nanos())
+                } else { format!("{}:{}", h.id, ctx.request_id) };
+                let bucket=(crate::advanced::fnv_hash(&seed)%100) as u32;
+                if (methods.is_empty()||methods.contains(&method.to_ascii_uppercase())) && bucket<percent {
+                    let allow_private=self.snapshot.read().unwrap().allow_private_upstreams;
+                    spawn_mirror(h,method.clone(),path.clone(),ctx.mirror_body.clone(),allow_private);
+                }
+            }
+        }
         self.reqlog.log(crate::reqlog::RequestLog {
             created_at: crate::auth::now_unix(),
             method,
@@ -3766,6 +4276,9 @@ impl ProxyHttp for ManagerProxy {
                 None => "-".to_string(),
             },
             user_agent,
+            request_id: ctx.request_id.clone(),
+            upstream_ms: ctx.upstream_ms,
+            timing: format!("total_ms={};upstream_ms={}",ctx.start.elapsed().as_millis(),ctx.upstream_ms),
         });
     }
 }
@@ -3846,6 +4359,62 @@ impl DynamicCertStore {
     /// Fail closed: toggle on but CA missing/unloadable still
     /// demands a certificate, verified against an empty store,
     /// so no client can pass until the operator fixes the CA.
+
+    fn apply_host_tls(&self, ssl: &mut SslRef, name: &str, cert: Option<(i64, &[X509])>) {
+        let host = {
+            let snap = self.snapshot.read().unwrap();
+            snap.proxy_host_for(name).cloned()
+        };
+        let Some(host) = host else { return };
+        use pingora::tls::ssl::SslVersion;
+        let version = |v: &str| match v {
+            "1.0" => Some(SslVersion::TLS1),
+            "1.1" => Some(SslVersion::TLS1_1),
+            "1.2" => Some(SslVersion::TLS1_2),
+            "1.3" => Some(SslVersion::TLS1_3),
+            _ => None,
+        };
+        if let Some(v) = version(host.tls_min_version.trim()) {
+            if let Err(e) = ssl.set_min_proto_version(Some(v)) { log::warn!("host {} min TLS: {e}", host.id); }
+        }
+        if let Some(v) = version(host.tls_max_version.trim()) {
+            if let Err(e) = ssl.set_max_proto_version(Some(v)) { log::warn!("host {} max TLS: {e}", host.id); }
+        }
+        if !host.tls_ciphers.trim().is_empty() {
+            // SslRef has no set_cipher_list in boring 5; call
+            // SSL_set_cipher_list on this connection directly.
+            if let Ok(list) = std::ffi::CString::new(host.tls_ciphers.trim()) {
+                let ok = unsafe { boring_sys::SSL_set_cipher_list(ssl.as_ptr(), list.as_ptr()) };
+                if ok != 1 { log::warn!("host {} ciphers rejected", host.id); }
+            }
+        }
+        if !host.tls_curves.trim().is_empty() {
+            if let Err(e) = ssl.set_curves_list(host.tls_curves.trim()) { log::warn!("host {} curves: {e}", host.id); }
+        }
+        // Per-host downstream HTTP/2: ALPN is decided in this
+        // callback, so http2_support=false really removes h2 for
+        // this SNI instead of only hiding it at the HTTP layer.
+        let alpn: &[u8] = if host.http2_support { b"\x02h2\x08http/1.1" } else { b"\x08http/1.1" };
+        if let Err(e) = ssl.set_alpn_protos(alpn) { log::warn!("host {} ALPN: {e}", host.id); }
+        if host.ocsp_stapling_enabled {
+            if let Some((cert_id, chain)) = cert {
+                if let Some(leaf) = chain.first() {
+                    let responder = leaf.ocsp_responders().ok()
+                        .and_then(|stack| stack.iter().next().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    let issuer = chain.get(1).unwrap_or(leaf);
+                    if let (Ok(leaf_der), Ok(issuer_der)) = (leaf.to_der(), issuer.to_der()) {
+                        if let Some(staple) = crate::ocsp::staple_for(cert_id, &responder, leaf_der, issuer_der) {
+                            if let Err(e) = ssl.set_ocsp_status(&staple) {
+                                log::warn!("host {} OCSP staple: {e}", host.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn apply_client_cert_verify(&self, ssl: &mut SslRef, name: &str) {
         let host = {
             let snap = self.snapshot.read().unwrap();
@@ -3985,6 +4554,7 @@ impl TlsAccept for DynamicCertStore {
                 return;
             }
         }
+        self.apply_host_tls(ssl, &name, Some((cert_id, &chain)));
         self.apply_client_cert_verify(ssl, &name);
     }
 
@@ -4098,6 +4668,7 @@ mod tests {
             enabled: true,
             created_at: 0,
             updated_at: 0,
+            ..Default::default()
         }
     }
 
@@ -4183,20 +4754,20 @@ mod tests {
         let (members, states, lb) = pool(&[1, 1]);
         let now = Instant::now();
         let picks: Vec<usize> = (0..6)
-            .map(|_| pick_index("round_robin", &members, &states, &lb, None, now))
+            .map(|_| pick_index("round_robin", &members, &states, &lb, None, now, None))
             .collect();
         assert_eq!(picks, vec![0, 1, 0, 1, 0, 1]);
         // Member 0 down (passive): every pick lands on member 1.
         states[0].mark_connect_failure(now);
         for _ in 0..4 {
             assert_eq!(
-                pick_index("round_robin", &members, &states, &lb, None, now),
+                pick_index("round_robin", &members, &states, &lb, None, now, None),
                 1
             );
         }
         // All down: fail open — still returns a member.
         states[1].mark_connect_failure(now);
-        let p = pick_index("round_robin", &members, &states, &lb, None, now);
+        let p = pick_index("round_robin", &members, &states, &lb, None, now, None);
         assert!(p < 2);
     }
 
@@ -4206,14 +4777,14 @@ mod tests {
         let now = Instant::now();
         let mut counts = [0usize; 2];
         for _ in 0..400 {
-            counts[pick_index("weighted", &members, &states, &lb, None, now)] += 1;
+            counts[pick_index("weighted", &members, &states, &lb, None, now, None)] += 1;
         }
         assert_eq!(counts, [300, 100]);
         // Smoothness: no run of the heavy member longer than its
         // weight in the first cycle.
         let (members, states, lb) = pool(&[3, 1]);
         let seq: Vec<usize> = (0..8)
-            .map(|_| pick_index("weighted", &members, &states, &lb, None, now))
+            .map(|_| pick_index("weighted", &members, &states, &lb, None, now, None))
             .collect();
         assert_eq!(seq.iter().filter(|&&i| i == 0).count(), 6);
         assert!(seq.windows(4).all(|w| w.iter().any(|&i| i == 1)));
@@ -4227,13 +4798,13 @@ mod tests {
         states[1].inflight.store(1, Ordering::Relaxed);
         states[2].inflight.store(3, Ordering::Relaxed);
         assert_eq!(
-            pick_index("least_connections", &members, &states, &lb, None, now),
+            pick_index("least_connections", &members, &states, &lb, None, now, None),
             1
         );
         // The idlest is down: next idlest healthy member wins.
         states[1].mark_connect_failure(now);
         assert_eq!(
-            pick_index("least_connections", &members, &states, &lb, None, now),
+            pick_index("least_connections", &members, &states, &lb, None, now, None),
             2
         );
     }
@@ -4243,10 +4814,10 @@ mod tests {
         let (members, states, lb) = pool(&[1, 1, 1, 1]);
         let now = Instant::now();
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
-        let first = pick_index("ip_hash", &members, &states, &lb, Some(ip), now);
+        let first = pick_index("ip_hash", &members, &states, &lb, Some(ip), now, None);
         for _ in 0..50 {
             assert_eq!(
-                pick_index("ip_hash", &members, &states, &lb, Some(ip), now),
+                pick_index("ip_hash", &members, &states, &lb, Some(ip), now, None),
                 first
             );
         }
@@ -4254,7 +4825,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for n in 0..64u8 {
             let ip = IpAddr::from([198, 51, 100, n]);
-            seen.insert(pick_index("ip_hash", &members, &states, &lb, Some(ip), now));
+            seen.insert(pick_index("ip_hash", &members, &states, &lb, Some(ip), now, None));
         }
         assert!(seen.len() > 1, "ip_hash must spread clients: {seen:?}");
     }
@@ -4271,11 +4842,11 @@ mod tests {
                 (n >> 8) as u8,
                 (n & 0xff) as u8,
             ]);
-            let pick = pick_index("ketama", &members, &states, &lb, Some(ip), now);
+            let pick = pick_index("ketama", &members, &states, &lb, Some(ip), now, None);
             counts[pick] += 1;
             // Same client always lands on the same member.
             assert_eq!(
-                pick_index("ketama", &members, &states, &lb, Some(ip), now),
+                pick_index("ketama", &members, &states, &lb, Some(ip), now, None),
                 pick
             );
         }
@@ -4298,7 +4869,7 @@ mod tests {
             .collect();
         let before: Vec<usize> = clients
             .iter()
-            .map(|ip| pick_index("ketama", &members, &states, &lb, Some(*ip), now))
+            .map(|ip| pick_index("ketama", &members, &states, &lb, Some(*ip), now, None))
             .collect();
         // Member 3 leaves the pool entirely (config edit): the
         // remaining pool is a fresh 3-member set, as build_candidates
@@ -4306,7 +4877,7 @@ mod tests {
         let (members3, states3, lb3) = pool(&[1, 1, 1]);
         let after: Vec<usize> = clients
             .iter()
-            .map(|ip| pick_index("ketama", &members3, &states3, &lb3, Some(*ip), now))
+            .map(|ip| pick_index("ketama", &members3, &states3, &lb3, Some(*ip), now, None))
             .collect();
         let mut moved = 0usize;
         let mut moved_from_survivors = 0usize;
@@ -4335,7 +4906,7 @@ mod tests {
         let (wmembers, wstates, wlb) = pool(&[3, 1]);
         let mut wcounts = [0usize; 2];
         for ip in &clients {
-            wcounts[pick_index("ketama", &wmembers, &wstates, &wlb, Some(*ip), now)] += 1;
+            wcounts[pick_index("ketama", &wmembers, &wstates, &wlb, Some(*ip), now, None)] += 1;
         }
         assert!(
             wcounts[0] > wcounts[1] * 2,
@@ -4833,7 +5404,8 @@ mod tests {
 
     #[test]
     fn peer_options_phase3_tuning() {
-        use pingora::protocols::ALPN;
+        use pingora::protocols::GetSocketDigest;
+use pingora::protocols::ALPN;
         let addr: SocketAddr = "8.8.8.8:443".parse().unwrap();
         // Default tuning: exact pre-phase-3 peer (h1, no keepalive).
         let mut peer = HttpPeer::new(addr, true, "example.com".to_string());
@@ -5023,4 +5595,88 @@ mod tests {
         add_vary_accept_encoding(&mut resp).unwrap();
         assert_eq!(resp.headers.get("vary").unwrap().to_str().unwrap(), "*");
     }
+}
+
+/// Parse SNI from a TLS ClientHello (first record). Returns None on
+/// any malformed/truncated input; caller then drops the connection.
+pub fn parse_client_hello_sni(buf: &[u8]) -> Option<String> {
+    if buf.len() < 5 || buf[0] != 22 { return None; }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    let body = buf.get(5..5 + record_len)?;
+    if body.first() != Some(&1) { return None; }
+    let hs_len = ((body[1] as usize) << 16) | ((body[2] as usize) << 8) | body[3] as usize;
+    let hs = body.get(4..4 + hs_len)?;
+    let mut pos = 2 + 32; // version + random
+    let sid_len = *hs.get(pos)? as usize; pos += 1 + sid_len;
+    let cs_len = u16::from_be_bytes([*hs.get(pos)?, *hs.get(pos + 1)?]) as usize; pos += 2 + cs_len;
+    let comp_len = *hs.get(pos)? as usize; pos += 1 + comp_len;
+    let ext_total = u16::from_be_bytes([*hs.get(pos)?, *hs.get(pos + 1)?]) as usize; pos += 2;
+    let ext_end = pos + ext_total;
+    while pos + 4 <= ext_end && pos + 4 <= hs.len() {
+        let ty = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
+        let len = u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]) as usize;
+        let data = hs.get(pos + 4..pos + 4 + len)?;
+        if ty == 0 {
+            // server_name_list: len(2) type(1) name_len(2) name
+            if data.len() < 5 || data[2] != 0 { return None; }
+            let name_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+            let name = data.get(5..5 + name_len)?;
+            return std::str::from_utf8(name).ok().map(|n| normalize_host(n));
+        }
+        pos += 4 + len;
+    }
+    None
+}
+
+/// TLS passthrough / SNI routing listener (opt-in port): peek the
+/// ClientHello, route by SNI to the host's passthrough target and
+/// splice raw bytes — TLS is never terminated here.
+pub fn spawn_tls_passthrough(snapshot: SharedSnapshot, port: u16) {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("passthrough runtime");
+        rt.block_on(async move {
+            let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+                Ok(l) => l,
+                Err(e) => { log::error!("tls passthrough bind :{port} failed: {e}"); return; }
+            };
+            log::info!("tls passthrough listening on :{port}");
+            loop {
+                let Ok((mut client, peer)) = listener.accept().await else { continue };
+                let snapshot = snapshot.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 16384];
+                    let n = match tokio::time::timeout(Duration::from_secs(10), client.read(&mut buf)).await {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => return,
+                    };
+                    buf.truncate(n);
+                    let Some(sni) = parse_client_hello_sni(&buf) else {
+                        log::warn!("tls passthrough: no SNI from {peer}");
+                        return;
+                    };
+                    let (target, allow_private) = {
+                        let snap = snapshot.read().unwrap();
+                        let host = snap.proxy_hosts.iter().find(|h| h.enabled && h.tls_passthrough_enabled
+                            && h.domain_names.iter().any(|d| crate::model::domain_matches(d, &sni)));
+                        (host.map(|h| (h.tls_passthrough_host.clone(), if h.tls_passthrough_port == 0 { 443 } else { h.tls_passthrough_port })), snap.allow_private_upstreams)
+                    };
+                    let Some((host, tport)) = target else {
+                        log::warn!("tls passthrough: no route for SNI {sni}");
+                        return;
+                    };
+                    let ips = match resolve_checked(&host, tport, allow_private).await {
+                        Ok(v) => v,
+                        Err(e) => { log::warn!("tls passthrough {sni}: {e}"); return; }
+                    };
+                    let mut upstream = match tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(SocketAddr::new(ips[0], tport))).await {
+                        Ok(Ok(s)) => s,
+                        _ => return,
+                    };
+                    if upstream.write_all(&buf).await.is_err() { return; }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+    });
 }

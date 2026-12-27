@@ -484,6 +484,17 @@ function normalizeChecklistApplyResults(raw: unknown): ChecklistApplyResult[] {
 	return out;
 }
 
+export interface PanelNotification {
+	id: string;
+	severity: string;
+	title: string;
+	subtitle: string;
+	to: string;
+	sig: string;
+	read: boolean;
+	dismissed: boolean;
+}
+
 export const api = {
 	setupStatus: () => request<{ setup: boolean; setup_token_required?: boolean }>("/setup"),
 	setup: (body: { name: string; email: string; password: string; setup_token?: string }) =>
@@ -643,6 +654,36 @@ export const api = {
 	getRequestLogStats: () => request<import("./types").RequestLogStats>("/request-logs/stats"),
 	logs: (source: string) => request<{ lines: string[] } | string[]>(`/logs?source=${encodeURIComponent(source)}`),
 	proxyHostLogs: (id: number) => request<{ lines: string[] } | string[]>(`/proxy-hosts/${id}/logs`),
+	clearLogs: (scope: "access" | "request" | "all") =>
+		request<{ ok: boolean; cleared: Record<string, number> }>("/logs/clear", {
+			method: "POST",
+			body: JSON.stringify({ scope }),
+		}),
+	notifications: () =>
+		request<{ items: PanelNotification[]; unread: number }>("/notifications?include_dismissed=1"),
+	notificationState: (sig: string, state: "read" | "dismissed" | "") =>
+		request<{ ok: boolean; affected: number }>("/notifications/state", {
+			method: "POST",
+			body: JSON.stringify({ sig, state }),
+		}),
+	downloadBackup: async (): Promise<Blob> => {
+		const token = getToken();
+		const res = await fetch(`${PPM_BASE}/api/backup`, {
+			headers: token ? { Authorization: `Bearer ${token}` } : {},
+		});
+		if (!res.ok) throw new ApiError(res.status, "backup failed");
+		return res.blob();
+	},
+	restoreBackup: async (file: File) => {
+		const token = getToken();
+		const res = await fetch(`${PPM_BASE}/api/backup/restore`, {
+			method: "POST",
+			headers: token ? { Authorization: `Bearer ${token}` } : {},
+			body: file,
+		});
+		if (!res.ok) throw new ApiError(res.status, "restore failed");
+		return (await res.json()) as { ok: boolean; staged_entries: number; restart_required: boolean };
+	},
 	cfStatus: () => request<CfStatus>("/cloudflare/status"),
 	cfSetToken: (token: string) =>
 		request<CfStatus>("/cloudflare/token", { method: "PUT", body: JSON.stringify({ token }) }),

@@ -157,35 +157,71 @@ alternative is implemented instead.
    hits on both storages (FileCache mirrors MemCache's
    streaming-partial-write contract), and header-serde meta
    encoding (`CacheMeta::serialize` header section).
-4. Operations — ServerConf from panel/env, explicit graceful
-   shutdown, internal backup/restore, zero-downtime upgrade
-   evaluation in Docker.
-5. Protocol & TLS — gRPC-Web bridge, zstd compression, ALPN
-   fallback/per-host, min-TLS/ciphers per host, OCSP stapling,
-   ACME DNS-01/wildcard, PROXY protocol via PreTls hook.
-6. Observability — latency histograms, upstream/LB/connection
-   metrics, request ID, timing breakdown.
-7. Manipulation & auth — custom headers, rewrite/strip-prefix,
-   per-path redirects, CORS, forward-auth, geo-blocking,
-   custom WAF rules.
-8. Peer & protocol depth — full `PeerOptions` surface in the
-   panel (every option Pingora 0.9.1 exposes), downstream
-   h2c and real per-host downstream HTTP/2 control (the
-   per-host h2 field must drive the data plane, not only the
-   form), WebSocket ping/pong handling.
-9. Discovery & balancing depth — service discovery for
-   upstreams, Random and FNVHash load balancing with a
-   configurable key, circuit breaker.
-10. Limits & telemetry — `pingora-limits` integration,
-    foundations telemetry, Sentry reporting.
-11. TLS & listener depth — SNI override, independent CA per
-    host, listener `reuseport`, HSTS / security headers,
-    TLS passthrough with SNI routing.
-12. DNS & egress — DNS resolver with Happy Eyeballs,
-    request mirroring.
-13. HTTP/3 — only with a mature library compatible with the
-    Pingora 0.9.1 stack; otherwise precise source evidence
-    of why not, and the closest complete alternative.
-14. Remainder sweep — every other missing/partial row of the
-    2026-12-27 gap analysis not covered above, closed out
-    item by item with evidence.
+4. **Operations — Done in 0.2.0.** `ServerConf` from panel
+   settings/env (threads, work-stealing/NoSteal, listener tasks,
+   max_retries, global keepalive pool, grace/graceful-shutdown
+   timeouts, upgrade sock, pid/error log, CA file, client bind,
+   offload pools, blocking threads), graceful shutdown via
+   Pingora's own signal handling (grace `None` keeps the upstream
+   300s default), internal backup/restore (checksummed archive,
+   staged restore applied at boot, pre-restore rollback copy).
+   Zero-downtime: process upgrade via upgrade sock + SIGQUIT is
+   supported by Pingora; Docker container recreate is not
+   zero-downtime by itself — the deploy procedure keeps the old
+   container/image for rollback and health-gates the new one.
+5. **Protocol & TLS — Done in 0.2.0.** gRPC-Web bridge
+   (opt-in per host), zstd (opt-in), ALPN fallback/per-host,
+   min/max TLS + ciphers + curves per host, OCSP stapling
+   (fail-open), ACME DNS-01 via Cloudflare incl. wildcards,
+   PROXY protocol inbound (PreTls, trusted CIDRs) and outbound
+   v1/v2. Plain-HTTP inbound PROXY protocol has no Pingora hook
+   and is not offered; TLS listener and streams cover it.
+6. **Observability — Done in 0.2.0.** Latency histogram,
+   upstream/LB/connection/inflight/TLS/bytes/WAF/geo/circuit/
+   mirror metrics (Prometheus + JSON summary), request ID,
+   Server-Timing/X-PPM-Timing, request-log request_id/upstream_ms/timing.
+7. **Manipulation & auth — Done in 0.2.0.** Custom request/
+   response headers, Host override, rewrite/strip-prefix,
+   per-path redirects, CORS, forward-auth (fail-closed,
+   SSRF-guarded), geo allow/block, custom WAF rules.
+8. **Peer & protocol depth — Done in 0.2.0.** PeerOptions
+   surface (timeouts, bind, DSCP, fast-open, recv buf, h2
+   windows/ping, extra proxy headers, curves, second keyshare,
+   CONNECT proxy), downstream h2c + H2 options, real per-host
+   downstream HTTP/2 via ALPN, WebSocket timeout; WS ping is
+   transport-level (TCP keepalive probe) because Pingora tunnels
+   upgraded connections opaquely — no WS frame injection.
+9. **Discovery & balancing — Done in 0.2.0.** DNS service
+   discovery (last-good set on failure), Random, FNVHash with
+   header/cookie/query/IP key, circuit breaker, least-conn/IP-hash.
+10. **Limits & telemetry — Done in 0.2.0.** `pingora-limits`
+    inflight guard + exact counter, foundations telemetry
+    (loopback), Sentry (write-only DSN).
+11. **TLS & listener depth — Done in 0.2.0.** SNI override,
+    independent upstream CA per host, listener reuseport/
+    fastopen/DSCP/buffers/ipv6-only, HSTS + security headers,
+    TLS passthrough with SNI routing, stream TLS termination/
+    origination + PROXY protocol + reuseport/fastopen/DSCP.
+12. **DNS & egress — Done in 0.2.0.** Per-host DNS cache TTL,
+    Happy Eyeballs address ordering (IPv6/IPv4 interleave;
+    Pingora owns the connect race), request mirroring
+    (method/percent, 64KiB body cap, SSRF-guarded).
+13. **HTTP/3 — Evidence-closed in 0.2.0.** Pingora 0.9.1 has no
+    HTTP/3 listener; Quinn is mature but `h3`/`h3-quinn` remain
+    0.0.x pre-1.0, so no production HTTP/3 is claimed or
+    advertised. The `http3_enabled` setting logs this explicitly
+    and H1/H2 keep serving; revisit when h3 reaches 1.0 or
+    Pingora ships a listener.
+14. **Remainder sweep — Done in 0.2.0.** Header-serde meta and
+    purge pattern/tag verified from 0.1.9; `upstream_modules`
+    feature enabled (no default upstream module; compression/
+    cache stay in PPM hooks); listener options, L4 stream TLS,
+    background services (foundations), memory-cache/TinyUFO via
+    pingora-cache, session tickets via BoringSSL defaults,
+    rate-limit scopes (global/per-host/per-IP), error pages.
+    Assistant: full-panel tool coverage incl. server-side
+    notifications (list/get/read/dismiss), audit/panel logs,
+    manual log clear (UI button + API + assistant tool, audited;
+    audit log itself is never cleared), metrics/cache/geoip/bot/
+    ddos/perf/backup/ops tools — writes stay confirmation-gated
+    and audited.

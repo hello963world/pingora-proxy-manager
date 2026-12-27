@@ -715,12 +715,27 @@ function RequestLogMonitor() {
 
 export function LogsPage() {
 	const { t } = useLocale();
+	const toast = useToast();
 	const [tab, setTab] = useState<"requests" | "text">("requests");
+	const [confirmClear, setConfirmClear] = useState(false);
+	const [clearing, setClearing] = useState(false);
+	const clearLogs = async () => {
+		setClearing(true);
+		try {
+			await api.clearLogs("all");
+			toast.push("success", t("logsCleared"));
+			window.dispatchEvent(new Event("ppm:logs-cleared"));
+		} catch {
+			toast.push("error", t("serverError"));
+		}
+		setClearing(false);
+		setConfirmClear(false);
+	};
 	return (
 		<div className="ppm-page">
 			<PageHeader title={t("logs")} description={t("descLogs")} icon={<IconFileText size={20} />} />
 			<div className="ppm-page-body">
-				<div className="mb-[18px]">
+				<div className="mb-[18px] flex flex-wrap items-center justify-between gap-3">
 					<Segmented
 						value={tab}
 						onChange={setTab}
@@ -745,8 +760,23 @@ export function LogsPage() {
 							},
 						]}
 					/>
+					<Button type="button" variant="ghost-danger" loading={clearing} onClick={() => setConfirmClear(true)}>
+						<IconTrash size={16} stroke={1.5} />
+						{t("clearLogs")}
+					</Button>
 				</div>
 				{tab === "requests" ? <RequestLogMonitor /> : <TextLogsView />}
+				{confirmClear && (
+					<ConfirmDialog
+						open
+						onCancel={() => setConfirmClear(false)}
+						onConfirm={() => void clearLogs()}
+						title={t("clearLogs")}
+						body={t("clearLogsConfirm")}
+						confirmLabel={t("clearLogs")}
+						cancelLabel={t("cancel")}
+					/>
+				)}
 			</div>
 		</div>
 	);
@@ -2082,6 +2112,124 @@ function ProxySettingsSection({ data, setData }: { data: SettingsData; setData: 
 	);
 }
 
+
+/* ---------- Operations / listener / telemetry (phase 5) ---------- */
+
+const OPS_NUMBERS: [string, string][] = [
+	["ops_threads", "ops_threads"], ["ops_listener_tasks_per_fd", "ops_listener_tasks_per_fd"],
+	["ops_max_retries", "ops_max_retries"], ["ops_upstream_keepalive_pool_size", "ops_upstream_keepalive_pool_size"],
+	["ops_grace_period_secs", "ops_grace_period_secs"], ["ops_graceful_shutdown_timeout_secs", "ops_graceful_shutdown_timeout_secs"],
+	["listener_tcp_fastopen", "listener_tcp_fastopen"], ["listener_dscp", "listener_dscp"],
+	["listener_snd_buf", "listener_snd_buf"], ["listener_recv_buf", "listener_recv_buf"],
+	["downstream_h2_max_streams", "downstream_h2_max_streams"],
+	["proxy_protocol_inbound_version", "proxy_protocol_inbound_version"],
+	["tls_passthrough_port", "tlsPassthroughPort"], ["foundations_port", "foundations_port"],
+];
+const OPS_SWITCHES: [string, string][] = [
+	["ops_work_stealing", "ops_work_stealing"], ["listener_reuseport", "reuseport"],
+	["listener_ipv6_only", "listener_ipv6_only"], ["h2c_enabled", "h2c"],
+	["allow_connect_proxying", "allow_connect_proxying"],
+	["proxy_protocol_inbound_enabled", "proxyProtocolInbound"],
+	["foundations_enabled", "foundations"], ["http3_enabled", "http3"],
+];
+const OPS_TEXTS: [string, string][] = [
+	["proxy_protocol_trusted_cidrs", "trustedCidrs"], ["sentry_environment", "sentry_environment"],
+	["ops_ca_file", "ops_ca_file"], ["ops_client_bind_ipv4", "ops_client_bind_ipv4"],
+	["ops_client_bind_ipv6", "ops_client_bind_ipv6"],
+];
+
+function OpsSettingsSection({ data, setData }: { data: SettingsData; setData: React.Dispatch<React.SetStateAction<SettingsData>> }) {
+	const { t } = useLocale();
+	const label = (k: string) => {
+		const v = (t as (key: string) => string)(k);
+		return v === k ? k : v;
+	};
+	return (
+		<Frame>
+			<FrameHeader>
+				<FrameTitle className="flex items-center gap-2">
+					<IconGauge size={18} stroke={1.5} className="shrink-0 text-icon" />
+					{t("operations")}
+				</FrameTitle>
+				<FrameDescription>{t("restartRequired")}</FrameDescription>
+			</FrameHeader>
+			<FramePanel>
+				<div className="divide-y divide-border">
+					{OPS_SWITCHES.map(([key, lab]) => (
+						<SettingRow key={key} title={label(lab)}>
+							<Switch checked={Boolean(data[key])} onChange={(c) => setData((p) => ({ ...p, [key]: c }))} />
+						</SettingRow>
+					))}
+					{OPS_NUMBERS.map(([key, lab]) => (
+						<SettingRow key={key} title={label(lab)}>
+							<Input className="w-[140px] tabular-nums" dir="ltr" type="number" min={0}
+								value={Number(data[key] ?? 0)}
+								onChange={(e) => setData((p) => ({ ...p, [key]: Math.max(0, Number(e.target.value) || 0) }))} />
+						</SettingRow>
+					))}
+					{OPS_TEXTS.map(([key, lab]) => (
+						<SettingRow key={key} title={label(lab)}>
+							<Input className="w-[240px]" dir="ltr" value={String(data[key] ?? "")}
+								onChange={(e) => setData((p) => ({ ...p, [key]: e.target.value }))} />
+						</SettingRow>
+					))}
+					<SettingRow title={t("sentryDsn")}>
+						<Input className="w-[240px]" dir="ltr" type="password" autoComplete="off"
+							placeholder={data.sentry_configured ? "••••••••" : ""}
+							value={String(data.sentry_dsn ?? "")}
+							onChange={(e) => setData((p) => ({ ...p, sentry_dsn: e.target.value }))} />
+					</SettingRow>
+				</div>
+			</FramePanel>
+		</Frame>
+	);
+}
+
+function BackupSection() {
+	const { t } = useLocale();
+	const toast = useToast();
+	const fileRef = useRef<HTMLInputElement>(null);
+	const download = async () => {
+		try {
+			const blob = await api.downloadBackup();
+			const a = document.createElement("a");
+			a.href = URL.createObjectURL(blob);
+			a.download = "ppm-backup.ppmbak";
+			a.click();
+			URL.revokeObjectURL(a.href);
+		} catch {
+			toast.push("error", t("serverError"));
+		}
+	};
+	const restore = async (file: File) => {
+		try {
+			await api.restoreBackup(file);
+			toast.push("success", t("restartRequired"));
+		} catch {
+			toast.push("error", t("serverError"));
+		}
+	};
+	return (
+		<Frame>
+			<FrameHeader>
+				<FrameTitle className="flex items-center gap-2">
+					<IconHistory size={18} stroke={1.5} className="shrink-0 text-icon" />
+					{t("backup")}
+				</FrameTitle>
+				<FrameDescription>{t("restartRequired")}</FrameDescription>
+			</FrameHeader>
+			<FramePanel>
+				<div className="flex flex-wrap gap-3">
+					<Button type="button" onClick={() => void download()}>{t("downloadBackup")}</Button>
+					<Button type="button" variant="ghost" onClick={() => fileRef.current?.click()}>{t("restoreBackup")}</Button>
+					<input ref={fileRef} type="file" className="hidden"
+						onChange={(e) => { const f = e.target.files?.[0]; if (f) void restore(f); e.target.value = ""; }} />
+				</div>
+			</FramePanel>
+		</Frame>
+	);
+}
+
 export function SettingsPage() {
 	const { t, lang, setLang } = useLocale();
 	const toast = useToast();
@@ -2406,6 +2554,7 @@ export function SettingsPage() {
 						<BotSettingsSection data={data} setData={setData} submitting={submitting} />
 						<DdosSettingsSection data={data} setData={setData} submitting={submitting} />
 						<ConnSettingsSection data={data} setData={setData} />
+						<OpsSettingsSection data={data} setData={setData} />
 					</form>
 					{/* Local preferences: kept outside the server-backed form
 					    above — this frame never submits to /api/settings. */}
@@ -2424,6 +2573,7 @@ export function SettingsPage() {
 						</FramePanel>
 					</Frame>
 					<PanelDomainSection />
+					<BackupSection />
 				</div>
 			</div>
 			{confirmSecretPath && (

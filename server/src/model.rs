@@ -343,12 +343,105 @@ pub struct ProxyHost {
     pub max_request_body_bytes: u64,
     #[serde(default)]
     pub max_request_header_bytes: u64,
+
+    // ---- Phase 5 parts 4-14 (all opt-in; defaults preserve 0.1.9) ----
+    #[serde(default)] pub grpc_web_enabled: bool,
+    #[serde(default)] pub compression_zstd_enabled: bool,
+    #[serde(default)] pub tls_min_version: String,
+    #[serde(default)] pub tls_max_version: String,
+    #[serde(default)] pub tls_ciphers: String,
+    #[serde(default)] pub tls_curves: String,
+    #[serde(default)] pub ocsp_stapling_enabled: bool,
+    #[serde(default)] pub upstream_alpn_mode: String,
+    #[serde(default)] pub upstream_sni_override: String,
+    #[serde(default, skip_serializing_if="Option::is_none")] pub upstream_ca_cert_id: Option<i64>,
+    #[serde(default="default_true")] pub upstream_tls_verify_enabled: bool,
+    #[serde(default="default_true")] pub upstream_verify_hostname: bool,
+    #[serde(default)] pub upstream_alternative_cn: String,
+    #[serde(default)] pub upstream_curves: String,
+    #[serde(default)] pub upstream_second_keyshare: bool,
+    #[serde(default)] pub proxy_protocol_outbound_enabled: bool,
+    #[serde(default)] pub proxy_protocol_outbound_version: u32,
+    #[serde(default)] pub request_id_enabled: bool,
+    #[serde(default)] pub timing_headers_enabled: bool,
+    #[serde(default)] pub custom_request_headers: String,
+    #[serde(default)] pub custom_response_headers: String,
+    #[serde(default)] pub host_override: String,
+    #[serde(default)] pub rewrite_from: String,
+    #[serde(default)] pub rewrite_to: String,
+    #[serde(default)] pub strip_prefix: String,
+    #[serde(default)] pub redirect_rules: String,
+    #[serde(default)] pub cors_enabled: bool,
+    #[serde(default)] pub cors_allow_origins: String,
+    #[serde(default)] pub cors_allow_methods: String,
+    #[serde(default)] pub cors_allow_headers: String,
+    #[serde(default)] pub cors_expose_headers: String,
+    #[serde(default)] pub cors_allow_credentials: bool,
+    #[serde(default)] pub cors_max_age_secs: u32,
+    #[serde(default)] pub forward_auth_url: String,
+    #[serde(default)] pub forward_auth_headers: String,
+    #[serde(default)] pub forward_auth_timeout_secs: u32,
+    #[serde(default)] pub geo_block_countries: String,
+    #[serde(default)] pub geo_allow_countries: String,
+    #[serde(default)] pub waf_rules: String,
+    #[serde(default)] pub upstream_write_timeout_secs: u32,
+    #[serde(default)] pub upstream_total_connect_timeout_secs: u32,
+    #[serde(default)] pub upstream_bind_to: String,
+    #[serde(default)] pub upstream_dscp: u32,
+    #[serde(default)] pub upstream_tcp_fast_open: bool,
+    #[serde(default)] pub upstream_tcp_recv_buf: u32,
+    #[serde(default)] pub upstream_h2_stream_window: u32,
+    #[serde(default)] pub upstream_h2_connection_window: u32,
+    #[serde(default)] pub upstream_h2_ping_interval_secs: u32,
+    #[serde(default)] pub upstream_extra_proxy_headers: String,
+    #[serde(default)] pub upstream_connect_proxy_host: String,
+    #[serde(default)] pub upstream_connect_proxy_port: u16,
+    #[serde(default)] pub websocket_ping_interval_secs: u32,
+    #[serde(default)] pub websocket_timeout_secs: u32,
+    #[serde(default)] pub service_discovery_enabled: bool,
+    #[serde(default)] pub service_discovery_name: String,
+    #[serde(default)] pub service_discovery_interval_secs: u32,
+    #[serde(default)] pub lb_hash_key_source: String,
+    #[serde(default)] pub lb_hash_key_name: String,
+    #[serde(default)] pub circuit_breaker_enabled: bool,
+    #[serde(default)] pub circuit_breaker_threshold: u32,
+    #[serde(default)] pub circuit_breaker_cooldown_secs: u32,
+    #[serde(default)] pub max_inflight_requests: u32,
+    #[serde(default)] pub hsts_max_age_secs: u32,
+    #[serde(default)] pub hsts_subdomains: bool,
+    #[serde(default)] pub hsts_preload: bool,
+    #[serde(default)] pub security_headers_enabled: bool,
+    #[serde(default)] pub security_headers: String,
+    #[serde(default)] pub tls_passthrough_enabled: bool,
+    #[serde(default)] pub tls_passthrough_host: String,
+    #[serde(default)] pub tls_passthrough_port: u16,
+    #[serde(default)] pub happy_eyeballs_enabled: bool,
+    #[serde(default)] pub dns_cache_ttl_secs: u32,
+    #[serde(default)] pub mirror_enabled: bool,
+    #[serde(default)] pub mirror_host: String,
+    #[serde(default)] pub mirror_port: u16,
+    #[serde(default)] pub mirror_percent: u32,
+    #[serde(default)] pub mirror_methods: String,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+}
+
+impl Default for ProxyHost {
+    fn default() -> Self {
+        // Serde defaults for legacy documents, in struct form: used by
+        // panel host construction and tests via `..Default::default()`.
+        let mut h: ProxyHost = serde_json::from_value(serde_json::json!({
+            "id": 0, "domain_names": [], "forward_scheme": "http",
+            "forward_host": "", "forward_port": 80, "certificate_id": null,
+            "access_list_id": null
+        })).expect("proxy host defaults");
+        h.enabled = true;
+        h
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,6 +495,13 @@ pub struct Stream {
     pub certificate_id: Option<i64>,
     #[serde(default)]
     pub ssl_enabled: bool,
+    #[serde(default)] pub upstream_tls_enabled: bool,
+    #[serde(default)] pub upstream_sni: String,
+    #[serde(default)] pub proxy_protocol_inbound_enabled: bool,
+    #[serde(default)] pub proxy_protocol_outbound_enabled: bool,
+    #[serde(default)] pub reuseport_enabled: bool,
+    #[serde(default)] pub tcp_fastopen_enabled: bool,
+    #[serde(default)] pub dscp: u32,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -450,6 +550,8 @@ pub struct Certificate {
     pub expires_at: Option<String>,
     #[serde(default)]
     pub auto_renew: bool,
+    #[serde(default)] pub acme_challenge_type: String,
+    #[serde(default)] pub acme_dns_provider: String,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -764,6 +866,7 @@ mod tests {
             enabled: true,
             created_at: 0,
             updated_at: 0,
+            ..Default::default()
         };
         let snap = Snapshot {
             proxy_hosts: vec![host(1, "*.example.com"), host(2, "app.example.com")],

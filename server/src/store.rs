@@ -1164,6 +1164,12 @@ impl Store {
         .map_err(|e| e.to_string())?;
         // Container memory % joined system_samples after the table
         // shipped; NULL when the container has no memory limit.
+        ensure_column(&conn, "request_logs", "request_id",
+            "ALTER TABLE request_logs ADD COLUMN request_id TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "request_logs", "upstream_ms",
+            "ALTER TABLE request_logs ADD COLUMN upstream_ms INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "request_logs", "timing",
+            "ALTER TABLE request_logs ADD COLUMN timing TEXT NOT NULL DEFAULT ''")?;
         ensure_column(
             &conn,
             "system_samples",
@@ -1237,6 +1243,16 @@ impl Store {
             mutation: (Mutex::new(MutationState::default()), Condvar::new()),
             snapshot_lock: Mutex::new(()),
         })
+    }
+
+    /// Consistent SQLite snapshot for internal backup (VACUUM INTO
+    /// under the connection lock; WAL-safe).
+    pub fn backup_snapshot(&self, path: &Path) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let _ = std::fs::remove_file(path);
+        conn.execute("VACUUM INTO ?1", params![path.to_string_lossy()])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     // ---- generic entity CRUD (JSON docs) ----
@@ -1955,8 +1971,8 @@ impl Store {
                 .prepare(
                     "INSERT INTO request_logs
                      (created_at, method, host, path, status, latency_ms,
-                      response_bytes, client_ip, upstream, user_agent)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                      response_bytes, client_ip, upstream, user_agent, request_id, upstream_ms, timing)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )
                 .map_err(|e| e.to_string())?;
             for r in rows {
@@ -1971,6 +1987,9 @@ impl Store {
                     r.client_ip,
                     r.upstream,
                     r.user_agent,
+                    r.request_id,
+                    r.upstream_ms,
+                    r.timing,
                 ])
                 .map_err(|e| e.to_string())?;
             }
@@ -1980,6 +1999,12 @@ impl Store {
 
     /// Retention: delete the oldest rows (in chunks of 1000) until at
     /// most `max_rows` remain.
+    pub fn request_logs_clear(&self) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM request_logs", []).map_err(|e| e.to_string())?;
+        Ok(n as i64)
+    }
+
     pub fn request_logs_prune(&self, max_rows: i64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         let total: i64 = conn
@@ -2021,7 +2046,7 @@ impl Store {
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT id, created_at, method, host, path, status, latency_ms,
-                        response_bytes, client_ip, upstream, user_agent
+                        response_bytes, client_ip, upstream, user_agent, request_id, upstream_ms, timing
                  FROM request_logs{where_sql}
                  ORDER BY id DESC LIMIT ? OFFSET ?"
             ))
@@ -2040,6 +2065,9 @@ impl Store {
                     "client_ip": r.get::<_, String>(8)?,
                     "upstream": r.get::<_, String>(9)?,
                     "user_agent": r.get::<_, String>(10)?,
+                    "request_id": r.get::<_, String>(11)?,
+                    "upstream_ms": r.get::<_, i64>(12)?,
+                    "timing": r.get::<_, String>(13)?,
                 }))
             })
             .map_err(|e| e.to_string())?;
@@ -3788,6 +3816,7 @@ mod tests {
             client_ip: "203.0.113.7".into(),
             upstream: "127.0.0.1:3000".into(),
             user_agent: "test".into(),
+            request_id: String::new(), upstream_ms: 0, timing: String::new(),
         };
         store
             .request_logs_insert(&[row(200, "/a"), row(404, "/b"), row(500, "/a/x")])
@@ -4004,6 +4033,7 @@ mod tests {
             client_ip: "203.0.113.7".into(),
             upstream: "127.0.0.1:3000".into(),
             user_agent: "test".into(),
+            request_id: String::new(), upstream_ms: 0, timing: String::new(),
         };
         // 2500 old request rows exercise the chunked delete (>2
         // chunks), plus one fresh row in each table.

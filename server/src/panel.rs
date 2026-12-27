@@ -434,6 +434,7 @@ pub fn setup_panel_domain(store: &Store, raw_domain: &str) -> Result<PanelSettin
                 enabled: true,
                 created_at: now,
                 updated_at: now,
+                ..Default::default()
             };
             let doc = serde_json::to_value(&host).map_err(|e| e.to_string())?;
             match store.insert_with_id(Kind::ProxyHosts, &doc, true) {
@@ -458,6 +459,8 @@ pub fn setup_panel_domain(store: &Store, raw_domain: &str) -> Result<PanelSettin
                 key_pem: None,
                 expires_at: None,
                 auto_renew: true,
+                acme_challenge_type: String::new(),
+                acme_dns_provider: String::new(),
                 created_at: now,
                 updated_at: now,
             };
@@ -723,6 +726,7 @@ mod tests {
             enabled: true,
             created_at: now,
             updated_at: now,
+            ..Default::default()
         };
         let doc = serde_json::to_value(&host).unwrap();
         let id = store.insert(Kind::ProxyHosts, &doc, true).unwrap();

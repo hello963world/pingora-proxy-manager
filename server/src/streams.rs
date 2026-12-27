@@ -39,8 +39,9 @@
 //!
 //! # Explicit non-support (never silent)
 //!
-//! - TLS-terminated streams (`ssl_enabled = true`): reported/logged as
-//!   not implemented; no listener is bound.
+//! - TLS-terminated streams (`ssl_enabled = true`) terminate with
+//!   the selected certificate (rustls); upstream TLS origination,
+//!   PROXY protocol in/out, reuseport/fastopen/DSCP are per-stream.
 //!
 //! Connection logs carry peer, target, byte counts and duration only —
 //! never payload bytes.
@@ -90,6 +91,15 @@ pub struct StreamSpec {
     pub protocol: String,
     pub forward_host: String,
     pub forward_port: u16,
+    pub certificate_id: Option<i64>,
+    pub ssl_enabled: bool,
+    pub upstream_tls_enabled: bool,
+    pub upstream_sni: String,
+    pub proxy_protocol_inbound_enabled: bool,
+    pub proxy_protocol_outbound_enabled: bool,
+    pub reuseport_enabled: bool,
+    pub tcp_fastopen_enabled: bool,
+    pub dscp: u32,
 }
 
 impl From<&Stream> for StreamSpec {
@@ -99,9 +109,51 @@ impl From<&Stream> for StreamSpec {
             protocol: s.protocol.trim().to_ascii_lowercase(),
             forward_host: s.forward_host.clone(),
             forward_port: s.forward_port,
+            certificate_id: s.certificate_id,
+            ssl_enabled: s.ssl_enabled,
+            upstream_tls_enabled: s.upstream_tls_enabled,
+            upstream_sni: s.upstream_sni.clone(),
+            proxy_protocol_inbound_enabled: s.proxy_protocol_inbound_enabled,
+            proxy_protocol_outbound_enabled: s.proxy_protocol_outbound_enabled,
+            reuseport_enabled: s.reuseport_enabled,
+            tcp_fastopen_enabled: s.tcp_fastopen_enabled,
+            dscp: s.dscp,
         }
     }
 }
+static DATA_DIR: RwLock<Option<std::path::PathBuf>> = RwLock::new(None);
+fn data_dir() -> std::path::PathBuf { DATA_DIR.read().unwrap().clone().unwrap_or_else(|| "/data".into()) }
+fn pem_blocks(pem: &[u8], label: &str) -> Vec<Vec<u8>> {
+    use base64::Engine;
+    let text=String::from_utf8_lossy(pem);
+    let mut out=Vec::new(); let mut cur: Option<String>=None;
+    for line in text.lines() {
+        let line=line.trim();
+        if line==format!("-----BEGIN {label}-----") { cur=Some(String::new()); }
+        else if line==format!("-----END {label}-----") {
+            if let Some(b64)=cur.take() { if let Ok(der)=base64::engine::general_purpose::STANDARD.decode(b64) { out.push(der); } }
+        } else if let Some(b64)=cur.as_mut() { b64.push_str(line); }
+    }
+    out
+}
+fn tls_acceptor(cert_id: i64) -> Option<tokio_rustls::TlsAcceptor> {
+    let dir=data_dir();
+    let crt=std::fs::read(dir.join(format!("certs/{cert_id}.crt"))).ok()?;
+    let key=std::fs::read(dir.join(format!("certs/{cert_id}.key"))).ok()?;
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>>=pem_blocks(&crt,"CERTIFICATE").into_iter().map(rustls::pki_types::CertificateDer::from).collect();
+    if certs.is_empty() { return None; }
+    let key_der=["PRIVATE KEY","RSA PRIVATE KEY","EC PRIVATE KEY"].iter().find_map(|label| pem_blocks(&key,label).into_iter().next())?;
+    let private=rustls::pki_types::PrivateKeyDer::try_from(key_der).ok()?;
+    let config=rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(certs,private).ok()?;
+    Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+fn tls_connector() -> tokio_rustls::TlsConnector {
+    let mut roots=rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config=rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
 
 /// Result of planning: which enabled streams may run, and why the rest
 /// may not. Pure — unit-tested without sockets.
@@ -131,12 +183,8 @@ pub fn plan(streams: &[Stream]) -> Plan {
             );
             continue;
         }
-        if s.ssl_enabled {
-            out.blocked.insert(
-                s.id,
-                "TLS-terminated streams (ssl_enabled) are not implemented in this phase"
-                    .to_string(),
-            );
+        if s.ssl_enabled && s.certificate_id.is_none() {
+            out.blocked.insert(s.id, "TLS-terminated stream requires a certificate".to_string());
             continue;
         }
         let key = (spec.protocol.clone(), s.incoming_port);
@@ -327,6 +375,82 @@ fn pinned_stream_ip(ips: &[IpAddr], allow_private: bool) -> Option<IpAddr> {
     Some(first)
 }
 
+
+fn set_dscp(stream: &TcpStream, dscp: u8) {
+    use std::os::fd::AsRawFd;
+    let tos = (dscp as libc::c_int) << 2;
+    unsafe {
+        libc::setsockopt(stream.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TOS, &tos as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+    }
+}
+enum SpliceStream {
+    Plain(TcpStream),
+    ServerTls(tokio_rustls::server::TlsStream<TcpStream>),
+    ClientTls(tokio_rustls::client::TlsStream<TcpStream>),
+}
+impl AsyncRead for SpliceStream {
+    fn poll_read(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            SpliceStream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            SpliceStream::ServerTls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            SpliceStream::ClientTls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+impl AsyncWrite for SpliceStream {
+    fn poll_write(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            SpliceStream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            SpliceStream::ServerTls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            SpliceStream::ClientTls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            SpliceStream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            SpliceStream::ServerTls(s) => std::pin::Pin::new(s).poll_flush(cx),
+            SpliceStream::ClientTls(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            SpliceStream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            SpliceStream::ServerTls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            SpliceStream::ClientTls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+async fn splice(id: i64, spec: &StreamSpec, client: TcpStream, upstream: TcpStream, prefix: Vec<u8>) -> (u64, u64) {
+    let mut client_stream = if spec.ssl_enabled {
+        let Some(acceptor) = spec.certificate_id.and_then(tls_acceptor) else {
+            log::warn!("stream {id}: TLS certificate failed to load");
+            return (0, 0);
+        };
+        match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(client)).await {
+            Ok(Ok(s)) => SpliceStream::ServerTls(s),
+            _ => return (0, 0),
+        }
+    } else {
+        SpliceStream::Plain(client)
+    };
+    let mut upstream_stream = if spec.upstream_tls_enabled {
+        let sni = if spec.upstream_sni.trim().is_empty() { spec.forward_host.clone() } else { spec.upstream_sni.trim().to_string() };
+        let Ok(server_name) = rustls::pki_types::ServerName::try_from(sni) else { return (0, 0) };
+        match tokio::time::timeout(Duration::from_secs(10), tls_connector().connect(server_name, upstream)).await {
+            Ok(Ok(s)) => SpliceStream::ClientTls(s),
+            _ => return (0, 0),
+        }
+    } else {
+        SpliceStream::Plain(upstream)
+    };
+    if !prefix.is_empty() && upstream_stream.write_all(&prefix).await.is_err() {
+        return (0, 0);
+    }
+    let (mut cr, mut cw) = tokio::io::split(client_stream);
+    let (mut ur, mut uw) = tokio::io::split(upstream_stream);
+    tokio::join!(pump(&mut cr, &mut uw), pump(&mut ur, &mut cw))
+}
+
 async fn handle_conn(
     id: i64,
     spec: StreamSpec,
@@ -395,9 +519,44 @@ async fn handle_conn(
             return;
         }
     };
-    let (mut cr, mut cw) = client.split();
-    let (mut ur, mut uw) = upstream.split();
-    let (up, down) = tokio::join!(pump(&mut cr, &mut uw), pump(&mut ur, &mut cw));
+    // PROXY protocol inbound: consume header, asserted source is
+    // used for the outbound header/log; leftover bytes are replayed.
+    let mut asserted_peer = peer;
+    let mut prefix: Vec<u8> = Vec::new();
+    if spec.proxy_protocol_inbound_enabled {
+        let mut buf = vec![0u8; 512];
+        match tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                buf.truncate(n);
+                let parsed = if buf.starts_with(crate::advanced::PROXY_V2_SIGNATURE) {
+                    crate::advanced::parse_proxy_v2(&buf)
+                } else {
+                    let text = String::from_utf8_lossy(&buf);
+                    text.find("\r\n").and_then(|end| crate::advanced::parse_proxy_v1(&text[..end]).map(|info| (info, end + 2)))
+                };
+                match parsed {
+                    Some((info, consumed)) => {
+                        if let Some(src) = info.source { asserted_peer = src; }
+                        prefix = buf[consumed..].to_vec();
+                    }
+                    None => { log::warn!("stream {id}: invalid PROXY header from {peer}"); return; }
+                }
+            }
+            _ => return,
+        }
+    }
+    if spec.dscp > 0 {
+        set_dscp(&upstream, spec.dscp.min(63) as u8);
+        set_dscp(&client, spec.dscp.min(63) as u8);
+    }
+    if spec.proxy_protocol_outbound_enabled {
+        let dest = SocketAddr::new(ip, spec.forward_port);
+        let header = crate::advanced::build_proxy_v2(asserted_peer, dest);
+        if upstream.write_all(&header).await.is_err() { return; }
+    }
+    // Optional TLS termination (client side) and/or TLS origination
+    // (upstream side); both splice through the same pump.
+    let (up, down) = splice(id, &spec, client, upstream, prefix).await;
     log::info!(
         "stream {id}: {peer} -> {target} closed after {:?}: {up} bytes up, {down} bytes down",
         started.elapsed()
@@ -833,6 +992,37 @@ async fn udp_listener_main(
 
 /// Bind and spawn one listener. Bind failure is returned synchronously so
 /// the manager can record an accurate status immediately.
+
+fn bind_tcp_listener(port: u16, reuseport: bool, fastopen: bool, dscp: u32) -> std::io::Result<TcpListener> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    let on: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &on as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        if reuseport {
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &on as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
+        if fastopen {
+            let q: libc::c_int = 128;
+            libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, &q as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
+        if dscp > 0 {
+            let tos = ((dscp.min(63) as libc::c_int) << 2);
+            libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_TOS, &tos as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
+    }
+    let addr = SocketAddr::from(([0,0,0,0], port));
+    let (storage, len) = sockaddr_storage(&addr);
+    let rc = unsafe { libc::bind(fd, &storage as *const libc::sockaddr_storage as *const libc::sockaddr, len) };
+    if rc != 0 { let e=std::io::Error::last_os_error(); unsafe { libc::close(fd) }; return Err(e); }
+    let rc = unsafe { libc::listen(fd, 1024) };
+    if rc != 0 { let e=std::io::Error::last_os_error(); unsafe { libc::close(fd) }; return Err(e); }
+    let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    std_listener.set_nonblocking(true)?;
+    TcpListener::from_std(std_listener)
+}
+
 async fn start_listener(
     id: i64,
     spec: StreamSpec,
@@ -869,8 +1059,7 @@ async fn start_listener(
             handle,
         });
     }
-    let listener = TcpListener::bind(&addr)
-        .await
+    let listener = bind_tcp_listener(spec.incoming_port, spec.reuseport_enabled, spec.tcp_fastopen_enabled, spec.dscp)
         .map_err(|e| format!("bind {addr}: {e}"))?;
     log::info!(
         "stream {id}: listening on :{} -> {}:{}",
@@ -1021,6 +1210,7 @@ pub struct StreamManager {
 
 impl StreamManager {
     pub fn spawn(store: Arc<Store>) -> StreamManager {
+        *DATA_DIR.write().unwrap() = Some(store.data_dir.clone());
         let statuses: Arc<RwLock<BTreeMap<i64, ListenerStatus>>> = Arc::new(RwLock::new(BTreeMap::new()));
         let thread_statuses = statuses.clone();
         std::thread::spawn(move || {
@@ -1053,6 +1243,13 @@ mod tests {
             forward_port: 9000,
             certificate_id: None,
             ssl_enabled: false,
+            upstream_tls_enabled: false,
+            upstream_sni: String::new(),
+            proxy_protocol_inbound_enabled: false,
+            proxy_protocol_outbound_enabled: false,
+            reuseport_enabled: false,
+            tcp_fastopen_enabled: false,
+            dscp: 0,
             enabled,
             created_at: 0,
             updated_at: 0,
@@ -1100,7 +1297,7 @@ mod tests {
         s.ssl_enabled = true;
         let p = plan(&[s]);
         assert!(p.runnable.is_empty());
-        assert!(p.blocked.get(&1).unwrap().contains("ssl_enabled"));
+        assert!(p.blocked.get(&1).unwrap().contains("certificate"));
     }
 
     #[test]

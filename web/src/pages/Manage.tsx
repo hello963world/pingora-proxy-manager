@@ -73,6 +73,16 @@ export function CertificatesPage() {
 			width: 200,
 		},
 		{ key: "domain_names", label: "domains", type: "domains", required: true },
+		{
+			key: "acme_challenge_type",
+			label: "acmeChallenge",
+			type: "select",
+			half: true,
+			options: [
+				{ value: "http-01", label: t("http01") },
+				{ value: "dns-01", label: t("dns01") },
+			],
+		},
 		{ key: "cert_pem", label: "certPem", type: "textarea" },
 		{ key: "key_pem", label: "keyPem", type: "textarea" },
 	];
@@ -140,7 +150,7 @@ export function CertificatesPage() {
 			columns={columns}
 			fields={fields}
 			searchText={(r) => r.domain_names.join(" ")}
-			defaults={{ provider: "letsencrypt", domain_names: [], cert_pem: "", key_pem: "", auto_renew: true }}
+			defaults={{ provider: "letsencrypt", domain_names: [], cert_pem: "", key_pem: "", auto_renew: true, acme_challenge_type: "http-01", acme_dns_provider: "cloudflare" }}
 			canToggle={false}
 			extraActions={(row) => (
 				<>

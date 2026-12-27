@@ -31,6 +31,7 @@ use std::io::Write;
 pub enum Encoding {
     Brotli,
     Gzip,
+    Zstd,
 }
 
 impl Encoding {
@@ -38,6 +39,7 @@ impl Encoding {
         match self {
             Encoding::Brotli => "br",
             Encoding::Gzip => "gzip",
+            Encoding::Zstd => "zstd",
         }
     }
 }
@@ -46,9 +48,16 @@ impl Encoding {
 /// q-values (q=0 forbids). Brotli wins ties (smaller for text/WASM).
 /// `*` counts for both. Returns None when neither is acceptable.
 pub fn negotiate(accept_encoding: Option<&str>) -> Option<Encoding> {
+    negotiate_with(accept_encoding, false)
+}
+
+/// zstd is opt-in per host (phase 5 part 5): only negotiated when
+/// the host enabled it, so existing hosts keep br/gzip exactly.
+pub fn negotiate_with(accept_encoding: Option<&str>, allow_zstd: bool) -> Option<Encoding> {
     let header = accept_encoding?;
     let mut q_br: Option<f32> = None;
     let mut q_gzip: Option<f32> = None;
+    let mut q_zstd: Option<f32> = None;
     let mut q_star: Option<f32> = None;
     for part in header.split(',') {
         let mut pieces = part.split(';');
@@ -58,6 +67,7 @@ pub fn negotiate(accept_encoding: Option<&str>) -> Option<Encoding> {
         let slot = match token.as_str() {
             "br" => &mut q_br,
             "gzip" | "x-gzip" => &mut q_gzip,
+            "zstd" if allow_zstd => &mut q_zstd,
             "*" => &mut q_star,
             _ => continue,
         };
@@ -87,7 +97,10 @@ pub fn negotiate(accept_encoding: Option<&str>) -> Option<Encoding> {
     }
     let br = q_br.or(q_star).unwrap_or(0.0);
     let gzip = q_gzip.or(q_star).unwrap_or(0.0);
-    if br > 0.0 && br >= gzip {
+    let zstd = if allow_zstd { q_zstd.or(q_star).unwrap_or(0.0) } else { 0.0 };
+    if zstd > 0.0 && zstd >= br && zstd >= gzip {
+        Some(Encoding::Zstd)
+    } else if br > 0.0 && br >= gzip {
         Some(Encoding::Brotli)
     } else if gzip > 0.0 {
         Some(Encoding::Gzip)
@@ -448,6 +461,7 @@ impl<W: Write> Write for ErrorTrackingWriter<W> {
 pub enum Encoder<W: Write = Vec<u8>> {
     Gzip(flate2::write::GzEncoder<W>),
     Brotli(Box<brotli::CompressorWriter<ErrorTrackingWriter<W>>>),
+    Zstd(Box<zstd::Encoder<'static, W>>),
 }
 
 impl Encoder<Vec<u8>> {
@@ -475,6 +489,10 @@ impl<W: Write> Encoder<W> {
                 5,
                 22,
             ))),
+            // Level 3: zstd's default sweet spot for streaming.
+            Encoding::Zstd => Encoder::Zstd(Box::new(
+                zstd::Encoder::new(writer, 3).expect("zstd encoder"),
+            )),
         }
     }
 
@@ -482,6 +500,7 @@ impl<W: Write> Encoder<W> {
         match self {
             Encoder::Gzip(_) => Encoding::Gzip,
             Encoder::Brotli(_) => Encoding::Brotli,
+            Encoder::Zstd(_) => Encoding::Zstd,
         }
     }
 
@@ -494,6 +513,10 @@ impl<W: Write> Encoder<W> {
                 enc.flush()
             }
             Encoder::Brotli(enc) => {
+                enc.write_all(chunk)?;
+                enc.flush()
+            }
+            Encoder::Zstd(enc) => {
                 enc.write_all(chunk)?;
                 enc.flush()
             }
@@ -517,6 +540,7 @@ impl<W: Write> Encoder<W> {
                     None => Ok(tracked.inner),
                 }
             }
+            Encoder::Zstd(enc) => enc.finish(),
         }
     }
 }
@@ -527,6 +551,7 @@ impl Encoder<Vec<u8>> {
         match self {
             Encoder::Gzip(enc) => std::mem::take(enc.get_mut()),
             Encoder::Brotli(enc) => std::mem::take(&mut enc.get_mut().inner),
+            Encoder::Zstd(enc) => std::mem::take(enc.get_mut()),
         }
     }
 }
@@ -559,6 +584,19 @@ mod tests {
         }
         assert_eq!(negotiate(Some("br;q=1.000")), Some(Encoding::Brotli));
         assert_eq!(negotiate(Some("br;q=0.001, gzip;q=0")), Some(Encoding::Brotli));
+    }
+
+    #[test]
+    fn zstd_negotiation_is_opt_in_and_roundtrips() {
+        assert_eq!(negotiate(Some("zstd")), None);
+        assert_eq!(negotiate_with(Some("zstd, br"), true), Some(Encoding::Zstd));
+        assert_eq!(negotiate_with(Some("zstd;q=0, br"), true), Some(Encoding::Brotli));
+        let mut enc = Encoder::new(Encoding::Zstd);
+        enc.encode_chunk(b"hello zstd hello zstd").unwrap();
+        let mut out = enc.take_output();
+        out.extend(enc.finish().unwrap());
+        let decoded = zstd::decode_all(&out[..]).unwrap();
+        assert_eq!(decoded, b"hello zstd hello zstd");
     }
 
     #[test]

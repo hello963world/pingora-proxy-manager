@@ -1,13 +1,13 @@
 [package]
 name = "pingora-proxy-manager"
-version = "0.1.9"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
 # connection_filter (phase 5 part 1): pre-TLS ConnectionFilter —
 # banned/access-list-denied IPs and connection caps are enforced
 # after TCP accept, before the TLS handshake (see conn.rs).
-pingora = { version = "0.9", features = ["proxy", "boringssl", "cache", "connection_filter"] }
+pingora = { version = "0.9", features = ["proxy", "boringssl", "cache", "connection_filter", "lb", "upstream_modules", "sentry"] }
 # Pingora's native HTTP cache (see httpcache.rs): HttpCache state
 # machine, MemCache storage, official simple_lru eviction and
 # CacheLock. Already in the tree via pingora's cache feature;
@@ -22,6 +22,8 @@ pingora-ketama = "0.9"
 # pingora::tls does not re-export). Already in the tree via
 # pingora-boringssl at the same version; no new crates enter the lock.
 boring = "5"
+boring-sys = "5"
+foreign-types-shared = "0.3"
 async-trait = "0.1"
 http = "1"
 log = "0.4"
@@ -86,6 +88,17 @@ flate2 = "1"
 # directly. flate2 (above) provides the gzip side.
 brotli = "3"
 
+# Phase 5 parts 5/10: zstd response compression, pingora-limits
+# (Count-Min estimator + inflight guard) and foundations telemetry.
+zstd = "0.14"
+pingora-limits = "0.9"
+pingora-foundations = "0.9"
+foundations = { version = "5", features = ["telemetry-server", "metrics", "logging"] }
+sentry = { version = "0.36", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
+tokio-rustls = "0.26"
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
+webpki-roots = "1"
+
 [profile.release]
 opt-level = 2
 
@@ -93,4 +106,5 @@ opt-level = 2
 # Test-only: terminate TLS for the in-process mock ACME CA (the real
 # client's connector is https-only, so a plain-HTTP mock cannot work).
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
+webpki-roots = "1"
 tokio-rustls = "0.26"

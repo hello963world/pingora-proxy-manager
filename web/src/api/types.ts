@@ -14,7 +14,7 @@ export interface ProxyUpstream {
 	drain?: boolean;
 }
 
-export type LbAlgorithm = "round_robin" | "least_connections" | "weighted" | "ip_hash" | "ketama";
+export type LbAlgorithm = "round_robin" | "least_connections" | "weighted" | "ip_hash" | "ketama" | "random" | "fnv_hash";
 
 /** Active health-check settings for a load-balanced proxy host. */
 export interface HealthCheck {
@@ -123,6 +123,82 @@ export interface ProxyHost {
 	lb_sticky_cookie?: boolean;
 	lb_passive_max_fails?: number;
 	geo_rules?: GeoRule[];
+	grpc_web_enabled?: boolean;
+	compression_zstd_enabled?: boolean;
+	ocsp_stapling_enabled?: boolean;
+	upstream_tls_verify_enabled?: boolean;
+	upstream_verify_hostname?: boolean;
+	upstream_second_keyshare?: boolean;
+	proxy_protocol_outbound_enabled?: boolean;
+	request_id_enabled?: boolean;
+	timing_headers_enabled?: boolean;
+	cors_enabled?: boolean;
+	cors_allow_credentials?: boolean;
+	service_discovery_enabled?: boolean;
+	circuit_breaker_enabled?: boolean;
+	hsts_preload?: boolean;
+	security_headers_enabled?: boolean;
+	tls_passthrough_enabled?: boolean;
+	happy_eyeballs_enabled?: boolean;
+	mirror_enabled?: boolean;
+	upstream_tcp_fast_open?: boolean;
+	tls_min_version?: string;
+	tls_max_version?: string;
+	tls_ciphers?: string;
+	tls_curves?: string;
+	upstream_alpn_mode?: string;
+	upstream_sni_override?: string;
+	upstream_alternative_cn?: string;
+	upstream_curves?: string;
+	custom_request_headers?: string;
+	custom_response_headers?: string;
+	host_override?: string;
+	rewrite_from?: string;
+	rewrite_to?: string;
+	strip_prefix?: string;
+	redirect_rules?: string;
+	cors_allow_origins?: string;
+	cors_allow_methods?: string;
+	cors_allow_headers?: string;
+	cors_expose_headers?: string;
+	forward_auth_url?: string;
+	forward_auth_headers?: string;
+	geo_block_countries?: string;
+	geo_allow_countries?: string;
+	waf_rules?: string;
+	upstream_bind_to?: string;
+	upstream_extra_proxy_headers?: string;
+	upstream_connect_proxy_host?: string;
+	service_discovery_name?: string;
+	lb_hash_key_source?: string;
+	lb_hash_key_name?: string;
+	security_headers?: string;
+	tls_passthrough_host?: string;
+	mirror_host?: string;
+	mirror_methods?: string;
+	proxy_protocol_outbound_version?: number;
+	forward_auth_timeout_secs?: number;
+	cors_max_age_secs?: number;
+	upstream_write_timeout_secs?: number;
+	upstream_total_connect_timeout_secs?: number;
+	upstream_dscp?: number;
+	upstream_tcp_recv_buf?: number;
+	upstream_connect_proxy_port?: number;
+	websocket_ping_interval_secs?: number;
+	websocket_timeout_secs?: number;
+	service_discovery_interval_secs?: number;
+	circuit_breaker_threshold?: number;
+	circuit_breaker_cooldown_secs?: number;
+	max_inflight_requests?: number;
+	hsts_max_age_secs?: number;
+	tls_passthrough_port?: number;
+	dns_cache_ttl_secs?: number;
+	mirror_port?: number;
+	mirror_percent?: number;
+	upstream_ca_cert_id?: number | null;
+	upstream_h2_stream_window?: number;
+	upstream_h2_connection_window?: number;
+	upstream_h2_ping_interval_secs?: number;
 	locations: HostLocation[];
 	advanced_config: string;
 	enabled: boolean;
@@ -169,6 +245,13 @@ export interface Stream {
 	forward_port: number;
 	certificate_id: number | null;
 	ssl_enabled: boolean;
+	upstream_tls_enabled?: boolean;
+	upstream_sni?: string;
+	proxy_protocol_inbound_enabled?: boolean;
+	proxy_protocol_outbound_enabled?: boolean;
+	reuseport_enabled?: boolean;
+	tcp_fastopen_enabled?: boolean;
+	dscp?: number;
 	enabled: boolean;
 	created_on?: string;
 	modified_on?: string;
@@ -185,6 +268,8 @@ export interface Certificate {
 	cert_pem?: string;
 	key_pem?: string;
 	auto_renew?: boolean;
+	acme_challenge_type?: string;
+	acme_dns_provider?: string;
 	enabled?: boolean;
 	created_on?: string;
 	modified_on?: string;
@@ -313,6 +398,9 @@ export interface RequestLogEntry {
 	client_ip: string;
 	upstream: string;
 	user_agent: string;
+	request_id?: string;
+	upstream_ms?: number;
+	timing?: string;
 }
 
 export interface RequestLogPage {

@@ -13,6 +13,7 @@
 //!                   Let's Encrypt account + directory (see acme.rs)
 
 mod access;
+mod advanced;
 mod acme;
 mod ai;
 mod api;
@@ -30,9 +31,12 @@ mod errpage;
 mod fixtures;
 mod geoip;
 mod metrics;
+mod notifications;
 mod httpcache;
 mod model;
 mod netdiag;
+mod ocsp;
+mod ops;
 mod outbound;
 mod panel;
 mod perf;
@@ -77,7 +81,18 @@ fn main() {
     let http_addr = env_or("PPM_HTTP_ADDR", "0.0.0.0:80");
     let https_addr = env_or("PPM_HTTPS_ADDR", "0.0.0.0:443");
 
+    // Internal backup/restore: a staged restore is applied before
+    // the store opens, never under a running process.
+    match ops::apply_pending_restore(&data_dir) {
+        Ok(true) => log::info!("pending restore applied at boot"),
+        Ok(false) => {}
+        Err(e) => log::error!("pending restore failed: {e}"),
+    }
     let store = Arc::new(Store::open(&data_dir).expect("open store"));
+    let ops_cfg = ops::OpsConfig::from_settings(&store.settings_get().unwrap_or_default());
+    if ops_cfg.http3_enabled {
+        log::warn!("http3_enabled is set but HTTP/3 is not available: Pingora 0.9.1 has no HTTP/3 listener and h3/h3-quinn are pre-1.0 (0.0.x); serving HTTP/1.1+HTTP/2 only");
+    }
     let jwt_secret = store::load_or_create_jwt_secret(&data_dir).expect("jwt secret");
 
     // Initial snapshot: ALWAYS rebuilt from the DB at boot. A
@@ -234,7 +249,22 @@ fn main() {
     }
 
     // Data plane: Pingora (this thread runs it forever).
-    let mut server = Server::new(None).unwrap();
+    let mut server = Server::new_with_opt_and_conf(None, ops_cfg.server_conf(&data_dir));
+    if !ops_cfg.sentry_dsn.is_empty() {
+        server.set_sentry_config(sentry::ClientOptions {
+            dsn: ops_cfg.sentry_dsn.parse().ok(),
+            environment: if ops_cfg.sentry_environment.is_empty() { None } else { Some(ops_cfg.sentry_environment.clone().into()) },
+            release: Some(env!("CARGO_PKG_VERSION").into()),
+            ..Default::default()
+        });
+    }
+    if ops_cfg.foundations_enabled {
+        let mut settings = foundations::telemetry::settings::TelemetrySettings::default();
+        settings.server.enabled = true;
+        settings.server.addr = std::net::SocketAddr::from(([127,0,0,1], if ops_cfg.foundations_port==0 {9910} else {ops_cfg.foundations_port})).into();
+        let config = pingora_foundations::FoundationsTelemetryConfig::new(foundations::service_info!(), settings);
+        server.add_service(pingora::prelude::background_service("Foundations Telemetry", pingora_foundations::FoundationsTelemetryService::new(config)));
+    }
     server.bootstrap();
 
     let cert_store = DynamicCertStore::new(snapshot.clone(), data_dir.clone());
@@ -248,7 +278,9 @@ fn main() {
     // idle timeout — restart-applied, see conn.rs).
     let conn_filter: std::sync::Arc<dyn pingora::listeners::ConnectionFilter> =
         std::sync::Arc::new(conn::PreTlsFilter::new(snapshot.clone()));
-    let server_options = conn::boot_server_options();
+    let mut server_options = conn::boot_server_options();
+    server_options.h2c = ops_cfg.h2c_enabled;
+    server_options.allow_connect_method_proxying = ops_cfg.allow_connect_proxying;
 
     let mut tls_proxy = pingora::proxy::ProxyServiceBuilder::new(
         &server.configuration,
@@ -264,9 +296,25 @@ fn main() {
     .server_options(server_options.clone())
     .build();
     tls_proxy.set_connection_filter(conn_filter.clone());
-    tls_proxy.add_tls_with_settings(&https_addr, None, tls_settings);
+    if ops_cfg.proxy_protocol_inbound_enabled {
+        tls_proxy.endpoints().set_pre_tls_callback(Arc::new(proxy::ProxyProtocolInbound {
+            version: ops_cfg.proxy_protocol_inbound_version,
+            trusted_cidrs: ops_cfg.proxy_protocol_trusted_cidrs.clone(),
+        }));
+    }
+    if let Some(app) = tls_proxy.app_logic_mut() {
+        let mut h2: pingora::protocols::http::v2::server::H2Options = Default::default();
+        if ops_cfg.downstream_h2_max_streams>0 { h2.max_concurrent_streams(ops_cfg.downstream_h2_max_streams);; }
+        if ops_cfg.downstream_h2_initial_window>0 { h2.initial_window_size(ops_cfg.downstream_h2_initial_window);; }
+        if ops_cfg.downstream_h2_connection_window>0 { h2.initial_connection_window_size(ops_cfg.downstream_h2_connection_window); }
+        if ops_cfg.downstream_h2_max_frame_size>0 { h2.max_frame_size(ops_cfg.downstream_h2_max_frame_size);; }
+        if ops_cfg.downstream_h2_max_header_list_size>0 { h2.max_header_list_size(ops_cfg.downstream_h2_max_header_list_size); }
+        app.h2_options = Some(h2);
+    }
+    tls_proxy.add_tls_with_settings(&https_addr, ops_cfg.tcp_socket_options(), tls_settings);
     server.add_service(tls_proxy);
 
+    let passthrough_snapshot = snapshot.clone();
     let mut http_proxy = pingora::proxy::ProxyServiceBuilder::new(
         &server.configuration,
         ManagerProxy {
@@ -281,7 +329,15 @@ fn main() {
     .server_options(server_options)
     .build();
     http_proxy.set_connection_filter(conn_filter);
-    http_proxy.add_tcp(&http_addr);
+    match ops_cfg.tcp_socket_options() {
+        Some(opts) => http_proxy.add_tcp_with_settings(&http_addr, opts),
+        None => http_proxy.add_tcp(&http_addr),
+    }
+    if ops_cfg.tls_passthrough_port > 0 {
+        // snapshot was moved into http_proxy; clone before move is
+        // handled by re-reading from the proxy service snapshot.
+        proxy::spawn_tls_passthrough(passthrough_snapshot, ops_cfg.tls_passthrough_port);
+    }
     server.add_service(http_proxy);
 
     log::info!("pingora proxy manager: http={http_addr} https={https_addr} admin={admin_addr}");

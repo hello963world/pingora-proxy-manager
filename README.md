@@ -167,7 +167,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(Prebuilt tarballs are the 0.1.9 release.)
+(Prebuilt tarballs are the 0.2.0 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -176,7 +176,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.1.9 .
+docker build -t pingora-proxy-manager:0.2.0 .
 docker compose up -d
 ```
 
@@ -199,12 +199,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.1.9 .
+docker build -t pingora-proxy-manager:0.2.0 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.1.9
+  pingora-proxy-manager:0.2.0
 ```
 
 ## CLI and MCP
@@ -492,6 +492,41 @@ encoded with **pingora-header-serde** through
 `CacheMeta::serialize`. HEAD/partial hits are counted in
 stats and Prometheus (`ppm_cache_head_hits_total`,
 `ppm_cache_partial_hits_total`).
+
+Phase 5 parts 4-14 (0.2.0) complete the gap analysis, opt-in with
+0.1.9 defaults preserved: **operations** (`ServerConf` from
+Settings/env — threads, work-stealing, max_retries, global pool,
+grace/graceful shutdown, upgrade sock; internal checksummed
+backup/restore with staged boot-time apply and rollback copy;
+Docker recreate is health-gated with the previous image kept,
+process upgrade via upgrade sock + SIGQUIT), **protocol/TLS**
+(gRPC-Web bridge, zstd, per-host ALPN/min-max TLS/ciphers/curves,
+OCSP stapling fail-open, ACME DNS-01 via Cloudflare incl.
+wildcards, PROXY protocol inbound on the TLS listener from
+trusted CIDRs and outbound v1/v2), **observability** (latency
+histogram, upstream/LB/connection metrics, request ID, timing
+headers and log fields), **manipulation/auth** (custom headers,
+Host override, rewrite/strip-prefix, per-path redirects, CORS,
+forward-auth fail-closed, geo allow/block, custom WAF rules),
+**peer depth** (full PeerOptions surface, h2c, downstream H2
+options, per-host HTTP/2 via ALPN, WebSocket timeout with
+transport-level ping), **discovery/balancing** (DNS service
+discovery, Random, FNVHash with configurable key, circuit
+breaker), **limits/telemetry** (`pingora-limits`, foundations
+on loopback, Sentry with write-only DSN), **TLS/listener**
+(SNI override, per-host upstream CA, reuseport/fastopen/DSCP,
+HSTS/security headers, TLS passthrough SNI routing, stream TLS
+termination/origination), **DNS/egress** (DNS TTL, Happy
+Eyeballs ordering, request mirroring). **HTTP/3** is not
+claimed: Pingora 0.9.1 has no HTTP/3 listener and `h3` remains
+0.0.x pre-1.0; `http3_enabled` logs this and H1/H2 keep serving.
+The **assistant** now covers the whole panel (notifications
+list/get/read/dismiss from the same server-side derivation as
+the bell, audit/panel logs, metrics, cache, geoip, bot, DDoS,
+perf, backup, ops) with confirmation-gated, audited writes, and
+the Logs page has a manual **clear logs** button (access +
+request logs; the audit log is never cleared and records the
+clear).
 
 The AI assistant chat (0.1.5) keeps confirmation cards inline in
 the conversation timeline (similar proposals grouped into one

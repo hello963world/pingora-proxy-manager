@@ -560,7 +560,7 @@ pub(crate) fn prepare(
     // stored 0 would deserialize as Some(0) — e.g. a proxy host with
     // certificate_id 0 was treated as certificated and force-redirected to
     // HTTPS on port 80 (found live on the test server, 2026-12-11).
-    for key in ["certificate_id", "access_list_id", "upstream_client_cert_id", "client_cert_ca_id"] {
+    for key in ["certificate_id", "access_list_id", "upstream_client_cert_id", "client_cert_ca_id", "upstream_ca_cert_id"] {
         match doc.get(key).and_then(|v| v.as_i64()) {
             Some(0) => doc[key] = Value::Null,
             Some(n) if n < 0 => return Err(format!("{key}: must not be negative")),
@@ -619,11 +619,11 @@ pub(crate) fn prepare(
                     return Err(e);
                 }
             }
-            if !["round_robin", "least_connections", "weighted", "ip_hash", "ketama"]
+            if !["round_robin", "least_connections", "weighted", "ip_hash", "ketama", "random", "fnv_hash"]
                 .contains(&h.lb_algorithm.as_str())
             {
                 return Err(
-                    "lb_algorithm: must be round_robin/least_connections/weighted/ip_hash/ketama"
+                    "lb_algorithm: must be round_robin/least_connections/weighted/ip_hash/ketama/random/fnv_hash"
                         .into(),
                 );
             }
@@ -794,6 +794,105 @@ pub(crate) fn prepare(
                     return Err(e);
                 }
             }
+
+            // ---- Phase 5 parts 5-14 validation ----
+            for (field, value) in [
+                ("tls_min_version", &h.tls_min_version), ("tls_max_version", &h.tls_max_version),
+            ] {
+                if !value.is_empty() && !["1.0","1.1","1.2","1.3"].contains(&value.as_str()) {
+                    return Err(format!("{field}: must be empty, 1.0, 1.1, 1.2 or 1.3"));
+                }
+            }
+            if !h.upstream_alpn_mode.is_empty() && !["h1","h2","h2h1"].contains(&h.upstream_alpn_mode.as_str()) {
+                return Err("upstream_alpn_mode: must be empty, h1, h2 or h2h1".into());
+            }
+            if !h.lb_hash_key_source.is_empty() && !["ip","header","cookie","query"].contains(&h.lb_hash_key_source.as_str()) {
+                return Err("lb_hash_key_source: must be empty, ip, header, cookie or query".into());
+            }
+            if matches!(h.lb_hash_key_source.as_str(), "header"|"cookie"|"query") && h.lb_hash_key_name.trim().is_empty() {
+                return Err("lb_hash_key_name: required for header/cookie/query hash keys".into());
+            }
+            for (field, value, max) in [
+                ("custom_request_headers", &h.custom_request_headers, 8192usize),
+                ("custom_response_headers", &h.custom_response_headers, 8192),
+                ("security_headers", &h.security_headers, 8192),
+                ("upstream_extra_proxy_headers", &h.upstream_extra_proxy_headers, 4096),
+                ("redirect_rules", &h.redirect_rules, 8192),
+                ("tls_ciphers", &h.tls_ciphers, 2048),
+                ("tls_curves", &h.tls_curves, 1024),
+                ("upstream_curves", &h.upstream_curves, 1024),
+            ] {
+                if value.len() > max || value.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+                    return Err(format!("{field}: at most {max} chars, no control characters"));
+                }
+            }
+            crate::advanced::validate_waf_rules(&h.waf_rules)?;
+            for (field, value) in [("rewrite_from",&h.rewrite_from),("rewrite_to",&h.rewrite_to),("strip_prefix",&h.strip_prefix)] {
+                if !value.is_empty() { validate::http_path(value).map_err(|e| format!("{field}: {e}"))?; }
+            }
+            if !h.host_override.trim().is_empty() {
+                validate::forward_host(h.host_override.trim())?;
+            }
+            if !h.upstream_sni_override.trim().is_empty() {
+                validate::forward_host(h.upstream_sni_override.trim())?;
+            }
+            if !h.forward_auth_url.trim().is_empty() {
+                let url = reqwest::Url::parse(h.forward_auth_url.trim()).map_err(|_| "forward_auth_url: invalid URL".to_string())?;
+                if !matches!(url.scheme(), "http"|"https") || url.host_str().is_none() {
+                    return Err("forward_auth_url: must be http(s) URL with host".into());
+                }
+                if let Some(host) = url.host_str() {
+                    if let Some(e) = validate::forward_target_error(host, allow_private) { return Err(format!("forward_auth_url: {e}")); }
+                }
+            }
+            for (field, value) in [("geo_block_countries",&h.geo_block_countries),("geo_allow_countries",&h.geo_allow_countries)] {
+                for c in value.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+                    if c.len()!=2 || !c.chars().all(|ch| ch.is_ascii_alphabetic()) {
+                        return Err(format!("{field}: ISO alpha-2 codes, comma separated"));
+                    }
+                }
+            }
+            if h.service_discovery_enabled {
+                validate::forward_host(h.service_discovery_name.trim())?;
+                if let Some(e)=validate::forward_target_error(h.service_discovery_name.trim(), allow_private) { return Err(e); }
+            }
+            if h.mirror_enabled {
+                validate::forward_host(h.mirror_host.trim())?;
+                validate::port(h.mirror_port as u32)?;
+                if h.mirror_percent>100 { return Err("mirror_percent: 0-100".into()); }
+                if let Some(e)=validate::forward_target_error(h.mirror_host.trim(), allow_private) { return Err(e); }
+            }
+            if h.tls_passthrough_enabled {
+                validate::forward_host(h.tls_passthrough_host.trim())?;
+                if h.tls_passthrough_port!=0 { validate::port(h.tls_passthrough_port as u32)?; }
+                if let Some(e)=validate::forward_target_error(h.tls_passthrough_host.trim(), allow_private) { return Err(e); }
+            }
+            if !h.upstream_connect_proxy_host.trim().is_empty() {
+                validate::forward_host(h.upstream_connect_proxy_host.trim())?;
+                validate::port(h.upstream_connect_proxy_port as u32)?;
+                if let Some(e)=validate::forward_target_error(h.upstream_connect_proxy_host.trim(), allow_private) { return Err(e); }
+            }
+            if !h.upstream_bind_to.trim().is_empty() && h.upstream_bind_to.trim().parse::<std::net::IpAddr>().is_err() {
+                return Err("upstream_bind_to: must be an IP address".into());
+            }
+            if h.upstream_dscp>63 { return Err("upstream_dscp: 0-63".into()); }
+            if h.proxy_protocol_outbound_version>2 { return Err("proxy_protocol_outbound_version: 0, 1 or 2".into()); }
+            for (field,value,max) in [
+                ("upstream_write_timeout_secs",h.upstream_write_timeout_secs,86400),
+                ("upstream_total_connect_timeout_secs",h.upstream_total_connect_timeout_secs,3600),
+                ("forward_auth_timeout_secs",h.forward_auth_timeout_secs,60),
+                ("websocket_ping_interval_secs",h.websocket_ping_interval_secs,3600),
+                ("websocket_timeout_secs",h.websocket_timeout_secs,86400),
+                ("service_discovery_interval_secs",h.service_discovery_interval_secs,86400),
+                ("circuit_breaker_threshold",h.circuit_breaker_threshold,10000),
+                ("circuit_breaker_cooldown_secs",h.circuit_breaker_cooldown_secs,86400),
+                ("max_inflight_requests",h.max_inflight_requests,1000000),
+                ("dns_cache_ttl_secs",h.dns_cache_ttl_secs,86400),
+                ("cors_max_age_secs",h.cors_max_age_secs,86400),
+                ("hsts_max_age_secs",h.hsts_max_age_secs,63072000),
+            ] {
+                if value>max { return Err(format!("{field}: must be 0 or 1-{max}")); }
+            }
             serde_json::to_value(h).map_err(|e| e.to_string())
         }
         Kind::RedirectionHosts => {
@@ -830,9 +929,11 @@ pub(crate) fn prepare(
             if !["tcp", "udp"].contains(&h.protocol.as_str()) {
                 return Err("protocol: must be tcp or udp".into());
             }
-            if h.ssl_enabled {
-                return Err("ssl_enabled: TLS streams are not supported yet".into());
+            if h.ssl_enabled && h.certificate_id.is_none() {
+                return Err("certificate_id: required when stream TLS termination is enabled".into());
             }
+            if h.dscp>63 { return Err("dscp: 0-63".into()); }
+            if !h.upstream_sni.trim().is_empty() { validate::forward_host(h.upstream_sni.trim())?; }
             serde_json::to_value(h).map_err(|e| e.to_string())
         }
         Kind::Certificates => {
@@ -841,6 +942,12 @@ pub(crate) fn prepare(
             validate::domain_names(&c.domain_names)?;
             if !["letsencrypt", "custom"].contains(&c.provider.as_str()) {
                 return Err("provider: must be letsencrypt/custom".into());
+            }
+            if !c.acme_challenge_type.is_empty() && !["http-01","dns-01"].contains(&c.acme_challenge_type.as_str()) {
+                return Err("acme_challenge_type: must be empty, http-01 or dns-01".into());
+            }
+            if !c.acme_dns_provider.is_empty() && c.acme_dns_provider!="cloudflare" {
+                return Err("acme_dns_provider: only cloudflare is supported".into());
             }
             // A custom upload's expiry is known the moment the PEM is
             // parsed: populate expires_at at create/update time from the
@@ -959,7 +1066,7 @@ pub(crate) fn validate_entity_refs(st: &AppState, kind: Kind, doc: &Value) -> Re
             }
         }
         // Phase 4 identity references name Certificate records too.
-        for field in ["upstream_client_cert_id", "client_cert_ca_id"] {
+        for field in ["upstream_client_cert_id", "client_cert_ca_id", "upstream_ca_cert_id"] {
             if let Some(id) = doc[field].as_i64() {
                 if st.store.get(Kind::Certificates, id)?.is_none() {
                     return Err(format!("{field}: certificate #{id} does not exist"));
@@ -3625,6 +3732,72 @@ async fn request_logs_stats_h(State(st): State<Arc<AppState>>, auth: AuthUser) -
     Ok(Json(stats))
 }
 
+
+// ---------- notifications / backup / log clear (phase 5) ----------
+
+async fn notifications_h(State(st): State<Arc<AppState>>, auth: AuthUser, Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    let include = q.get("include_dismissed").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let items = crate::notifications::list_for_user(&st.store, auth.id, now_unix(), include);
+    let unread = items.iter().filter(|n| n["read"].as_bool() != Some(true)).count();
+    Ok(Json(json!({ "items": items, "unread": unread })))
+}
+
+async fn notifications_state_h(State(st): State<Arc<AppState>>, auth: AuthUser, Json(body): Json<Value>) -> ApiResult {
+    let sig = body["sig"].as_str().unwrap_or("").to_string();
+    let value = body["state"].as_str().unwrap_or("read").to_string();
+    if sig.is_empty() || !matches!(value.as_str(), "read" | "dismissed" | "") {
+        return Err(bad("sig and state (read|dismissed|'') are required"));
+    }
+    let n = crate::notifications::set_state(&st.store, auth.id, &sig, &value, now_unix()).map_err(|e| bad(&e))?;
+    st.store.audit(auth.id, "notifications.state", "notifications", 0);
+    Ok(Json(json!({ "ok": true, "affected": n })))
+}
+
+async fn backup_download_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> Result<Response, (StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    let snap = st.store.data_dir.join(".backup-snapshot.db");
+    st.store.backup_snapshot(&snap).map_err(|e| bad(&e))?;
+    let bytes = crate::ops::create_backup(&st.store.data_dir, &snap).map_err(|e| bad(&e))?;
+    let _ = std::fs::remove_file(&snap);
+    st.store.audit(auth.id, "backup.download", "settings", 0);
+    Ok(([(header::CONTENT_TYPE, "application/gzip"),
+         (header::CONTENT_DISPOSITION, "attachment; filename=\"ppm-backup.ppmbak\"")], bytes).into_response())
+}
+
+async fn backup_restore_h(State(st): State<Arc<AppState>>, auth: AuthUser, body: Body) -> ApiResult {
+    require_admin(&auth)?;
+    let bytes = to_bytes(body, 256 * 1024 * 1024).await.map_err(|_| bad("backup body too large or unreadable"))?;
+    let staged = crate::ops::stage_restore(&st.store.data_dir, &bytes).map_err(|e| bad(&e))?;
+    st.store.audit(auth.id, "backup.restore_stage", "settings", 0);
+    Ok(Json(json!({ "ok": true, "staged_entries": staged, "restart_required": true })))
+}
+
+async fn logs_clear_h(State(st): State<Arc<AppState>>, auth: AuthUser, Json(body): Json<Value>) -> ApiResult {
+    require_admin(&auth)?;
+    let scope = body["scope"].as_str().unwrap_or("all");
+    if !matches!(scope, "access" | "request" | "all") {
+        return Err(bad("scope must be access, request or all"));
+    }
+    let mut cleared = json!({});
+    if scope == "access" || scope == "all" {
+        let mut n = 0u64;
+        for name in ["logs/access.log", "logs/access.log.1"] {
+            let path = st.store.data_dir.join(name);
+            if let Ok(meta) = std::fs::metadata(&path) {
+                n += meta.len();
+                std::fs::write(&path, b"").map_err(|e| bad(&e.to_string()))?;
+            }
+        }
+        cleared["access_bytes"] = json!(n);
+    }
+    if scope == "request" || scope == "all" {
+        cleared["request_rows"] = json!(st.store.request_logs_clear().map_err(|e| bad(&e))?);
+    }
+    // Audit log itself is never cleared here; the clear is recorded in it.
+    st.store.audit(auth.id, "logs.clear", "logs", 0);
+    Ok(Json(json!({ "ok": true, "scope": scope, "cleared": cleared })))
+}
+
 // ---------- audit + settings ----------
 
 async fn audit_h(
@@ -3656,6 +3829,10 @@ async fn settings_get_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> ApiR
         // Internal session-revocation state is not a user setting.
         obj.remove(crate::stepup::SESSION_VERSIONS_KEY);
         obj.remove("cf_api_token_hmac");
+        let sentry_set = obj.get("sentry_dsn").and_then(|v| v.as_str()).map(|v| !v.trim().is_empty()).unwrap_or(false);
+        obj.remove("sentry_dsn");
+        obj.insert("sentry_configured".into(), json!(sentry_set));
+        obj.remove(crate::notifications::STATE_KEY);
         obj.remove("__encryption_key_check");
     }
     Ok(Json(doc))
@@ -3771,6 +3948,24 @@ async fn settings_put_h(
     // whole PUT is step-up gated (stepup.rs), which is what makes
     // changing panel_secret_path a step-up operation.
     crate::stealth::normalize_settings_keys(obj, &existing_doc).map_err(|e| bad(&e))?;
+    crate::ops::normalize_settings_keys(obj, &existing_doc).map_err(|e| bad(&e))?;
+    // Sentry DSN is write-only: blank/absent preserves, explicit
+    // null clears (handled by explicit_nulls), value never returned.
+    match obj.get("sentry_dsn").cloned() {
+        None | Some(Value::Null) => {
+            if let Some(prev) = existing_doc.get("sentry_dsn") { obj.insert("sentry_dsn".into(), prev.clone()); }
+        }
+        Some(Value::String(v)) if v.trim().is_empty() => {
+            if let Some(prev) = existing_doc.get("sentry_dsn") { obj.insert("sentry_dsn".into(), prev.clone()); } else { obj.remove("sentry_dsn"); }
+        }
+        Some(Value::String(_)) => {}
+        Some(_) => return Err(bad("sentry_dsn must be a string")),
+    }
+    obj.remove("sentry_configured");
+    obj.remove(crate::notifications::STATE_KEY);
+    if let Some(prev) = existing_doc.get(crate::notifications::STATE_KEY) {
+        obj.insert(crate::notifications::STATE_KEY.into(), prev.clone());
+    }
     // ACME contact email (wizard/Settings): validated when present;
     // empty string or explicit null clears it. PPM_ACME_EMAIL env
     // overrides at issuance time (acme::effective_email).
@@ -5684,6 +5879,7 @@ pub(crate) mod security_checks {
                 enabled: true,
                 created_at: 0,
                 updated_at: 0,
+                ..Default::default()
             }
         }
 
@@ -5696,8 +5892,10 @@ pub(crate) mod security_checks {
                 key_pem: None,
                 expires_at,
                 auto_renew: true,
+                acme_challenge_type: String::new(),
+                acme_dns_provider: String::new(),
                 created_at: 0,
-                updated_at: 0,
+                updated_at: 0
             }
         }
 
@@ -5879,7 +6077,7 @@ pub(crate) mod security_checks {
                 clients: Vec::new(),
                 auth_items: Vec::new(),
                 created_at: 0,
-                updated_at: 0,
+                updated_at: 0
             }];
             assert_eq!(
                 status_of(&evaluate(input), "access_list_protection"),
@@ -6382,6 +6580,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/ai/chat/stream", post(crate::ai::chat_stream_h))
         .route("/api/ai/chat/confirm", post(crate::ai::chat_confirm_h))
         .route("/api/settings", get(settings_get_h).put(settings_put_h))
+        .route("/api/notifications", get(notifications_h))
+        .route("/api/notifications/state", post(notifications_state_h))
+        .route("/api/backup", get(backup_download_h))
+        .route("/api/backup/restore", post(backup_restore_h).layer(DefaultBodyLimit::max(256 * 1024 * 1024)))
+        .route("/api/logs/clear", post(logs_clear_h))
         .route(
             "/api/panel-domain",
             get(panel_domain_get_h)
@@ -8739,7 +8942,7 @@ mod tests {
 
         // Each invalid shape is rejected.
         let mut bad_doc = base.clone();
-        bad_doc["lb_algorithm"] = json!("random");
+        bad_doc["lb_algorithm"] = json!("bogus");
         assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
 
         let mut bad_doc = base.clone();
