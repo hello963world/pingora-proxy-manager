@@ -1,7 +1,8 @@
 //! HTTP response cache on Pingora's native cache stack
 //! (`pingora-cache` 0.9: `HttpCache` state machine + official
-//! `simple_lru` eviction manager + `CacheLock` stampede
-//! protection + `predictor::Predictor` cacheability predictor).
+//! sharded `lru::Manager<16>` eviction + `CacheLock` stampede
+//! protection + `predictor::Predictor` cacheability predictor +
+//! `AdmissionPolicy` + `VarianceBuilder` variance keys).
 //! The proxy hooks live in proxy.rs (`request_cache_filter` /
 //! `cache_key_callback` / `response_cache_filter` /
 //! `cache_hit_filter`); this module owns the shared backend
@@ -12,10 +13,35 @@
 //! Only public GET/HEAD responses are stored: requests carrying
 //! Authorization/Cookie or conditional/If-Range headers bypass,
 //! and responses with Set-Cookie, `private`/`no-store`/`no-cache`,
-//! a non-Accept-Encoding `Vary`, or a non-identity
+//! `Vary: *` (or Vary on Cookie/Authorization), or a non-identity
 //! Content-Encoding are never stored. Bodies are stored identity
 //! (uncompressed); compression is applied per-hit by proxy.rs
 //! through the normal `response_filter` path.
+//!
+//! Phase 5 part 3 (0.1.9) cache depth, all opt-in per host with
+//! pre-0.1.9 defaults: real `Vary` variance (each named request
+//! header selects its own variant under one primary key;
+//! Accept-Encoding is not a variance axis because bodies are
+//! stored identity), cache-key query-parameter stripping,
+//! negative caching (404/410/405/414/501, separate TTL),
+//! `Expires` freshness when no max-age is present, per-host
+//! byte/entry caps enforced inside the eviction manager (the
+//! CacheKey `user_tag` is the host id, which is how the manager
+//! attributes entries), a configurable admission policy
+//! (`HttpCache::set_admission_policy`: always / min-uses 2 / 3),
+//! sharded LRU eviction, and background revalidation: with the
+//! per-host toggle on, stale answers inside the SWR window are
+//! served while Pingora refreshes the entry in a background
+//! subrequest (`ServerSession::Subrequest` via pingora-proxy's
+//! `spawn_background_subrequest`). Also in 0.1.9: purge by
+//! path glob pattern and by cache tag (`Cache-Tag` /
+//! `Surrogate-Key` response headers, persisted in the file
+//! entry), HEAD served from the GET entry (a HEAD miss never
+//! stores, so it cannot poison the entry with an empty body),
+//! partial hits on both storages (MemCache natively; FileCache
+//! mirrors its streaming-partial-write contract so readers
+//! start on a body still being filled), and header-serde
+//! meta encoding via `CacheMeta::serialize`.
 //!
 //! Range: a `Range` request is cache-eligible. Pingora's
 //! upstream filter strips `Range` on a miss so the full body is
@@ -41,17 +67,22 @@
 //! Bounds: global byte cap from `PPM_HTTP_CACHE_MAX_MB`
 //! (default 256, 0 disables the cache), per-entry cap 8 MiB
 //! (known Content-Length, plus Pingora's max-file-size tracker
-//! for chunked bodies), official LRU eviction. TTL: upstream
-//! `s-maxage`/`max-age` capped by the host TTL; without explicit
-//! freshness only static-asset paths are stored, for the host
-//! TTL. `stale-while-revalidate` / `stale-if-error` directives
-//! are passed to Pingora's `CacheMeta` (capped at one day).
+//! for chunked bodies), official sharded LRU eviction, plus the
+//! optional per-host caps above. TTL: upstream
+//! `s-maxage`/`max-age` capped by the host TTL, else `Expires`
+//! (against `Date` when present), else only static-asset paths
+//! are stored for the host TTL (negative answers use the
+//! negative TTL). `stale-while-revalidate` / `stale-if-error`
+//! directives are passed to Pingora's `CacheMeta` (capped at
+//! one day); the background-revalidation toggle raises the SWR
+//! window to at least the host's configured seconds.
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use pingora_cache::eviction::simple_lru::Manager as LruManager;
+use pingora_cache::admission::{AdmissionPolicy, Decision};
+use pingora_cache::eviction::lru::Manager as LruManager;
 use pingora_cache::eviction::{CacheEntryKey, EvictionManager};
-use pingora_cache::key::{CacheHashKey, CompactCacheKey};
+use pingora_cache::key::{str2hex, CacheHashKey, CompactCacheKey, HashBinary};
 use pingora_cache::lock::CacheLock;
 use pingora_cache::predictor::{CacheablePredictor, Predictor};
 use pingora_cache::storage::{
@@ -59,7 +90,7 @@ use pingora_cache::storage::{
     PurgeType, Storage,
 };
 use pingora_cache::trace::{Span, SpanHandle};
-use pingora_cache::{CacheKey, CacheMeta, MemCache};
+use pingora_cache::{CacheKey, CacheMeta, MemCache, VarianceBuilder};
 use std::any::Any;
 use std::collections::HashMap;
 use std::io::Write;
@@ -135,10 +166,10 @@ fn file_storage() -> &'static FileCache {
             if evicted.contains(&entry.compact.combined()) {
                 cache.remove_file(&entry.compact.combined());
             } else {
-                registry()
-                    .lock()
-                    .unwrap()
-                    .insert(entry.primary, (entry.host_id, entry.compact));
+                let mut reg = registry().lock().unwrap();
+                let reg_entry = reg.entry(entry.primary).or_default();
+                reg_entry.variants.push((entry.host_id, entry.compact));
+                reg_entry.tags.extend(entry.tags);
             }
         }
         cache
@@ -153,9 +184,298 @@ fn storage() -> &'static (dyn Storage + Sync) {
     }
 }
 
-fn eviction() -> &'static LruManager {
-    static EVICTION: OnceLock<LruManager> = OnceLock::new();
-    EVICTION.get_or_init(|| LruManager::new(max_bytes()))
+/// Per-host cache policy captured from the host record at
+/// routing time (proxy.rs calls `set_host_policy` for every
+/// cache-eligible request; the eviction manager and the
+/// admission policy read it by the CacheKey `user_tag`, which
+/// is the host id). Defaults (absent entry) preserve the
+/// pre-0.1.9 behaviour: no per-host cap, always admit.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct HostPolicy {
+    max_bytes: usize,
+    max_entries: usize,
+    admission_min_uses: u32,
+}
+
+fn host_policies() -> &'static RwLock<HashMap<i64, HostPolicy>> {
+    static MAP: OnceLock<RwLock<HashMap<i64, HostPolicy>>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn host_policy(host_id: i64) -> HostPolicy {
+    host_policies()
+        .read()
+        .unwrap()
+        .get(&host_id)
+        .copied()
+        .unwrap_or_default()
+}
+
+/// Record one host's cache caps + admission policy. Called at
+/// routing; a no-op write when nothing changed.
+pub fn set_host_policy(host_id: i64, max_mb: u32, max_entries: u32, admission: &str) {
+    let policy = HostPolicy {
+        max_bytes: (max_mb as usize).saturating_mul(1024 * 1024),
+        max_entries: max_entries as usize,
+        admission_min_uses: match admission {
+            "min_uses_2" => 2,
+            "min_uses_3" => 3,
+            _ => 1,
+        },
+    };
+    if host_policy(host_id) != policy {
+        host_policies().write().unwrap().insert(host_id, policy);
+    }
+}
+
+/// Sharded LRU eviction (official `lru::Manager<16>`, no global
+/// lock) wrapped with per-host accounting: the wrapper tracks
+/// each admitted entry's host (CacheKey user_tag) and size, and
+/// when an admit pushes a host over its byte/entry cap it
+/// evicts that host's least-recently-used entries (never another
+/// host's) in addition to the global LRU victims. File storage
+/// and purge/stats keep working through the same trait surface.
+pub struct Eviction {
+    inner: LruManager<16>,
+    tracked: Mutex<Tracked>,
+}
+
+#[derive(Default)]
+struct Tracked {
+    /// combined key -> (host id, size, last-use sequence, compact)
+    entries: HashMap<String, (i64, usize, u64, CompactCacheKey)>,
+    seq: u64,
+    host_bytes: HashMap<i64, usize>,
+    host_entries: HashMap<i64, usize>,
+    per_host_evictions: u64,
+}
+
+impl Tracked {
+    fn untrack(&mut self, combined: &str) {
+        if let Some((host_id, size, _, _)) = self.entries.remove(combined) {
+            if let Some(bytes) = self.host_bytes.get_mut(&host_id) {
+                *bytes = bytes.saturating_sub(size);
+            }
+            if let Some(count) = self.host_entries.get_mut(&host_id) {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn track(&mut self, compact: &CompactCacheKey, size: usize) {
+        let combined = compact.combined();
+        let host_id: i64 = compact.user_tag.parse().unwrap_or(0);
+        self.seq += 1;
+        let seq = self.seq;
+        if let Some((old_host, old_size, _, _)) =
+            self.entries.insert(combined, (host_id, size, seq, compact.clone()))
+        {
+            if let Some(bytes) = self.host_bytes.get_mut(&old_host) {
+                *bytes = bytes.saturating_sub(old_size);
+            }
+            if old_host != host_id {
+                if let Some(count) = self.host_entries.get_mut(&old_host) {
+                    *count = count.saturating_sub(1);
+                }
+                *self.host_entries.entry(host_id).or_default() += 1;
+            }
+        } else {
+            *self.host_entries.entry(host_id).or_default() += 1;
+        }
+        *self.host_bytes.entry(host_id).or_default() += size;
+    }
+
+    fn host_over_cap(&self, host_id: i64) -> bool {
+        let policy = host_policy(host_id);
+        (policy.max_bytes > 0
+            && self.host_bytes.get(&host_id).copied().unwrap_or(0) > policy.max_bytes)
+            || (policy.max_entries > 0
+                && self.host_entries.get(&host_id).copied().unwrap_or(0) > policy.max_entries)
+    }
+}
+
+impl Eviction {
+    fn new(limit: usize) -> Self {
+        // Capacity hint only (preallocation per shard); the byte
+        // limit is what eviction enforces.
+        Self {
+            inner: LruManager::with_capacity(limit, 1024),
+            tracked: Mutex::new(Tracked::default()),
+        }
+    }
+
+    pub fn shards(&self) -> usize {
+        self.inner.shards()
+    }
+
+    pub fn host_bytes(&self, host_id: i64) -> usize {
+        self.tracked
+            .lock()
+            .unwrap()
+            .host_bytes
+            .get(&host_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn per_host_evictions(&self) -> u64 {
+        self.tracked.lock().unwrap().per_host_evictions
+    }
+
+    /// After an admit: drop global victims from tracking, then
+    /// enforce the admitting host's caps by evicting its own
+    /// LRU entries. Returns every victim for storage removal.
+    fn enforce(&self, admitted: &CompactCacheKey, mut victims: Vec<CacheEntryKey>) -> Vec<CacheEntryKey> {
+        let host_id: i64 = admitted.user_tag.parse().unwrap_or(0);
+        let mut tracked = self.tracked.lock().unwrap();
+        for victim in &victims {
+            tracked.untrack(&victim.key().combined());
+        }
+        while tracked.host_over_cap(host_id) {
+            // Oldest entry of this host; the just-admitted entry
+            // is the newest, so it is only chosen when it alone
+            // exceeds the cap.
+            let oldest = tracked
+                .entries
+                .iter()
+                .filter(|(_, (id, _, _, _))| *id == host_id)
+                .min_by_key(|(_, (_, _, seq, _))| *seq)
+                .map(|(combined, (_, _, _, compact))| (combined.clone(), compact.clone()));
+            let Some((combined, compact)) = oldest else {
+                break;
+            };
+            tracked.untrack(&combined);
+            tracked.per_host_evictions += 1;
+            drop(tracked);
+            self.inner
+                .remove(pingora_cache::CacheEntryKeyRef::from_entry_id(&compact, None));
+            victims.push(CacheEntryKey::key_only(compact));
+            tracked = self.tracked.lock().unwrap();
+        }
+        victims
+    }
+}
+
+#[async_trait]
+impl EvictionManager for Eviction {
+    fn total_size(&self) -> usize {
+        self.inner.total_size()
+    }
+    fn total_items(&self) -> usize {
+        self.inner.total_items()
+    }
+    fn evicted_size(&self) -> usize {
+        self.inner.evicted_size()
+    }
+    fn evicted_items(&self) -> usize {
+        self.inner.evicted_items()
+    }
+
+    fn admit(
+        &self,
+        item: CacheEntryKey,
+        size: usize,
+        fresh_until: SystemTime,
+    ) -> Vec<CacheEntryKey> {
+        let compact = item.key().clone();
+        let victims = self.inner.admit(item, size, fresh_until);
+        self.tracked.lock().unwrap().track(&compact, size);
+        self.enforce(&compact, victims)
+    }
+
+    fn increment_weight(
+        &self,
+        item: &CacheEntryKey,
+        delta: usize,
+        max_weight: Option<usize>,
+    ) -> Vec<CacheEntryKey> {
+        let victims = self.inner.increment_weight(item, delta, max_weight);
+        let compact = item.key().clone();
+        {
+            let mut tracked = self.tracked.lock().unwrap();
+            let current = tracked
+                .entries
+                .get(&compact.combined())
+                .map(|(_, size, _, _)| *size)
+                .unwrap_or(0);
+            tracked.track(&compact, current + delta);
+        }
+        self.enforce(&compact, victims)
+    }
+
+    fn remove(&self, item: pingora_cache::CacheEntryKeyRef<'_>) {
+        self.inner.remove(item);
+        self.tracked.lock().unwrap().untrack(&item.key().combined());
+    }
+
+    fn access(&self, item: &CacheEntryKey, size: usize, fresh_until: SystemTime) -> bool {
+        let tracked_already = self.inner.access(item, size, fresh_until);
+        // Refresh recency for per-host victim choice.
+        self.tracked.lock().unwrap().track(item.key(), size);
+        tracked_already
+    }
+
+    fn peek(&self, item: &CacheEntryKey) -> bool {
+        self.inner.peek(item)
+    }
+
+    async fn save(&self, dir_path: &str) -> pingora::Result<()> {
+        self.inner.save(dir_path).await
+    }
+
+    async fn load(&self, dir_path: &str) -> pingora::Result<()> {
+        self.inner.load(dir_path).await
+    }
+}
+
+fn eviction() -> &'static Eviction {
+    static EVICTION: OnceLock<Eviction> = OnceLock::new();
+    EVICTION.get_or_init(|| Eviction::new(max_bytes()))
+}
+
+/// Configurable admission (`HttpCache::set_admission_policy`):
+/// one shared policy object; the per-host minimum-uses setting
+/// is read from the host policy map by user_tag. "always"
+/// (min 1) admits on first sight, exactly the pre-0.1.9
+/// behaviour; min-uses 2/3 defer a key's fill until it has been
+/// requested that many times, so one-hit wonders never occupy
+/// the cache. Observations are bounded (the map resets past
+/// 64k keys; counts are a heuristic, not accounting).
+struct Admission {
+    seen: Mutex<HashMap<String, u32>>,
+}
+
+fn admission() -> &'static Admission {
+    static ADMISSION: OnceLock<Admission> = OnceLock::new();
+    ADMISSION.get_or_init(|| Admission {
+        seen: Mutex::new(HashMap::new()),
+    })
+}
+
+impl AdmissionPolicy for Admission {
+    fn observe(&self, key: &CacheKey) -> Decision {
+        let host_id: i64 = key.user_tag.parse().unwrap_or(0);
+        let min_uses = host_policy(host_id).admission_min_uses.max(1);
+        if min_uses <= 1 {
+            return Decision::Ready { observed: 1 };
+        }
+        let combined = key.combined();
+        let observed = {
+            let mut seen = self.seen.lock().unwrap();
+            if seen.len() > 65_536 && !seen.contains_key(&combined) {
+                seen.clear();
+            }
+            let count = seen.entry(combined).or_insert(0);
+            *count = (*count + 1).min(min_uses);
+            *count
+        };
+        if observed >= min_uses {
+            Decision::Ready { observed }
+        } else {
+            note_admission_deferred(host_id);
+            Decision::Defer { observed }
+        }
+    }
 }
 
 fn cache_lock() -> &'static CacheLock {
@@ -192,6 +512,8 @@ pub fn enable_session(session: &mut pingora::proxy::Session) {
     // past the cap and marks the key ResponseTooLarge, which
     // the predictor then remembers.
     session.cache.set_max_file_size_bytes(MAX_ENTRY_BYTES);
+    // Configurable admission (per-host min-uses; default always).
+    session.cache.set_admission_policy(admission());
 }
 
 #[derive(Default)]
@@ -202,6 +524,12 @@ struct Counters {
     bypasses: AtomicU64,
     range_hits: AtomicU64,
     predictor_bypasses: AtomicU64,
+    negative_hits: AtomicU64,
+    variance_hits: AtomicU64,
+    admission_deferred: AtomicU64,
+    background_revalidations: AtomicU64,
+    head_hits: AtomicU64,
+    partial_hits: AtomicU64,
 }
 
 fn counters() -> &'static Counters {
@@ -236,6 +564,12 @@ note!(note_store, stores);
 note!(note_bypass, bypasses);
 note!(note_range_hit, range_hits);
 note!(note_predictor_bypass, predictor_bypasses);
+note!(note_negative_hit, negative_hits);
+note!(note_variance_hit, variance_hits);
+note!(note_admission_deferred, admission_deferred);
+note!(note_background_revalidation, background_revalidations);
+note!(note_head_hit, head_hits);
+note!(note_partial_hit, partial_hits);
 
 fn counters_json(c: &Counters) -> serde_json::Value {
     let hits = c.hits.load(Ordering::Relaxed);
@@ -248,6 +582,12 @@ fn counters_json(c: &Counters) -> serde_json::Value {
         "bypasses": c.bypasses.load(Ordering::Relaxed),
         "range_hits": c.range_hits.load(Ordering::Relaxed),
         "predictor_bypasses": c.predictor_bypasses.load(Ordering::Relaxed),
+        "negative_hits": c.negative_hits.load(Ordering::Relaxed),
+        "variance_hits": c.variance_hits.load(Ordering::Relaxed),
+        "admission_deferred": c.admission_deferred.load(Ordering::Relaxed),
+        "background_revalidations": c.background_revalidations.load(Ordering::Relaxed),
+        "head_hits": c.head_hits.load(Ordering::Relaxed),
+        "partial_hits": c.partial_hits.load(Ordering::Relaxed),
         "hit_ratio": if lookups > 0 { hits as f64 / lookups as f64 } else { 0.0 },
     })
 }
@@ -256,25 +596,83 @@ fn counters_json(c: &Counters) -> serde_json::Value {
 pub fn host_stats(host_id: i64) -> serde_json::Value {
     let mut value = counters_json(&host_counters(host_id));
     value["entries"] = serde_json::json!(host_entries(host_id));
+    value["bytes"] = serde_json::json!(eviction().host_bytes(host_id));
     value
 }
 
-/// Registry of admitted keys (key string -> (host id, compact
-/// key)) so the panel can purge all / per-host / per-URL and
-/// report per-host entry counts. The response bodies and meta
-/// live in Pingora's storage, never here. With file storage the
-/// registry is rebuilt from disk at startup (see file_storage).
-fn registry() -> &'static Mutex<HashMap<String, (i64, CompactCacheKey)>> {
-    static REG: OnceLock<Mutex<HashMap<String, (i64, CompactCacheKey)>>> = OnceLock::new();
+/// Registry of admitted keys (primary key string -> every
+/// variant's (host id, compact key) plus the entry's cache
+/// tags) so the panel can purge all / per-host / per-URL
+/// (a URL purge removes all its variants) / by path pattern /
+/// by tag, and report per-host entry counts. The response
+/// bodies and meta live in Pingora's storage, never here.
+/// With file storage the registry (tags included) is rebuilt
+/// from disk at startup (see file_storage).
+#[derive(Default)]
+struct RegEntry {
+    variants: Vec<(i64, CompactCacheKey)>,
+    tags: std::collections::HashSet<String>,
+}
+
+fn registry() -> &'static Mutex<HashMap<String, RegEntry>> {
+    static REG: OnceLock<Mutex<HashMap<String, RegEntry>>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn register(key: &str, host_id: i64) {
-    let compact = CacheKey::new(key.to_string(), host_id.to_string()).to_compact();
-    registry()
-        .lock()
-        .unwrap()
-        .insert(key.to_string(), (host_id, compact));
+/// Tags the miss handler must persist into the file entry.
+/// `register` runs in response_cache_filter, before Pingora
+/// asks storage for the miss handler, so the tags are parked
+/// here keyed by the combined hash and consumed there.
+fn pending_tags() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    static P: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Parse `Cache-Tag` / `Surrogate-Key` header values into
+/// tags: comma- or whitespace-separated, trimmed, capped at
+/// 32 tags of 128 chars. Case is preserved (tags are
+/// case-sensitive in every CDN that defines them).
+pub fn parse_cache_tags(values: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for value in values {
+        for tag in value.split(|c: char| c == ',' || c.is_whitespace()) {
+            let tag = tag.trim();
+            if tag.is_empty() || tag.len() > 128 {
+                continue;
+            }
+            if !out.iter().any(|t| t == tag) {
+                out.push(tag.to_string());
+            }
+            if out.len() >= 32 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+pub fn register(key: &str, host_id: i64, variance: Option<HashBinary>, tags: &[String]) {
+    let mut cache_key = CacheKey::new(key.to_string(), host_id.to_string());
+    if let Some(variance) = variance {
+        cache_key.set_variance_key(variance);
+    }
+    let compact = cache_key.to_compact();
+    if !tags.is_empty() {
+        pending_tags()
+            .lock()
+            .unwrap()
+            .insert(compact.combined().to_string(), tags.to_vec());
+    }
+    let mut reg = registry().lock().unwrap();
+    let entry = reg.entry(key.to_string()).or_default();
+    if !entry
+        .variants
+        .iter()
+        .any(|(_, existing)| existing.combined() == compact.combined())
+    {
+        entry.variants.push((host_id, compact));
+    }
+    entry.tags.extend(tags.iter().cloned());
 }
 
 pub fn host_entries(host_id: i64) -> usize {
@@ -285,31 +683,52 @@ pub fn host_entries(host_id: i64) -> usize {
         .lock()
         .unwrap()
         .values()
+        .flat_map(|e| e.variants.iter())
         .filter(|(id, _)| *id == host_id)
         .count()
 }
 
-/// Purge registered entries: all, one host's, or one exact key.
-/// Returns how many entries storage actually removed.
-pub async fn purge(host_id: Option<i64>, exact_key: Option<&str>) -> usize {
-    let _ = storage(); // ensure the file scan ran (registry rebuilt)
-    let targets: Vec<(String, CompactCacheKey)> = {
-        let mut reg = registry().lock().unwrap();
-        let keys: Vec<String> = reg
-            .iter()
-            .filter(|(k, (id, _))| match (host_id, exact_key) {
-                (_, Some(exact)) => k.as_str() == exact,
-                (Some(id_filter), None) => *id == id_filter,
-                (None, None) => true,
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        keys.into_iter()
-            .filter_map(|k| reg.remove(&k).map(|(_, compact)| (k, compact)))
-            .collect()
-    };
+/// Glob match for purge patterns: `*` matches any run of
+/// characters (including `/`), `?` one character. Iterative
+/// two-pointer matcher, no regex dependency.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            mark = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// The path+query part of a primary key `h{id}:{domain}{path}`.
+fn key_path(key: &str) -> &str {
+    match key.find('/') {
+        Some(i) => &key[i..],
+        None => "/",
+    }
+}
+
+async fn purge_targets(targets: Vec<CompactCacheKey>) -> usize {
     let mut removed = 0;
-    for (_, compact) in &targets {
+    for compact in &targets {
         let outcome = storage()
             .purge(
                 PurgeTarget::Active(compact),
@@ -325,6 +744,85 @@ pub async fn purge(host_id: Option<i64>, exact_key: Option<&str>) -> usize {
     removed
 }
 
+/// Purge registered entries: all, one host's, or one exact
+/// primary key (all variants). Returns how many entries
+/// storage actually removed.
+pub async fn purge(host_id: Option<i64>, exact_key: Option<&str>) -> usize {
+    let _ = storage(); // ensure the file scan ran (registry rebuilt)
+    let targets: Vec<CompactCacheKey> = {
+        let mut reg = registry().lock().unwrap();
+        let mut targets = Vec::new();
+        reg.retain(|key, entry| {
+            entry.variants.retain(|(id, compact)| {
+                let targeted = match (host_id, exact_key) {
+                    (_, Some(exact)) => key.as_str() == exact,
+                    (Some(id_filter), None) => *id == id_filter,
+                    (None, None) => true,
+                };
+                if targeted {
+                    targets.push(compact.clone());
+                }
+                !targeted
+            });
+            !entry.variants.is_empty()
+        });
+        targets
+    };
+    purge_targets(targets).await
+}
+
+/// Purge every entry whose path+query matches a glob pattern
+/// (`/assets/*`, `*.css`, `/api/v?/items*`), optionally only
+/// one host's. All variants of a matched URL go.
+pub async fn purge_pattern(host_id: Option<i64>, pattern: &str) -> usize {
+    let _ = storage();
+    let targets: Vec<CompactCacheKey> = {
+        let mut reg = registry().lock().unwrap();
+        let mut targets = Vec::new();
+        reg.retain(|key, entry| {
+            if !glob_match(pattern, key_path(key)) {
+                return true;
+            }
+            entry.variants.retain(|(id, compact)| {
+                let targeted = host_id.is_none_or(|f| *id == f);
+                if targeted {
+                    targets.push(compact.clone());
+                }
+                !targeted
+            });
+            !entry.variants.is_empty()
+        });
+        targets
+    };
+    purge_targets(targets).await
+}
+
+/// Purge every entry carrying a cache tag (from the origin's
+/// `Cache-Tag` / `Surrogate-Key` response headers),
+/// optionally only one host's.
+pub async fn purge_tag(host_id: Option<i64>, tag: &str) -> usize {
+    let _ = storage();
+    let targets: Vec<CompactCacheKey> = {
+        let mut reg = registry().lock().unwrap();
+        let mut targets = Vec::new();
+        reg.retain(|_key, entry| {
+            if !entry.tags.contains(tag) {
+                return true;
+            }
+            entry.variants.retain(|(id, compact)| {
+                let targeted = host_id.is_none_or(|f| *id == f);
+                if targeted {
+                    targets.push(compact.clone());
+                }
+                !targeted
+            });
+            !entry.variants.is_empty()
+        });
+        targets
+    };
+    purge_targets(targets).await
+}
+
 pub fn stats() -> serde_json::Value {
     let _ = storage(); // ensure the file scan ran before reporting
     let mut value = counters_json(counters());
@@ -336,7 +834,23 @@ pub fn stats() -> serde_json::Value {
     };
     value["persistent"] = serde_json::json!(persistent());
     value["predictor"] = serde_json::json!("Predictor");
-    value["eviction"] = serde_json::json!("simple_lru");
+    value["eviction"] = serde_json::json!("lru_sharded");
+    value["eviction_shards"] = serde_json::json!(eviction().shards());
+    value["admission"] = serde_json::json!("configurable");
+    // CacheMeta::serialize/deserialize (used by the file
+    // storage for every entry) encodes response headers with
+    // pingora-header-serde (zstd dictionary) inside
+    // pingora-cache's meta module.
+    value["header_serde"] = serde_json::json!(true);
+    value["partial_hit"] = serde_json::json!(true);
+    value["registered_tags"] = serde_json::json!(
+        registry()
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| e.tags.len())
+            .sum::<usize>()
+    );
     value["enabled"] = serde_json::json!(enabled());
     value["entries"] = serde_json::json!(eviction().total_items());
     value["bytes"] = serde_json::json!(eviction().total_size());
@@ -344,12 +858,108 @@ pub fn stats() -> serde_json::Value {
     value["max_entry_bytes"] = serde_json::json!(MAX_ENTRY_BYTES);
     value["evictions"] = serde_json::json!(eviction().evicted_items());
     value["evicted_bytes"] = serde_json::json!(eviction().evicted_size());
+    value["per_host_evictions"] = serde_json::json!(eviction().per_host_evictions());
     value["registered_keys"] = serde_json::json!(registry().lock().unwrap().len());
     value
 }
 
 pub fn make_key(host_id: i64, domain: &str, path_and_query: &str) -> String {
     format!("h{host_id}:{domain}{path_and_query}")
+}
+
+/// Remove the configured query parameters from a path+query for
+/// the cache key only (the upstream request is untouched).
+/// `strip_list` is comma-separated names; a trailing `*` makes
+/// the entry a prefix wildcard (`utm_*`). Matching is
+/// case-insensitive on the parameter name. Empty list = the
+/// input unchanged.
+pub fn strip_query_params(path_and_query: &str, strip_list: &str) -> String {
+    let patterns: Vec<String> = strip_list
+        .split(',')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if patterns.is_empty() {
+        return path_and_query.to_string();
+    }
+    let Some((path, query)) = path_and_query.split_once('?') else {
+        return path_and_query.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            let name = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !patterns.iter().any(|pattern| match pattern.strip_suffix('*') {
+                Some(prefix) => name.starts_with(prefix),
+                None => name == *pattern,
+            })
+        })
+        .collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
+}
+
+/// The `Vary` header names that select a variant, lowercased.
+/// `None` = the response must not be stored (Vary: *, Vary on
+/// Cookie/Authorization — credential axes never enter a shared
+/// cache — more than 8 axes, or a malformed name).
+/// Accept-Encoding is dropped: bodies are stored identity and
+/// compression is applied per hit, so it is not a variant axis.
+pub fn vary_names(vary: Option<&str>) -> Option<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    if let Some(vary) = vary {
+        for part in vary.split(',') {
+            let name = part.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            if name == "*"
+                || name == "cookie"
+                || name == "authorization"
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+            {
+                return None;
+            }
+            if name != "accept-encoding" && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if names.len() > 8 {
+        return None;
+    }
+    Some(names)
+}
+
+/// Variance hash for one request under a stored `Vary`:
+/// Pingora's `VarianceBuilder` over each named request header
+/// value (absent = empty). `None` when the response has no
+/// variance axes. The same function runs at store time
+/// (response_cache_filter, from the response Vary) and at
+/// lookup time (cache_vary_filter, from the stored meta Vary),
+/// so both sides always agree.
+pub fn variance_hash(
+    vary: Option<&str>,
+    header_value: impl Fn(&str) -> Option<String>,
+) -> Option<HashBinary> {
+    let names = vary_names(vary)?;
+    if names.is_empty() {
+        return None;
+    }
+    let mut builder = VarianceBuilder::new();
+    for name in names {
+        let value = header_value(&name).unwrap_or_default();
+        builder.add_owned_name_value(name, value.trim().as_bytes().to_vec());
+    }
+    builder.finalize()
 }
 
 /// `stale-while-revalidate` / `stale-if-error` seconds from a
@@ -427,10 +1037,97 @@ fn is_static_path(path: &str) -> bool {
     }
 }
 
+/// Statuses cached as negative answers when the per-host
+/// negative-caching toggle is on (RFC 9111 §3 heuristically
+/// cacheable negative statuses).
+pub const NEGATIVE_STATUSES: &[u16] = &[404, 410, 405, 414, 501];
+
+pub fn is_negative_status(status: u16) -> bool {
+    NEGATIVE_STATUSES.contains(&status)
+}
+
+/// Parse an HTTP-date (IMF-fixdate, RFC 850, or asctime) to
+/// epoch seconds. The weekday name is ignored, as recipients
+/// are allowed to do; anything malformed returns None.
+pub fn parse_http_date(value: &str) -> Option<i64> {
+    fn month(name: &str) -> Option<i64> {
+        Some(match name {
+            "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
+            "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
+            "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+            _ => return None,
+        })
+    }
+    fn epoch(year: i64, month: i64, day: i64, h: i64, m: i64, sec: i64) -> Option<i64> {
+        if !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 60 {
+            return None;
+        }
+        // Days from civil (Howard Hinnant's algorithm).
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = (month + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        Some(days * 86_400 + h * 3600 + m * 60 + sec)
+    }
+    fn time(value: &str) -> Option<(i64, i64, i64)> {
+        let mut parts = value.split(':');
+        let h: i64 = parts.next()?.parse().ok()?;
+        let m: i64 = parts.next()?.parse().ok()?;
+        let sec: i64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((h, m, sec))
+    }
+    let value = value.trim();
+    // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
+    // RFC 850:     Sunday, 06-Nov-94 08:49:37 GMT
+    if let Some((_, rest)) = value.split_once(", ") {
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() == 5 {
+            let day: i64 = fields[0].parse().ok()?;
+            let mon = month(fields[1])?;
+            let year: i64 = fields[2].parse().ok()?;
+            let (h, m, sec) = time(fields[3])?;
+            return epoch(year, mon, day, h, m, sec);
+        }
+        if fields.len() == 3 {
+            let mut dmy = fields[0].split('-');
+            let day: i64 = dmy.next()?.parse().ok()?;
+            let mon = month(dmy.next()?)?;
+            let yy: i64 = dmy.next()?.parse().ok()?;
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let (h, m, sec) = time(fields[1])?;
+            return epoch(year, mon, day, h, m, sec);
+        }
+        return None;
+    }
+    // asctime: Sun Nov  6 08:49:37 1994
+    let fields: Vec<&str> = value.split_whitespace().collect();
+    if fields.len() == 5 {
+        let mon = month(fields[1])?;
+        let day: i64 = fields[2].parse().ok()?;
+        let (h, m, sec) = time(fields[3])?;
+        let year: i64 = fields[4].parse().ok()?;
+        return epoch(year, mon, day, h, m, sec);
+    }
+    None
+}
+
 /// Response-side decision: returns the TTL to store under, or
 /// None when the response must not be stored. `host_ttl_secs`
 /// caps explicit freshness and is the TTL for static assets
-/// without explicit headers.
+/// without explicit headers. Freshness order (RFC 9111):
+/// s-maxage, max-age, then `Expires` against `Date` (or now);
+/// an unparseable or past `Expires` with no max-age means
+/// already stale, never stored. Negative statuses store only
+/// with `negative_enabled`, capped by `negative_ttl_secs`
+/// (their no-explicit-freshness TTL too). A `Vary` naming
+/// request headers is stored as variance (see vary_names);
+/// only `*`/Cookie/Authorization/malformed Vary rejects.
 #[allow(clippy::too_many_arguments)]
 pub fn response_ttl(
     method: &str,
@@ -445,11 +1142,16 @@ pub fn response_ttl(
     content_length: Option<u64>,
     age_header: Option<u64>,
     host_ttl_secs: u32,
+    expires: Option<&str>,
+    date: Option<&str>,
+    negative_enabled: bool,
+    negative_ttl_secs: u32,
 ) -> Option<Duration> {
     if !method.eq_ignore_ascii_case("GET") {
         return None; // HEAD has no body to store
     }
-    if !matches!(status, 200 | 203) {
+    let negative = is_negative_status(status);
+    if !matches!(status, 200 | 203) && !(negative && negative_enabled) {
         return None;
     }
     if has_set_cookie || has_www_authenticate {
@@ -471,14 +1173,7 @@ pub fn response_ttl(
     if content_length.is_some_and(|n| n > MAX_ENTRY_BYTES as u64) {
         return None;
     }
-    if let Some(vary) = vary {
-        let ok = vary
-            .split(',')
-            .all(|v| v.trim().eq_ignore_ascii_case("accept-encoding"));
-        if !ok {
-            return None;
-        }
-    }
+    vary_names(vary)?;
     let mut explicit: Option<u64> = None;
     if let Some(cc) = cache_control {
         for part in cc.split(',') {
@@ -500,21 +1195,47 @@ pub fn response_ttl(
             }
         }
     }
-    let cap = u64::from(host_ttl_secs.max(1));
+    let cap = if negative {
+        u64::from(negative_ttl_secs.max(1))
+    } else {
+        u64::from(host_ttl_secs.max(1))
+    };
     let ttl = match explicit {
         Some(0) => return None,
         Some(secs) => secs.min(cap),
-        None => {
-            // No explicit freshness: only static assets, and
-            // never HTML/API answers.
-            if crate::compress::is_api_path(path) || !is_static_path(path) {
-                return None;
+        None => match expires {
+            // Expires without max-age: freshness lifetime is
+            // Expires minus Date (now when Date is absent or
+            // unparseable). Invalid/past Expires = stale.
+            Some(expires) => {
+                let expires_at = parse_http_date(expires)?;
+                let base = date
+                    .and_then(parse_http_date)
+                    .unwrap_or_else(|| {
+                        SystemTime::now()
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0)
+                    });
+                let lifetime = expires_at - base;
+                if lifetime <= 0 {
+                    return None;
+                }
+                (lifetime as u64).min(cap)
             }
-            if content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html")) {
-                return None;
+            None if negative => cap,
+            None => {
+                // No explicit freshness: only static assets, and
+                // never HTML/API answers.
+                if crate::compress::is_api_path(path) || !is_static_path(path) {
+                    return None;
+                }
+                if content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html")) {
+                    return None;
+                }
+                cap
             }
-            cap
-        }
+        },
     };
     let ttl = ttl.saturating_sub(age_header.unwrap_or(0));
     if ttl == 0 {
@@ -525,32 +1246,51 @@ pub fn response_ttl(
 
 /* ---------- file-backed storage (PPM_HTTP_CACHE_DIR) ---------- */
 
-/// On-disk entry: magic + four length-prefixed sections
-/// (primary key, user tag = host id, CacheMeta internal,
-/// CacheMeta header) + body. One file per entry, named by the
-/// key's combined hash. Bodies are capped at MAX_ENTRY_BYTES,
-/// so a hit reads the file whole and seeks in memory — the
-/// same shape as MemCache's CompleteHit.
-const FILE_MAGIC: &[u8] = b"PPMCACHE1\n";
+/// On-disk entry: magic + length-prefixed sections (primary
+/// key, user tag = host id, variance hex — v2+, empty for
+/// the primary variant — cache tags, comma-joined — v3 only —
+/// CacheMeta internal, CacheMeta header) + body. One file
+/// per entry (per variant), named by the key's combined
+/// hash. v1 (no variance) and v2 (no tags) files still
+/// decode. The CacheMeta header section is pingora-cache's
+/// own serialization, which encodes headers with
+/// pingora-header-serde. Bodies are capped at
+/// MAX_ENTRY_BYTES, so a hit reads the file whole and seeks in
+/// memory — the same shape as MemCache's CompleteHit.
+const FILE_MAGIC: &[u8] = b"PPMCACHE3\n";
+const FILE_MAGIC_V2: &[u8] = b"PPMCACHE2\n";
+const FILE_MAGIC_V1: &[u8] = b"PPMCACHE1\n";
 const MAX_SECTION_BYTES: usize = 1024 * 1024;
 
 struct FileEntry {
     primary: String,
     user_tag: String,
+    /// Variance hash hex; empty = primary variant.
+    variance: String,
+    /// Cache tags (Cache-Tag / Surrogate-Key), v3+ only.
+    tags: Vec<String>,
     internal: Vec<u8>,
     header: Vec<u8>,
     body: Vec<u8>,
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn encode_entry(entry: &FileEntry) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        FILE_MAGIC.len() + 16 + entry.primary.len() + entry.user_tag.len()
-            + entry.internal.len() + entry.header.len() + entry.body.len(),
+        FILE_MAGIC.len() + 24 + entry.primary.len() + entry.user_tag.len() + entry.variance.len()
+            + entry.tags.join(",").len() + entry.internal.len() + entry.header.len()
+            + entry.body.len(),
     );
     out.extend_from_slice(FILE_MAGIC);
+    let tags_joined = entry.tags.join(",");
     for section in [
         entry.primary.as_bytes(),
         entry.user_tag.as_bytes(),
+        entry.variance.as_bytes(),
+        tags_joined.as_bytes(),
         &entry.internal,
         &entry.header,
     ] {
@@ -562,9 +1302,15 @@ fn encode_entry(entry: &FileEntry) -> Vec<u8> {
 }
 
 fn decode_entry(bytes: &[u8]) -> Option<FileEntry> {
-    let mut rest = bytes.strip_prefix(FILE_MAGIC)?;
-    let mut sections: Vec<&[u8]> = Vec::with_capacity(4);
-    for _ in 0..4 {
+    let (mut rest, section_count) = match bytes.strip_prefix(FILE_MAGIC) {
+        Some(rest) => (rest, 6),
+        None => match bytes.strip_prefix(FILE_MAGIC_V2) {
+            Some(rest) => (rest, 5),
+            None => (bytes.strip_prefix(FILE_MAGIC_V1)?, 4),
+        },
+    };
+    let mut sections: Vec<&[u8]> = Vec::with_capacity(section_count);
+    for _ in 0..section_count {
         if rest.len() < 4 {
             return None;
         }
@@ -578,11 +1324,28 @@ fn decode_entry(bytes: &[u8]) -> Option<FileEntry> {
     if rest.len() > MAX_ENTRY_BYTES {
         return None;
     }
+    let (variance, tags, internal, header) = match section_count {
+        6 => (
+            String::from_utf8(sections[2].to_vec()).ok()?,
+            parse_cache_tags(&[std::str::from_utf8(sections[3]).ok()?]),
+            sections[4].to_vec(),
+            sections[5].to_vec(),
+        ),
+        5 => (
+            String::from_utf8(sections[2].to_vec()).ok()?,
+            Vec::new(),
+            sections[3].to_vec(),
+            sections[4].to_vec(),
+        ),
+        _ => (String::new(), Vec::new(), sections[2].to_vec(), sections[3].to_vec()),
+    };
     Some(FileEntry {
         primary: String::from_utf8(sections[0].to_vec()).ok()?,
         user_tag: String::from_utf8(sections[1].to_vec()).ok()?,
-        internal: sections[2].to_vec(),
-        header: sections[3].to_vec(),
+        variance,
+        tags,
+        internal,
+        header,
         body: rest.to_vec(),
     })
 }
@@ -590,6 +1353,7 @@ fn decode_entry(bytes: &[u8]) -> Option<FileEntry> {
 /// One surviving entry found by the startup scan.
 struct ScannedEntry {
     primary: String,
+    tags: Vec<String>,
     host_id: i64,
     compact: CompactCacheKey,
     size: usize,
@@ -662,7 +1426,7 @@ impl FileCache {
         for item in read_dir.flatten() {
             let path = item.path();
             let name = item.file_name().to_string_lossy().into_owned();
-            if name.starts_with(".tmp-") {
+            if name.starts_with(".tmp-") || name.ends_with(".partial") {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
@@ -673,7 +1437,10 @@ impl FileCache {
                 let entry = self.read_entry(combined)?;
                 // The filename must be the hash of the stored
                 // key, and the user tag must be a host id.
-                let key = CacheKey::new(entry.primary.clone(), entry.user_tag.clone());
+                let mut key = CacheKey::new(entry.primary.clone(), entry.user_tag.clone());
+                if !entry.variance.is_empty() {
+                    key.set_variance_key(str2hex(&entry.variance)?);
+                }
                 if key.combined() != combined {
                     return None;
                 }
@@ -681,6 +1448,7 @@ impl FileCache {
                 let meta = CacheMeta::deserialize(&entry.internal, &entry.header).ok()?;
                 Some(ScannedEntry {
                     primary: entry.primary,
+                    tags: entry.tags,
                     host_id,
                     compact: key.to_compact(),
                     size: entry.body.len(),
@@ -761,32 +1529,165 @@ impl HandleHit for FileHit {
     }
 }
 
+/* ---------- streaming partial write (partial hit) ---------- */
+
+/// Mirrors MemCache's partial-write contract for the file
+/// storage: the miss handler publishes the body as it fills,
+/// `lookup` prefers an in-progress fill over the stored file
+/// (otherwise a fresh asset stays invisible behind the expired
+/// one until the fill completes), and
+/// `lookup_streaming_write` returns the reader for the exact
+/// fill the writer is producing. The body buffer is bounded
+/// by MAX_ENTRY_BYTES, same as the stored entry.
+#[derive(Clone, Copy, PartialEq)]
+enum PartialState {
+    Partial(usize),
+    Complete(usize),
+    Failed,
+}
+
+struct PartialEntry {
+    internal: Vec<u8>,
+    header: Vec<u8>,
+    body: Arc<RwLock<Vec<u8>>>,
+    state: Arc<tokio::sync::watch::Sender<PartialState>>,
+}
+
+fn partial_writes() -> &'static RwLock<HashMap<String, HashMap<u64, Arc<PartialEntry>>>> {
+    static P: OnceLock<RwLock<HashMap<String, HashMap<u64, Arc<PartialEntry>>>>> = OnceLock::new();
+    P.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+struct FilePartialHit {
+    body: Arc<RwLock<Vec<u8>>>,
+    state: tokio::sync::watch::Receiver<PartialState>,
+    bytes_read: usize,
+}
+
+impl FilePartialHit {
+    async fn read(&mut self) -> Option<Bytes> {
+        loop {
+            let end = match *self.state.borrow() {
+                PartialState::Partial(n) | PartialState::Complete(n) => n,
+                PartialState::Failed => return None,
+            };
+            if end > self.bytes_read {
+                let chunk =
+                    Bytes::copy_from_slice(&self.body.read().unwrap()[self.bytes_read..end]);
+                self.bytes_read = end;
+                return Some(chunk);
+            }
+            if matches!(*self.state.borrow(), PartialState::Complete(_)) {
+                return None;
+            }
+            if self.state.changed().await.is_err() {
+                return None; // writer dropped: fill aborted
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl HandleHit for FilePartialHit {
+    async fn read_body(&mut self) -> pingora::Result<Option<Bytes>> {
+        Ok(self.read().await)
+    }
+    async fn finish(
+        self: Box<Self>,
+        _storage: &'static (dyn Storage + Sync),
+        _key: &CacheKey,
+        _trace: &SpanHandle,
+    ) -> pingora::Result<()> {
+        Ok(())
+    }
+    fn can_seek(&self) -> bool {
+        false // same as MemCache partial reads
+    }
+    fn seek(&mut self, _start: usize, _end: Option<usize>) -> pingora::Result<()> {
+        pingora::Error::e_explain(
+            pingora::ErrorType::InternalError,
+            "seek not supported for partial cache",
+        )
+    }
+    fn should_count_access(&self) -> bool {
+        false
+    }
+    fn get_eviction_weight(&self) -> usize {
+        0
+    }
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut (dyn Any + Send + Sync) {
+        self
+    }
+}
+
+fn hit_from_partial(entry: &PartialEntry) -> pingora::Result<Option<(CacheMeta, HitHandler)>> {
+    let meta = CacheMeta::deserialize(&entry.internal, &entry.header)?;
+    let hit = FilePartialHit {
+        body: entry.body.clone(),
+        state: entry.state.subscribe(),
+        bytes_read: 0,
+    };
+    Ok(Some((meta, Box::new(hit))))
+}
+
 struct FileMiss {
     dir: PathBuf,
     combined: String,
     primary: String,
     user_tag: String,
+    variance: String,
+    tags: Vec<String>,
     internal: Vec<u8>,
     header: Vec<u8>,
-    body: Vec<u8>,
+    partial: Arc<PartialEntry>,
+    write_id: u64,
+    write_tag: [u8; 8],
     overflow: bool,
+}
+
+impl Drop for FileMiss {
+    fn drop(&mut self) {
+        if let Ok(mut map) = partial_writes().write() {
+            if let Some(writers) = map.get_mut(&self.combined) {
+                writers.remove(&self.write_id);
+                if writers.is_empty() {
+                    map.remove(&self.combined);
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl HandleMiss for FileMiss {
-    async fn write_body(&mut self, data: Bytes, _eof: bool) -> pingora::Result<()> {
+    async fn write_body(&mut self, data: Bytes, eof: bool) -> pingora::Result<()> {
         if self.overflow {
             return Ok(());
         }
-        if self.body.len() + data.len() > MAX_ENTRY_BYTES {
-            // Over the per-entry cap: keep the downstream
-            // stream intact, just store nothing.
-            self.overflow = true;
-            self.body.clear();
-            self.body.shrink_to_fit();
-            return Ok(());
-        }
-        self.body.extend_from_slice(&data);
+        let written = {
+            let mut body = self.partial.body.write().unwrap();
+            if body.len() + data.len() > MAX_ENTRY_BYTES {
+                // Over the per-entry cap: keep the downstream
+                // stream intact, store nothing. Partial readers
+                // already served get a truncated body — the
+                // same failure shape as an aborted fill.
+                self.overflow = true;
+                body.clear();
+                body.shrink_to_fit();
+                self.partial.state.send_replace(PartialState::Failed);
+                return Ok(());
+            }
+            body.extend_from_slice(&data);
+            body.len()
+        };
+        self.partial.state.send_replace(if eof {
+            PartialState::Complete(written)
+        } else {
+            PartialState::Partial(written)
+        });
         Ok(())
     }
 
@@ -794,13 +1695,19 @@ impl HandleMiss for FileMiss {
         if self.overflow {
             return Ok(MissFinishType::Created(0));
         }
-        let size = self.body.len();
+        let body = self.partial.body.read().unwrap().clone();
+        let size = body.len();
+        // Readers waiting on the fill finish even if the last
+        // write_body did not carry eof.
+        self.partial.state.send_replace(PartialState::Complete(size));
         let entry = FileEntry {
             primary: self.primary.clone(),
             user_tag: self.user_tag.clone(),
+            variance: self.variance.clone(),
+            tags: self.tags.clone(),
             internal: self.internal.clone(),
             header: self.header.clone(),
-            body: self.body.clone(),
+            body,
         };
         FileCache { dir: self.dir.clone() }
             .write_atomic(&self.combined, &encode_entry(&entry))
@@ -812,6 +1719,10 @@ impl HandleMiss for FileMiss {
             })?;
         Ok(MissFinishType::Created(size))
     }
+
+    fn streaming_write_tag(&self) -> Option<&[u8]> {
+        Some(&self.write_tag)
+    }
 }
 
 #[async_trait]
@@ -821,11 +1732,30 @@ impl Storage for FileCache {
         key: &CacheKey,
         _trace: &SpanHandle,
     ) -> pingora::Result<Option<(CacheMeta, HitHandler)>> {
+        // Prefer an in-progress fill (partial hit) over the
+        // stored file, mirroring MemCache.
+        {
+            let map = partial_writes().read().unwrap();
+            if let Some(entry) = map
+                .get(&key.combined())
+                .and_then(|writers| writers.values().next())
+            {
+                if let Ok(host_id) = key.user_tag.parse::<i64>() {
+                    note_partial_hit(host_id);
+                }
+                return hit_from_partial(entry);
+            }
+        }
         let Some(entry) = self.read_entry(&key.combined()) else {
             return Ok(None);
         };
+        let want_variance = key
+            .get_variance_key()
+            .map(|v| hex_encode(v))
+            .unwrap_or_default();
         if entry.primary != key.primary_key_str().unwrap_or_default()
             || entry.user_tag != key.user_tag
+            || entry.variance != want_variance
         {
             self.remove_file(&key.combined());
             return Ok(None);
@@ -846,6 +1776,26 @@ impl Storage for FileCache {
         Ok(Some((meta, Box::new(hit))))
     }
 
+    async fn lookup_streaming_write(
+        &'static self,
+        key: &CacheKey,
+        streaming_write_tag: Option<&[u8]>,
+        _trace: &SpanHandle,
+    ) -> pingora::Result<Option<(CacheMeta, HitHandler)>> {
+        let write_id = streaming_write_tag
+            .and_then(|tag| tag.try_into().ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or(0);
+        let map = partial_writes().read().unwrap();
+        match map
+            .get(&key.combined())
+            .and_then(|writers| writers.get(&write_id))
+        {
+            Some(entry) => hit_from_partial(entry),
+            None => Ok(None),
+        }
+    }
+
     async fn get_miss_handler(
         &'static self,
         key: &CacheKey,
@@ -853,14 +1803,40 @@ impl Storage for FileCache {
         _trace: &SpanHandle,
     ) -> pingora::Result<MissHandler> {
         let (internal, header) = meta.serialize()?;
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let write_id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let partial = Arc::new(PartialEntry {
+            internal: internal.clone(),
+            header: header.clone(),
+            body: Arc::new(RwLock::new(Vec::new())),
+            state: Arc::new(tokio::sync::watch::channel(PartialState::Partial(0)).0),
+        });
+        partial_writes()
+            .write()
+            .unwrap()
+            .entry(key.combined())
+            .or_default()
+            .insert(write_id, partial.clone());
+        let tags = pending_tags()
+            .lock()
+            .unwrap()
+            .remove(&key.combined())
+            .unwrap_or_default();
         Ok(Box::new(FileMiss {
             dir: self.dir.clone(),
             combined: key.combined(),
             primary: key.primary_key_str().unwrap_or_default().to_string(),
             user_tag: key.user_tag.clone(),
+            variance: key
+                .get_variance_key()
+                .map(|v| hex_encode(v))
+                .unwrap_or_default(),
+            tags,
             internal,
             header,
-            body: Vec::new(),
+            partial,
+            write_id,
+            write_tag: write_id.to_le_bytes(),
             overflow: false,
         }))
     }
@@ -876,9 +1852,20 @@ impl Storage for FileCache {
         if matches!(target, PurgeTarget::Exact(CacheEntryKey::Identified { .. })) {
             return Ok(PurgeOutcome::NotFound);
         }
+        let partial_removed = partial_writes()
+            .write()
+            .unwrap()
+            .remove(&target.key().combined())
+            .is_some();
         match std::fs::remove_file(self.path_for(&target.key().combined())) {
             Ok(()) => Ok(PurgeOutcome::Purged(None)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PurgeOutcome::NotFound),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if partial_removed {
+                    Ok(PurgeOutcome::Purged(None))
+                } else {
+                    Ok(PurgeOutcome::NotFound)
+                }
+            }
             Err(e) => pingora::Error::e_explain(
                 pingora::ErrorType::InternalError,
                 format!("http cache file purge: {e}"),
@@ -936,6 +1923,10 @@ impl Storage for FileCache {
         Ok(true)
     }
 
+    fn support_streaming_partial_write(&self) -> bool {
+        true
+    }
+
     fn as_any(&self) -> &(dyn Any + Send + Sync + 'static) {
         self
     }
@@ -959,6 +1950,10 @@ mod tests {
             Some(100),
             None,
             300,
+            None,
+            None,
+            false,
+            60,
         )
     }
 
@@ -1043,15 +2038,175 @@ mod tests {
                 Some(10),
                 None,
                 300,
+                None,
+                None,
+                false,
+                60,
             )
         };
         assert!(base(Some("Accept-Encoding"), None, false, 200).is_some());
         assert_eq!(base(Some("*"), None, false, 200), None);
-        assert_eq!(base(Some("Accept-Language"), None, false, 200), None);
+        // Real variance: a named request header is stored as a
+        // variant axis, not rejected (phase 5 part 3).
+        assert!(base(Some("Accept-Language"), None, false, 200).is_some());
+        assert!(base(Some("Accept-Encoding, X-Device"), None, false, 200).is_some());
+        // Credential axes never enter a shared cache.
+        assert_eq!(base(Some("Cookie"), None, false, 200), None);
+        assert_eq!(base(Some("Authorization"), None, false, 200), None);
         assert_eq!(base(None, Some("gzip"), false, 200), None);
         assert_eq!(base(None, None, true, 200), None);
         assert_eq!(base(None, None, false, 404), None);
         assert_eq!(base(None, None, false, 206), None);
+    }
+
+    #[test]
+    fn expires_and_negative_caching() {
+        let call = |status, cc, expires, date, negative| {
+            response_ttl(
+                "GET",
+                status,
+                "/page",
+                Some("text/html"),
+                cc,
+                None,
+                None,
+                false,
+                false,
+                Some(10),
+                None,
+                300,
+                expires,
+                date,
+                negative,
+                45,
+            )
+        };
+        // Expires 120s after Date, no max-age: stored, capped
+        // by the host TTL (300) so 120 stands.
+        assert_eq!(
+            call(
+                200,
+                None,
+                Some("Sun, 06 Nov 1994 08:51:37 GMT"),
+                Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+                false
+            ),
+            Some(Duration::from_secs(120))
+        );
+        // max-age wins over Expires.
+        assert_eq!(
+            call(
+                200,
+                Some("max-age=30"),
+                Some("Sun, 06 Nov 1994 08:51:37 GMT"),
+                Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+                false
+            ),
+            Some(Duration::from_secs(30))
+        );
+        // Past or invalid Expires without max-age: never stored,
+        // even for a static path.
+        assert_eq!(
+            call(
+                200,
+                None,
+                Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+                Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+                false
+            ),
+            None
+        );
+        assert_eq!(call(200, None, Some("0"), None, false), None);
+        // Negative: off by default, on with the separate TTL.
+        assert_eq!(call(404, None, None, None, false), None);
+        assert_eq!(
+            call(404, None, None, None, true),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            call(410, Some("max-age=9999"), None, None, true),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(call(500, None, None, None, true), None);
+        assert_eq!(call(404, Some("no-store"), None, None, true), None);
+        // HTTP-date formats agree.
+        let imf = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        assert_eq!(imf, 784_111_777);
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+            Some(imf)
+        );
+        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(imf));
+        assert_eq!(parse_http_date("tomorrow"), None);
+    }
+
+    #[test]
+    fn strip_query_and_variance() {
+        assert_eq!(
+            strip_query_params("/a.css?utm_source=x&v=2&utm_medium=y", "utm_*"),
+            "/a.css?v=2"
+        );
+        assert_eq!(
+            strip_query_params("/a.css?fbclid=1&gclid=2", "fbclid, gclid"),
+            "/a.css"
+        );
+        assert_eq!(strip_query_params("/a.css?v=2", ""), "/a.css?v=2");
+        assert_eq!(strip_query_params("/a.css", "utm_*"), "/a.css");
+        // Two Accept-Language values = two variants; the same
+        // value (trimmed) = the same variant; no Vary = none.
+        let en = variance_hash(Some("Accept-Language"), |_| Some("en".into()));
+        let fa = variance_hash(Some("Accept-Language"), |_| Some("fa".into()));
+        let en2 = variance_hash(Some("accept-language"), |_| Some(" en ".into()));
+        assert!(en.is_some() && fa.is_some());
+        assert_ne!(en, fa);
+        assert_eq!(en, en2);
+        assert_eq!(variance_hash(Some("Accept-Encoding"), |_| Some("gzip".into())), None);
+        assert_eq!(variance_hash(None, |_| None), None);
+        assert_eq!(variance_hash(Some("*"), |_| None), None);
+        assert_eq!(vary_names(Some("Cookie")), None);
+    }
+
+    #[test]
+    fn admission_min_uses() {
+        set_host_policy(9873, 0, 0, "min_uses_2");
+        let key = CacheKey::new("h9873:example.test/a.css".to_string(), "9873".to_string());
+        assert!(admission().observe(&key).is_deferred());
+        assert!(!admission().observe(&key).is_deferred());
+        assert!(!admission().observe(&key).is_deferred());
+        // Default host: always admit.
+        let other = CacheKey::new("h9874:example.test/a.css".to_string(), "9874".to_string());
+        assert!(!admission().observe(&other).is_deferred());
+        set_host_policy(9873, 0, 0, "always");
+    }
+
+    #[test]
+    fn per_host_cap_eviction() {
+        // Host 9875 capped at 2 entries; host 9876 uncapped.
+        set_host_policy(9875, 0, 2, "always");
+        let ev = Eviction::new(1024 * 1024);
+        let until = SystemTime::now() + Duration::from_secs(60);
+        let admit = |host: i64, name: &str| {
+            ev.admit(
+                CacheEntryKey::key_only(
+                    CacheKey::new(format!("h{host}:example.test/{name}"), host.to_string())
+                        .to_compact(),
+                ),
+                100,
+                until,
+            )
+        };
+        assert!(admit(9875, "a.css").is_empty());
+        assert!(admit(9876, "x.css").is_empty());
+        assert!(admit(9875, "b.css").is_empty());
+        // Third entry for the capped host evicts its own oldest,
+        // never the other host's entry.
+        let victims = admit(9875, "c.css");
+        assert_eq!(victims.len(), 1);
+        assert_eq!(ev.host_bytes(9875), 200);
+        assert_eq!(ev.host_bytes(9876), 100);
+        assert_eq!(ev.per_host_evictions(), 1);
+        assert_eq!(ev.total_items(), 3);
+        set_host_policy(9875, 0, 0, "always");
     }
 
     #[test]
@@ -1071,7 +2226,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_and_purge_without_entries() {
-        register("h4242:example.test/a.css", 4242);
+        register("h4242:example.test/a.css", 4242, None, &["t1".to_string()]);
         assert_eq!(host_entries(4242), 1);
         // Nothing was admitted to storage, so purge removes 0
         // from storage but clears the registry entry.
@@ -1266,12 +2421,43 @@ mod tests {
         let entry = FileEntry {
             primary: "h1:x/y".into(),
             user_tag: "1".into(),
+            variance: String::new(),
+            tags: vec!["alpha".into(), "beta".into()],
             internal: vec![1, 2],
             header: vec![3],
             body: b"abc".to_vec(),
         };
         let decoded = decode_entry(&encode_entry(&entry)).unwrap();
         assert_eq!(decoded.primary, "h1:x/y");
+        assert_eq!(decoded.tags, vec!["alpha".to_string(), "beta".to_string()]);
         assert_eq!(decoded.body, b"abc");
+    }
+    #[test]
+    fn glob_and_tag_parsing() {
+        assert!(glob_match("/assets/*", "/assets/app.css"));
+        assert!(glob_match("*.css", "/a/b.css"));
+        assert!(glob_match("/api/v?/items*", "/api/v2/items?page=1"));
+        assert!(!glob_match("/assets/*", "/img/app.css"));
+        assert!(!glob_match("*.css", "/a/b.js"));
+        assert!(glob_match("*", "/anything?x=1"));
+        assert_eq!(
+            parse_cache_tags(&["a, b  c", "b,d"]),
+            vec!["a", "b", "c", "d"]
+        );
+        assert!(parse_cache_tags(&[""]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn purge_pattern_and_tag_registry() {
+        register("h4243:example.test/assets/a.css", 4243, None, &["grp".into()]);
+        register("h4243:example.test/assets/b.js", 4243, None, &[]);
+        register("h4243:example.test/img/c.png", 4243, None, &["grp".into()]);
+        assert_eq!(host_entries(4243), 3);
+        // Pattern removes the two /assets/* registry entries
+        // (storage holds nothing, so 0 actually removed).
+        assert_eq!(purge_pattern(Some(4243), "/assets/*").await, 0);
+        assert_eq!(host_entries(4243), 1);
+        assert_eq!(purge_tag(Some(4243), "grp").await, 0);
+        assert_eq!(host_entries(4243), 0);
     }
 }

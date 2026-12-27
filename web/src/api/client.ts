@@ -602,6 +602,16 @@ export const api = {
 			method: "POST",
 			body: JSON.stringify({ host_id: hostId, url }),
 		}),
+	cachePurgePattern: (hostId: number | null, pattern: string) =>
+		request<CachePurgeResult>("/cache/purge-pattern", {
+			method: "POST",
+			body: JSON.stringify({ host_id: hostId, pattern }),
+		}),
+	cachePurgeTag: (hostId: number | null, tag: string) =>
+		request<CachePurgeResult>("/cache/purge-tag", {
+			method: "POST",
+			body: JSON.stringify({ host_id: hostId, tag }),
+		}),
 	getPanelDomain: () => request<import("./types").PanelDomain>("/panel-domain"),
 	setPanelDomain: (domain: string) =>
 		request<import("./types").PanelDomain>("/panel-domain", {
@@ -1065,7 +1075,22 @@ export interface CacheHostStats {
 	domains: string[];
 	enabled: boolean;
 	ttl_secs: number;
+	negative_enabled: boolean;
+	negative_ttl_secs: number;
+	max_mb: number;
+	max_entries: number;
+	admission: string;
+	strip_query_params: string;
+	background_revalidate: boolean;
+	swr_secs: number;
 	entries: number;
+	bytes: number;
+	negative_hits: number;
+	variance_hits: number;
+	admission_deferred: number;
+	background_revalidations: number;
+	head_hits: number;
+	partial_hits: number;
 	hits: number;
 	misses: number;
 	stores: number;
@@ -1090,7 +1115,16 @@ export interface CacheStats {
 	bypasses: number;
 	range_hits: number;
 	predictor_bypasses: number;
+	negative_hits: number;
+	variance_hits: number;
+	admission_deferred: number;
+	background_revalidations: number;
+	head_hits: number;
+	partial_hits: number;
 	evictions: number;
+	per_host_evictions: number;
+	eviction_shards: number;
+	admission: string;
 	hit_ratio: number;
 	backend: string;
 	storage: string;

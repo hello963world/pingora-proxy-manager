@@ -466,6 +466,12 @@ pub struct Ctx {
     /// in request_cache_filter and filled by Pingora.
     http_cache_enabled: bool,
     http_cache_ttl_secs: u32,
+    /// Phase 5 part 3 cache depth captured at routing: negative
+    /// caching + TTL, background revalidation + SWR window.
+    http_cache_negative_enabled: bool,
+    http_cache_negative_ttl_secs: u32,
+    http_cache_background_revalidate: bool,
+    http_cache_swr_secs: u32,
     /// Phase 3 upstream protocol/pool tuning captured at routing.
     upstream_tuning: UpstreamTuning,
     /// Phase 4 upstream mTLS captured at routing: present this
@@ -2060,6 +2066,10 @@ impl ProxyHttp for ManagerProxy {
             cache_headers_enabled: true,
             http_cache_enabled: false,
             http_cache_ttl_secs: 300,
+            http_cache_negative_enabled: false,
+            http_cache_negative_ttl_secs: 60,
+            http_cache_background_revalidate: false,
+            http_cache_swr_secs: 60,
             upstream_tuning: UpstreamTuning::default(),
             upstream_mtls_enabled: false,
             upstream_client_cert_id: None,
@@ -2607,6 +2617,20 @@ impl ProxyHttp for ManagerProxy {
         ctx.cache_headers_enabled = entry.cache_headers_enabled;
         ctx.http_cache_enabled = entry.http_cache_enabled;
         ctx.http_cache_ttl_secs = entry.http_cache_ttl_secs.clamp(1, 86400);
+        ctx.http_cache_negative_enabled = entry.http_cache_negative_enabled;
+        ctx.http_cache_negative_ttl_secs = entry.http_cache_negative_ttl_secs.clamp(1, 86400);
+        ctx.http_cache_background_revalidate = entry.http_cache_background_revalidate;
+        ctx.http_cache_swr_secs = entry.http_cache_swr_secs.clamp(1, 86400);
+        if entry.http_cache_enabled {
+            // Per-host caps + admission read the policy map by
+            // user_tag (host id) inside the cache backend.
+            httpcache::set_host_policy(
+                entry.id,
+                entry.http_cache_max_mb,
+                entry.http_cache_max_entries,
+                &entry.http_cache_admission,
+            );
+        }
         ctx.upstream_tuning = UpstreamTuning::from(&entry);
         ctx.upstream_mtls_enabled = entry.upstream_mtls_enabled;
         ctx.upstream_client_cert_id = entry.upstream_client_cert_id;
@@ -2678,7 +2702,10 @@ impl ProxyHttp for ManagerProxy {
                 ctx.cache_key = Some(httpcache::make_key(
                     entry.id,
                     &host,
-                    &path_and_query(session),
+                    &httpcache::strip_query_params(
+                        &path_and_query(session),
+                        &entry.http_cache_strip_query_params,
+                    ),
                 ));
                 ctx.cache_host_id = entry.id;
             } else {
@@ -2758,7 +2785,7 @@ impl ProxyHttp for ManagerProxy {
     async fn cache_hit_filter(
         &self,
         _session: &mut Session,
-        _meta: &pingora_cache::CacheMeta,
+        meta: &pingora_cache::CacheMeta,
         _hit_handler: &mut pingora_cache::HitHandler,
         is_fresh: bool,
         ctx: &mut Self::CTX,
@@ -2768,7 +2795,83 @@ impl ProxyHttp for ManagerProxy {
         if ctx.request_has_range {
             httpcache::note_range_hit(ctx.cache_host_id);
         }
+        if ctx.request_method.eq_ignore_ascii_case("HEAD") {
+            // HEAD shares the GET entry's key: a hit serves
+            // the stored headers with no body; a HEAD miss
+            // never stores (response_ttl rejects non-GET), so
+            // it cannot poison the entry.
+            httpcache::note_head_hit(ctx.cache_host_id);
+        }
+        if httpcache::is_negative_status(meta.response_header().status.as_u16()) {
+            httpcache::note_negative_hit(ctx.cache_host_id);
+        }
+        if meta.variance().is_some() {
+            httpcache::note_variance_hit(ctx.cache_host_id);
+        }
+        if !is_fresh && ctx.http_cache_background_revalidate {
+            httpcache::note_background_revalidation(ctx.cache_host_id);
+        }
         Ok(None)
+    }
+
+    /// Real Vary variance (phase 5 part 3): the stored meta's
+    /// `Vary` names the request headers that select the
+    /// variant; Pingora calls this at lookup (primary slot) and
+    /// again at store time, and httpcache::variance_hash makes
+    /// both sides agree. Accept-Encoding is not an axis (bodies
+    /// are stored identity).
+    fn cache_vary_filter(
+        &self,
+        meta: &pingora_cache::CacheMeta,
+        _ctx: &mut Self::CTX,
+        req: &RequestHeader,
+    ) -> Option<pingora_cache::key::HashBinary> {
+        let vary = meta
+            .headers()
+            .get_all("vary")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(", ");
+        httpcache::variance_hash(Some(&vary), |name| {
+            let values: Vec<&str> = req
+                .headers
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            if values.is_empty() {
+                None
+            } else {
+                Some(values.join(", "))
+            }
+        })
+    }
+
+    /// Background revalidation (phase 5 part 3): only hosts
+    /// with the opt-in toggle serve stale while Pingora
+    /// refreshes the entry in a background subrequest
+    /// (ServerSession::Subrequest, spawned by pingora-proxy's
+    /// proxy_cache). Every other host keeps Pingora's default:
+    /// stale only on an upstream error inside the stale-if-error
+    /// window.
+    fn should_serve_stale(
+        &self,
+        _session: &mut Session,
+        ctx: &mut Self::CTX,
+        error: Option<&Error>,
+    ) -> bool {
+        if ctx.http_cache_background_revalidate && error.is_none() {
+            return true;
+        }
+        error.is_some_and(|e| e.esource() == &pingora::ErrorSource::Upstream)
+    }
+
+    fn allow_spawning_subrequest(&self, _session: &Session, ctx: &Self::CTX) -> bool
+    where
+        Self::CTX: Send + Sync,
+    {
+        ctx.http_cache_background_revalidate
     }
 
     /// Store decision on the raw upstream header (Pingora calls
@@ -2778,7 +2881,7 @@ impl ProxyHttp for ManagerProxy {
     /// Pingora's CacheMeta.
     fn response_cache_filter(
         &self,
-        _session: &Session,
+        session: &Session,
         resp: &ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<pingora_cache::RespCacheable> {
@@ -2790,13 +2893,27 @@ impl ProxyHttp for ManagerProxy {
                 .map(|v| v.to_string())
         }
         let cache_control = header(resp, "cache-control");
+        // All Vary lines joined: variance must see every axis.
+        let vary_joined = {
+            let values: Vec<&str> = resp
+                .headers
+                .get_all("vary")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            if values.is_empty() {
+                None
+            } else {
+                Some(values.join(", "))
+            }
+        };
         let ttl = httpcache::response_ttl(
             &ctx.request_method,
             resp.status.as_u16(),
             &ctx.request_path,
             header(resp, "content-type").as_deref(),
             cache_control.as_deref(),
-            header(resp, "vary").as_deref(),
+            vary_joined.as_deref(),
             header(resp, "content-encoding").as_deref(),
             resp.headers.contains_key("set-cookie"),
             resp.headers.contains_key("www-authenticate"),
@@ -2804,10 +2921,21 @@ impl ProxyHttp for ManagerProxy {
                 .and_then(|v| v.trim().parse::<u64>().ok()),
             header(resp, "age").and_then(|v| v.trim().parse::<u64>().ok()),
             ctx.http_cache_ttl_secs,
+            header(resp, "expires").as_deref(),
+            header(resp, "date").as_deref(),
+            ctx.http_cache_negative_enabled,
+            ctx.http_cache_negative_ttl_secs,
         );
         match ttl {
             Some(ttl) => {
-                let (swr, sie) = httpcache::stale_windows(cache_control.as_deref());
+                let (mut swr, sie) = httpcache::stale_windows(cache_control.as_deref());
+                if ctx.http_cache_background_revalidate {
+                    // The opt-in raises the SWR window so stale
+                    // answers are served while the background
+                    // subrequest refreshes the entry; a larger
+                    // upstream window still wins.
+                    swr = swr.max(ctx.http_cache_swr_secs);
+                }
                 // Never replay hop-by-hop / per-response headers
                 // from cache; keep the storable set only.
                 let mut stored = ResponseHeader::build(resp.status, None)?;
@@ -2834,7 +2962,32 @@ impl ProxyHttp for ManagerProxy {
                     }
                 }
                 if let Some(key) = &ctx.cache_key {
-                    httpcache::register(key, ctx.cache_host_id);
+                    // Register the exact variant so purge removes
+                    // every variant of the URL.
+                    let variance =
+                        httpcache::variance_hash(vary_joined.as_deref(), |name| {
+                            let values: Vec<&str> = session
+                                .req_header()
+                                .headers
+                                .get_all(name)
+                                .iter()
+                                .filter_map(|v| v.to_str().ok())
+                                .collect();
+                            if values.is_empty() {
+                                None
+                            } else {
+                                Some(values.join(", "))
+                            }
+                        });
+                    // Cache tags for tag purge (not replayed:
+                    // they are not in the stored header set).
+                    let tag_values: Vec<&str> = ["cache-tag", "surrogate-key"]
+                        .iter()
+                        .flat_map(|name| resp.headers.get_all(*name).iter())
+                        .filter_map(|v| v.to_str().ok())
+                        .collect();
+                    let tags = httpcache::parse_cache_tags(&tag_values);
+                    httpcache::register(key, ctx.cache_host_id, variance, &tags);
                 }
                 httpcache::note_store(ctx.cache_host_id);
                 let now = std::time::SystemTime::now();
@@ -3921,6 +4074,14 @@ mod tests {
             cache_headers_enabled: true,
             http_cache_enabled: false,
             http_cache_ttl_secs: 300,
+            http_cache_negative_enabled: false,
+            http_cache_negative_ttl_secs: 60,
+            http_cache_max_mb: 0,
+            http_cache_max_entries: 0,
+            http_cache_admission: "always".into(),
+            http_cache_strip_query_params: String::new(),
+            http_cache_background_revalidate: false,
+            http_cache_swr_secs: 60,
             upstream_http2: false,
             upstream_grpc: false,
             upstream_connect_timeout_secs: 0,

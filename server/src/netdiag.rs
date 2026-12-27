@@ -607,7 +607,7 @@ pub async fn curl(
         let mut builder = reqwest::Client::builder()
             .timeout(CURL_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("PingoraProxyManager-assistant/0.1.8");
+            .user_agent("PingoraProxyManager-assistant/0.1.9");
         if host.parse::<IpAddr>().is_err() {
             builder = builder.resolve(&host, SocketAddr::new(ips[0], port));
         }

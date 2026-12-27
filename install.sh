@@ -14,7 +14,7 @@
 # the official repository before anything is built from it), builds
 # the web panel with `npm ci` (lockfile-exact), generates a random
 # one-time setup token on a fresh install, builds the image
-# pingora-proxy-manager:0.1.8 from this checkout, starts it via
+# pingora-proxy-manager:0.1.9 from this checkout, starts it via
 # docker-compose.yml (which references that exact tag with
 # pull_policy: never and has no build: section), and waits for the
 # panel to answer. Re-running after `git pull` is the upgrade path:
@@ -109,8 +109,8 @@ else
 fi
 
 # --- build and start -------------------------------------------------------
-say "Building image pingora-proxy-manager:0.1.8 from source"
-run docker build -t pingora-proxy-manager:0.1.8 .
+say "Building image pingora-proxy-manager:0.1.9 from source"
+run docker build -t pingora-proxy-manager:0.1.9 .
 # Fresh install: gate first-admin setup behind a random one-time
 # token so whoever reaches the panel first cannot claim it. An
 # operator-provided PPM_SETUP_TOKEN wins; on upgrade (volume already

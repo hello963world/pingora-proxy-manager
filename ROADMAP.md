@@ -10,7 +10,7 @@ repo already builds against it, so no upgrade was needed).
 |---|---|
 | HTTP/1.1 + HTTP/2 proxy, TLS termination (BoringSSL), per-SNI certs | Done (data plane, dynamic cert store) |
 | Load balancing (round-robin/weighted/least-conn/IP-hash/ketama, health checks) | Done (own pool on Pingora peers; ketama in 0.1.6, LB correctness in 0.1.8) |
-| Native HTTP cache (`pingora-cache`: HttpCache, MemCache, simple_lru eviction, CacheLock, stale windows, revalidation) | **Done in 0.1.3** (per-host opt-in + Cache page) |
+| Native HTTP cache (`pingora-cache`: HttpCache, MemCache, sharded lru eviction (0.1.9), CacheLock, stale windows, revalidation) | **Done in 0.1.3** (per-host opt-in + Cache page) |
 | Cache predictor (`predictor::Predictor`) | **Done in 0.1.4** (bypass counted global + per-host) |
 | File-backed cache storage (custom `Storage` impl; upstream MemCache is in-memory) | **Done in 0.1.4** (`PPM_HTTP_CACHE_DIR`, restart persistence) |
 | Range serving from cache (native range filter) | **Done in 0.1.4** (Range eligible, If-Range bypasses, 206 from cache) |
@@ -21,7 +21,9 @@ repo already builds against it, so no upgrade was needed).
 | Rate limiting primitives | Own implementation done |
 | Ketama consistent hashing (`pingora-ketama`) | **Done in 0.1.6** (`lb_algorithm: "ketama"`, client-IP key, per-host cached ring) |
 | mTLS upstream / client-cert verification | **Done in 0.1.6** (per-host upstream client cert via `HttpPeer::client_cert_key`; per-SNI downstream verify in the certificate callback + fail-closed request gate) |
-| Subrequests / background revalidation spawning | Not used — deliberate: the predictor (0.1.4) covers the uncacheable-key case and stale windows are served by Pingora's CacheMeta; no background revalidation spawning |
+| Subrequests / background revalidation spawning | **Done in 0.1.9** (phase 5 part 3: opt-in per host, stale served while a background subrequest refreshes) |
+| Cache variance / admission policy | **Done in 0.1.9** (real Vary variants, query-param strip key, `set_admission_policy` min-uses, negative caching, Expires, per-host caps) |
+| Cache purge pattern/tag, HEAD from GET entry, partial hit, header-serde meta | **Done in 0.1.9** (glob path purge + `Cache-Tag`/`Surrogate-Key` tag purge persisted in file entries; HEAD shares the GET key and never stores; streaming partial write on MemCache and FileCache; `CacheMeta` header section is pingora-header-serde) |
 | ConnectionFilter before TLS (`connection_filter` feature) | **Done in 0.1.7** (phase 5 part 1: banned / access-list-denied IPs dropped pre-handshake, TCP caps) |
 | Downstream timeouts + `HttpServerOptions` (keepalive limit, h2 idle) | **Done in 0.1.7** (phase 5 part 1; keepalive/h2-idle are boot-time, restart-applied) |
 
@@ -87,9 +89,15 @@ with the toggle on, handshake failure without; downstream verify
 host: no cert and rogue-CA cert rejected, CA-signed cert 200,
 other host unaffected).
 
-### Phase 5 — gap-analysis follow-ups (in progress)
-From the 2026-12-27 gap analysis of PPM 0.1.6 vs Pingora 0.9.1,
-in priority order:
+### Phase 5 — every gap-analysis item (in progress)
+Owner order 2026-12-27: implement everything, as well as
+possible. Phase 5 therefore covers **all** items of the
+2026-12-27 gap analysis of PPM 0.1.6 vs Pingora 0.9.1 — the
+seven sections below plus the supplementary sections 8–14 —
+each its own version/release, defaults unchanged, new
+behaviour opt-in. Anything Pingora 0.9.1 cannot do is
+reported with source evidence and the closest complete
+alternative is implemented instead.
 1. **Connection hardening — Done in 0.1.7.** Pre-TLS
    `ConnectionFilter` (feature `connection_filter`): IPs under an
    active DDoS ban are dropped after TCP accept, before the TLS
@@ -129,9 +137,26 @@ in priority order:
    Per-member drain (no new requests, not a fallback,
    all-drained = 503). Opt-in cookie sticky (`PPM_STICKY`,
    FNV-1a member hash, default off).
-3. Cache depth 2 — real variance/CacheKey, negative caching,
-   per-host cap, admission policy, sharded eviction, background
-   revalidation via subrequest.
+3. **Cache depth 2 — Done in 0.1.9.** Real `Vary` variance
+   (per-header variants under one primary key, purge removes
+   all variants; `*`/Cookie/Authorization never store),
+   cache-key query-parameter stripping (prefix wildcards),
+   negative caching (404/410/405/414/501, opt-in, separate
+   TTL), `Expires` freshness without max-age, per-host
+   byte/entry caps enforced in the eviction manager by
+   user_tag, configurable admission (`always`/`min_uses_2`/
+   `min_uses_3` via `set_admission_policy`), sharded
+   `lru::Manager<16>` eviction replacing `simple_lru`
+   (file storage records variance, v1 files still decode),
+   background revalidation via subrequest (opt-in SWR window;
+   default behaviour unchanged). Plus the remaining cache
+   items from the gap analysis: purge by path glob pattern
+   and by cache tag (`Cache-Tag` / `Surrogate-Key`, persisted
+   in file entries, registry rebuilt on restart), HEAD served
+   from the GET entry (a HEAD miss never stores), partial
+   hits on both storages (FileCache mirrors MemCache's
+   streaming-partial-write contract), and header-serde meta
+   encoding (`CacheMeta::serialize` header section).
 4. Operations — ServerConf from panel/env, explicit graceful
    shutdown, internal backup/restore, zero-downtime upgrade
    evaluation in Docker.
@@ -143,3 +168,24 @@ in priority order:
 7. Manipulation & auth — custom headers, rewrite/strip-prefix,
    per-path redirects, CORS, forward-auth, geo-blocking,
    custom WAF rules.
+8. Peer & protocol depth — full `PeerOptions` surface in the
+   panel (every option Pingora 0.9.1 exposes), downstream
+   h2c and real per-host downstream HTTP/2 control (the
+   per-host h2 field must drive the data plane, not only the
+   form), WebSocket ping/pong handling.
+9. Discovery & balancing depth — service discovery for
+   upstreams, Random and FNVHash load balancing with a
+   configurable key, circuit breaker.
+10. Limits & telemetry — `pingora-limits` integration,
+    foundations telemetry, Sentry reporting.
+11. TLS & listener depth — SNI override, independent CA per
+    host, listener `reuseport`, HSTS / security headers,
+    TLS passthrough with SNI routing.
+12. DNS & egress — DNS resolver with Happy Eyeballs,
+    request mirroring.
+13. HTTP/3 — only with a mature library compatible with the
+    Pingora 0.9.1 stack; otherwise precise source evidence
+    of why not, and the closest complete alternative.
+14. Remainder sweep — every other missing/partial row of the
+    2026-12-27 gap analysis not covered above, closed out
+    item by item with evidence.

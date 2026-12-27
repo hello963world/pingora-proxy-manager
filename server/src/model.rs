@@ -248,6 +248,40 @@ pub struct ProxyHost {
     /// static assets without explicit upstream headers.
     #[serde(default = "default_http_cache_ttl")]
     pub http_cache_ttl_secs: u32,
+    /// Negative caching (phase 5 part 3): store RFC 9111
+    /// negative answers (404/410/405/414/501) for the separate
+    /// negative TTL. Default off.
+    #[serde(default)]
+    pub http_cache_negative_enabled: bool,
+    #[serde(default = "default_http_cache_negative_ttl")]
+    pub http_cache_negative_ttl_secs: u32,
+    /// Per-host cache caps (phase 5 part 3); 0 = unlimited
+    /// (only the global cap applies), the pre-0.1.9 behaviour.
+    #[serde(default)]
+    pub http_cache_max_mb: u32,
+    #[serde(default)]
+    pub http_cache_max_entries: u32,
+    /// Admission policy (phase 5 part 3): "always" (default,
+    /// pre-0.1.9), "min_uses_2" or "min_uses_3" — a key must be
+    /// seen that many times before it may fill the cache.
+    #[serde(default = "default_http_cache_admission")]
+    pub http_cache_admission: String,
+    /// Query parameters removed from the cache key only
+    /// (comma-separated names; a trailing `*` is a prefix
+    /// wildcard, e.g. `utm_*`). Empty = key keeps the full
+    /// query, the pre-0.1.9 behaviour. The upstream request is
+    /// never rewritten.
+    #[serde(default)]
+    pub http_cache_strip_query_params: String,
+    /// Background revalidation (phase 5 part 3): serve stale
+    /// inside the SWR window while Pingora refreshes the entry
+    /// in a background subrequest. Default off; when on, the
+    /// stored stale-while-revalidate window is at least
+    /// `http_cache_swr_secs`.
+    #[serde(default)]
+    pub http_cache_background_revalidate: bool,
+    #[serde(default = "default_http_cache_swr")]
+    pub http_cache_swr_secs: u32,
     /// Upstream HTTP/2 (phase 3): speak h2 to the origin — ALPN
     /// `h2` on TLS upstreams, h2c prior-knowledge on plaintext.
     /// Default off; hosts stored before the field load unchanged
@@ -386,6 +420,18 @@ fn default_true() -> bool {
 
 fn default_http_cache_ttl() -> u32 {
     300
+}
+
+fn default_http_cache_negative_ttl() -> u32 {
+    60
+}
+
+fn default_http_cache_admission() -> String {
+    "always".to_string()
+}
+
+fn default_http_cache_swr() -> u32 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -694,6 +740,14 @@ mod tests {
             cache_headers_enabled: true,
             http_cache_enabled: false,
             http_cache_ttl_secs: 300,
+            http_cache_negative_enabled: false,
+            http_cache_negative_ttl_secs: 60,
+            http_cache_max_mb: 0,
+            http_cache_max_entries: 0,
+            http_cache_admission: "always".into(),
+            http_cache_strip_query_params: String::new(),
+            http_cache_background_revalidate: false,
+            http_cache_swr_secs: 60,
             upstream_http2: false,
             upstream_grpc: false,
             upstream_connect_timeout_secs: 0,

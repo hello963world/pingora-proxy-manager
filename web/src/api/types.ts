@@ -65,6 +65,19 @@ export interface ProxyHost {
 	http_cache_enabled?: boolean;
 	/** Cache freshness cap in seconds (default 300). */
 	http_cache_ttl_secs?: number;
+	/** Negative caching (404/410/405/414/501); absent/off = off. */
+	http_cache_negative_enabled?: boolean;
+	http_cache_negative_ttl_secs?: number;
+	/** Per-host cache caps; 0/absent = unlimited. */
+	http_cache_max_mb?: number;
+	http_cache_max_entries?: number;
+	/** Admission: always | min_uses_2 | min_uses_3. */
+	http_cache_admission?: string;
+	/** Query params stripped from the cache key (comma list, * wildcard). */
+	http_cache_strip_query_params?: string;
+	/** Background revalidation (stale-while-revalidate subrequest). */
+	http_cache_background_revalidate?: boolean;
+	http_cache_swr_secs?: number;
 	/** Upstream HTTP/2 (ALPN h2 / h2c); absent/off = HTTP/1.1. */
 	upstream_http2?: boolean;
 	/** gRPC upstream (implies HTTP/2, trailers preserved). */

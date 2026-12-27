@@ -151,7 +151,7 @@ fn json_u64(value: &serde_json::Value, key: &str) -> u64 {
 }
 
 /// Cache counter families: (metric name, help, stats JSON key).
-const CACHE_COUNTERS: [(&str, &str, &str); 7] = [
+const CACHE_COUNTERS: [(&str, &str, &str); 13] = [
     ("ppm_cache_hits_total", "HTTP cache hits.", "hits"),
     ("ppm_cache_misses_total", "HTTP cache misses.", "misses"),
     ("ppm_cache_stores_total", "Responses stored in the HTTP cache.", "stores"),
@@ -163,6 +163,12 @@ const CACHE_COUNTERS: [(&str, &str, &str); 7] = [
         "predictor_bypasses",
     ),
     ("ppm_cache_evictions_total", "Entries evicted from the HTTP cache.", "evictions"),
+    ("ppm_cache_negative_hits_total", "Negative (404/410/...) answers served from the HTTP cache.", "negative_hits"),
+    ("ppm_cache_variance_hits_total", "Vary-variant answers served from the HTTP cache.", "variance_hits"),
+    ("ppm_cache_admission_deferred_total", "Cache fills deferred by the admission policy.", "admission_deferred"),
+    ("ppm_cache_background_revalidations_total", "Stale answers served while revalidating in the background.", "background_revalidations"),
+    ("ppm_cache_head_hits_total", "HEAD answers served from the GET cache entry.", "head_hits"),
+    ("ppm_cache_partial_hits_total", "Answers served from a cache fill still in progress.", "partial_hits"),
 ];
 
 /// Render the full exposition. `cache` is httpcache::stats().
@@ -298,6 +304,13 @@ pub fn summary(input: &MetricsInput, cache: &serde_json::Value) -> serde_json::V
             "range_hits": json_u64(cache, "range_hits"),
             "predictor_bypasses": json_u64(cache, "predictor_bypasses"),
             "evictions": json_u64(cache, "evictions"),
+            "negative_hits": json_u64(cache, "negative_hits"),
+            "variance_hits": json_u64(cache, "variance_hits"),
+            "admission_deferred": json_u64(cache, "admission_deferred"),
+            "background_revalidations": json_u64(cache, "background_revalidations"),
+            "head_hits": json_u64(cache, "head_hits"),
+            "partial_hits": json_u64(cache, "partial_hits"),
+            "per_host_evictions": json_u64(cache, "per_host_evictions"),
             "entries": json_u64(cache, "entries"),
             "bytes": json_u64(cache, "bytes"),
         },
@@ -311,7 +324,7 @@ mod tests {
 
     fn input() -> MetricsInput {
         MetricsInput {
-            version: "0.1.8",
+            version: "0.1.9",
             host_cache: vec![(
                 "app.example.com".to_string(),
                 serde_json::json!({"hits": 7, "misses": 3, "stores": 3, "bypasses": 1,
@@ -349,7 +362,7 @@ mod tests {
             "ppm_cache_entries 9\n",
             "ppm_proxy_hosts 2\n",
             "ppm_proxy_hosts_enabled 1\n",
-            "ppm_build_info{version=\"0.1.8\"} 1\n",
+            "ppm_build_info{version=\"0.1.9\"} 1\n",
             "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"2xx\"} 1\n",
             "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"4xx\"} 1\n",
             "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"5xx\"} 1\n",
@@ -386,7 +399,7 @@ mod tests {
     #[test]
     fn summary_shape() {
         let s = summary(&input(), &cache());
-        assert_eq!(s["version"], "0.1.8");
+        assert_eq!(s["version"], "0.1.9");
         assert_eq!(s["proxy_hosts"], 2);
         assert_eq!(s["cache"]["hits"], 10);
         assert_eq!(s["cache"]["evictions"], 5);

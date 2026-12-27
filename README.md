@@ -167,7 +167,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(Prebuilt tarballs are the 0.1.8 release.)
+(Prebuilt tarballs are the 0.1.9 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -176,7 +176,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.1.8 .
+docker build -t pingora-proxy-manager:0.1.9 .
 docker compose up -d
 ```
 
@@ -199,12 +199,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.1.8 .
+docker build -t pingora-proxy-manager:0.1.9 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.1.8
+  pingora-proxy-manager:0.1.9
 ```
 
 ## CLI and MCP
@@ -272,14 +272,15 @@ responses. An upstream `Cache-Control` is never overridden.
 
 `http_cache_enabled` (default **off**, opt-in) enables Pingora's
 **native HTTP cache** (`pingora-cache` 0.9: the `HttpCache` state
-machine, the official `simple_lru` eviction manager, `CacheLock`
+machine, the official sharded `lru::Manager<16>` eviction manager, `CacheLock`
 stampede protection and the cacheability `Predictor` — no
 hand-rolled store). Only public GET/HEAD responses are stored
 (never Authorization/Cookie/conditional/If-Range requests, never
 Set-Cookie/`private`/`no-store`/`no-cache` responses or
-non-Accept-Encoding `Vary`). Freshness is upstream
+`Vary: *`). Freshness is upstream
 `s-maxage`/`max-age` capped by `http_cache_ttl_secs` (default
-300); static assets without explicit headers use that TTL.
+300), then `Expires` against `Date`; static assets without
+explicit headers use that TTL.
 `stale-while-revalidate`/`stale-if-error` are honored by Pingora's
 `CacheMeta`. Bodies are stored identity and compressed per hit.
 Responses carry `X-PPM-Cache: HIT|MISS|BYPASS|STALE` (and `Age`
@@ -445,6 +446,53 @@ is re-issued. Defaults preserve pre-0.1.8 behaviour except that
 a 5xx-answering or read-timing-out member is no longer declared
 healthy.
 
+Phase 5 part 3 (0.1.9) deepens the cache again, every item
+opt-in per host with pre-0.1.9 defaults. **Real `Vary`
+variance**: each named request header selects its own variant
+under one primary key (`VarianceBuilder`; Accept-Encoding is
+not an axis because bodies are stored identity, and
+`Vary: *`/Cookie/Authorization never store), and a URL purge
+removes all variants. **Cache-key query stripping**
+(`http_cache_strip_query_params`, comma list with trailing-`*`
+prefix wildcards such as `utm_*`; the upstream request is
+untouched; the CacheKey `user_tag` remains the host id).
+**Negative caching** (`http_cache_negative_enabled`, separate
+`http_cache_negative_ttl_secs`): 404/410/405/414/501 per
+RFC 9111. **`Expires`** is honored when no max-age is present
+(invalid/past means stale, never stored). **Per-host caps**
+(`http_cache_max_mb` / `http_cache_max_entries`, 0 =
+unlimited): a host over its cap evicts its own oldest entries
+inside the eviction manager, never another host's.
+**Admission policy** (`http_cache_admission`: `always` /
+`min_uses_2` / `min_uses_3`, via
+`HttpCache::set_admission_policy`). **Sharded eviction**: the
+official `lru::Manager<16>` replaces `simple_lru`'s global
+lock, with file storage and purge/stats unchanged (file
+entries now record their variance; pre-0.1.9 files still
+decode). **Background revalidation**
+(`http_cache_background_revalidate`, `http_cache_swr_secs`):
+stale answers inside the SWR window are served immediately
+while Pingora refreshes the entry in a background subrequest
+(`ServerSession::Subrequest`); hosts without the toggle keep
+the previous behaviour exactly. New counters
+(negative/variance hits, admission deferred, background
+revalidations, per-host evictions) appear in
+`GET /api/cache/stats`, the Cache page and Prometheus.
+**Purge by pattern and tag**: `POST /api/cache/purge-pattern`
+(glob over the path, `*`/`?`) and `POST /api/cache/purge-tag`
+(entries the origin marked with `Cache-Tag` / `Surrogate-Key`;
+tags persist in file entries and survive restart), both
+host-scopable and exposed on the Cache page. **HEAD** is
+served from the GET entry (same key; a HEAD miss never
+stores, so it cannot poison the entry). **Partial hits**:
+readers start on a body still being filled, on MemCache
+(native) and on the file storage (same
+streaming-partial-write contract). Cache meta headers are
+encoded with **pingora-header-serde** through
+`CacheMeta::serialize`. HEAD/partial hits are counted in
+stats and Prometheus (`ppm_cache_head_hits_total`,
+`ppm_cache_partial_hits_total`).
+
 The AI assistant chat (0.1.5) keeps confirmation cards inline in
 the conversation timeline (similar proposals grouped into one
 card with one decision, continuation replies below the card),
@@ -561,7 +609,7 @@ Design contract that lives in this repository: [ACME.md](ACME.md)
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 313 tests
+cd server && source build-env.sh && cargo test   # 319 tests
 cd web && npm ci && npm run build                # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios

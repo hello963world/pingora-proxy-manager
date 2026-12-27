@@ -542,6 +542,14 @@ pub async fn http_cache_stats_h(
                 "domains": h["domain_names"].clone(),
                 "enabled": h["http_cache_enabled"].as_bool().unwrap_or(false),
                 "ttl_secs": h["http_cache_ttl_secs"].as_u64().unwrap_or(300),
+                "negative_enabled": h["http_cache_negative_enabled"].as_bool().unwrap_or(false),
+                "negative_ttl_secs": h["http_cache_negative_ttl_secs"].as_u64().unwrap_or(60),
+                "max_mb": h["http_cache_max_mb"].as_u64().unwrap_or(0),
+                "max_entries": h["http_cache_max_entries"].as_u64().unwrap_or(0),
+                "admission": h["http_cache_admission"].as_str().unwrap_or("always"),
+                "strip_query_params": h["http_cache_strip_query_params"].as_str().unwrap_or(""),
+                "background_revalidate": h["http_cache_background_revalidate"].as_bool().unwrap_or(false),
+                "swr_secs": h["http_cache_swr_secs"].as_u64().unwrap_or(60),
             });
             // Per-host counters: hits/misses/stores/bypasses/
             // range_hits/predictor_bypasses/hit_ratio/entries.
@@ -634,11 +642,59 @@ pub async fn http_cache_purge_url_h(
     if !domains.iter().any(|d| d == &domain) {
         return Err(bad("url host is not one of this proxy host's domains"));
     }
-    let key = crate::httpcache::make_key(host_id, &domain, &path);
+    // The stored key had the host's strip-list applied.
+    let strip = host["http_cache_strip_query_params"]
+        .as_str()
+        .unwrap_or("");
+    let key = crate::httpcache::make_key(
+        host_id,
+        &domain,
+        &crate::httpcache::strip_query_params(&path, strip),
+    );
     let purged = crate::httpcache::purge(None, Some(&key)).await;
     st.store
         .audit(auth.id, "http_cache_purge_url", "proxy_host", host_id);
     Ok(Json(json!({ "purged": purged, "host_id": host_id })))
+}
+
+/// Purge by path glob pattern (`/assets/*`, `*.css`),
+/// optionally one host's entries only. Admin-only.
+pub async fn http_cache_purge_pattern_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    let pattern = body["pattern"]
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && p.len() <= 512)
+        .ok_or_else(|| bad("pattern required (max 512 chars)"))?;
+    let host_id = body["host_id"].as_i64();
+    let purged = crate::httpcache::purge_pattern(host_id, pattern).await;
+    st.store
+        .audit(auth.id, "http_cache_purge_pattern", "cache", host_id.unwrap_or(0));
+    Ok(Json(json!({ "purged": purged, "pattern": pattern })))
+}
+
+/// Purge by cache tag (origin `Cache-Tag` / `Surrogate-Key`),
+/// optionally one host's entries only. Admin-only.
+pub async fn http_cache_purge_tag_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    let tag = body["tag"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.len() <= 128)
+        .ok_or_else(|| bad("tag required (max 128 chars)"))?;
+    let host_id = body["host_id"].as_i64();
+    let purged = crate::httpcache::purge_tag(host_id, tag).await;
+    st.store
+        .audit(auth.id, "http_cache_purge_tag", "cache", host_id.unwrap_or(0));
+    Ok(Json(json!({ "purged": purged, "tag": tag })))
 }
 
 #[cfg(test)]

@@ -159,11 +159,15 @@ export function CachePage() {
 	const [purgeUrl, setPurgeUrl] = useState("");
 	const [purgeUrlError, setPurgeUrlError] = useState("");
 	const [purgingUrl, setPurgingUrl] = useState(false);
+	const [purgePattern, setPurgePattern] = useState("");
+	const [purgeTag, setPurgeTag] = useState("");
+	const [purgingPattern, setPurgingPattern] = useState(false);
+	const [purgingTag, setPurgingTag] = useState(false);
 
 	/* The 5s poll must not fight an in-flight save/purge: a stats
 	   answer from before the mutation would flip switches back. */
 	const busyRef = useRef(false);
-	busyRef.current = purgingAll || purgingUrl || purgingHostId !== null || savingHostId !== null;
+	busyRef.current = purgingAll || purgingUrl || purgingPattern || purgingTag || purgingHostId !== null || savingHostId !== null;
 
 	const loadStats = useCallback(async (opts: { silent?: boolean } = {}) => {
 		if (!opts.silent) setRefreshing(true);
@@ -305,6 +309,44 @@ export function CachePage() {
 		}
 	};
 
+	const submitPurgePattern = async () => {
+		const pattern = purgePattern.trim();
+		if (!pattern) return;
+		setPurgingPattern(true);
+		try {
+			const hostId = Number(purgeHostId);
+			const result = await api.cachePurgePattern(
+				Number.isInteger(hostId) && hostId > 0 ? hostId : null,
+				pattern,
+			);
+			purgedToast(result.purged);
+			await loadStats({ silent: true });
+		} catch (error) {
+			failToast("cachePurgeFailed", error);
+		} finally {
+			setPurgingPattern(false);
+		}
+	};
+
+	const submitPurgeTag = async () => {
+		const tag = purgeTag.trim();
+		if (!tag) return;
+		setPurgingTag(true);
+		try {
+			const hostId = Number(purgeHostId);
+			const result = await api.cachePurgeTag(
+				Number.isInteger(hostId) && hostId > 0 ? hostId : null,
+				tag,
+			);
+			purgedToast(result.purged);
+			await loadStats({ silent: true });
+		} catch (error) {
+			failToast("cachePurgeFailed", error);
+		} finally {
+			setPurgingTag(false);
+		}
+	};
+
 	/** Persist one host's cache settings by sending the whole host
 	    through the proxy-hosts resource, exactly like the Hosts form. */
 	const saveHost = async (hostId: number, patch: Partial<ProxyHost>) => {
@@ -335,6 +377,18 @@ export function CachePage() {
 			delete next[host.host_id];
 			return next;
 		});
+	};
+
+	const toggleNegative = async (host: CacheHostStats, enabled: boolean) => {
+		await saveHost(host.host_id, { http_cache_negative_enabled: enabled });
+	};
+
+	const toggleBgRevalidate = async (host: CacheHostStats, enabled: boolean) => {
+		await saveHost(host.host_id, { http_cache_background_revalidate: enabled });
+	};
+
+	const setAdmission = async (host: CacheHostStats, admission: string) => {
+		await saveHost(host.host_id, { http_cache_admission: admission });
 	};
 
 	const saveTtl = async (host: CacheHostStats) => {
@@ -481,6 +535,46 @@ export function CachePage() {
 											value={nf.format(stats.range_hits)}
 										/>
 										<DetailRow
+											icon={<IconActivity size={16} stroke={1.5} />}
+											label={t("cacheNegativeHits")}
+											value={nf.format(stats.negative_hits)}
+										/>
+										<DetailRow
+											icon={<IconRoute size={16} stroke={1.5} />}
+											label={t("cacheVarianceHits")}
+											value={nf.format(stats.variance_hits)}
+										/>
+										<DetailRow
+											icon={<IconBolt size={16} stroke={1.5} />}
+											label={t("cacheAdmissionDeferred")}
+											value={nf.format(stats.admission_deferred)}
+										/>
+										<DetailRow
+											icon={<IconRefresh size={16} stroke={1.5} />}
+											label={t("cacheBgRevalidations")}
+											value={nf.format(stats.background_revalidations)}
+										/>
+										<DetailRow
+											icon={<IconActivity size={16} stroke={1.5} />}
+											label={t("cacheHeadHits")}
+											value={nf.format(stats.head_hits)}
+										/>
+										<DetailRow
+											icon={<IconBolt size={16} stroke={1.5} />}
+											label={t("cachePartialHits")}
+											value={nf.format(stats.partial_hits)}
+										/>
+										<DetailRow
+											icon={<IconTrash size={16} stroke={1.5} />}
+											label={t("cachePerHostEvictions")}
+											value={nf.format(stats.per_host_evictions)}
+										/>
+										<DetailRow
+											icon={<IconServer size={16} stroke={1.5} />}
+											label={t("cacheEvictionShards")}
+											value={nf.format(stats.eviction_shards)}
+										/>
+										<DetailRow
 											icon={<IconArchive size={16} stroke={1.5} />}
 											label={t("cachePersistent")}
 											value={stats.persistent ? t("cachePersistentYes") : t("cachePersistentNo")}
@@ -566,6 +660,72 @@ export function CachePage() {
 										<IconEraser size={16} stroke={1.5} />
 										{t("cachePurge")}
 									</Button>
+								<div>
+									<FieldLabel htmlFor="cache-purge-pattern">
+										<span className="flex items-center gap-1.5">
+											<IconWorldWww size={16} stroke={1.5} className="text-icon" />
+											{t("cachePurgePattern")}
+										</span>
+									</FieldLabel>
+									<div className="flex items-center gap-2">
+										<Input
+											id="cache-purge-pattern"
+											dir="ltr"
+											type="text"
+											autoComplete="off"
+											placeholder="/assets/*"
+											value={purgePattern}
+											onChange={(event) => setPurgePattern(event.target.value)}
+											onKeyDown={(event) => {
+												if (event.key === "Enter") void submitPurgePattern();
+											}}
+											disabled={purgingPattern}
+										/>
+										<Button
+											variant="outline-danger"
+											disabled={purgingPattern || !purgePattern.trim()}
+											loading={purgingPattern}
+											onClick={() => void submitPurgePattern()}
+										>
+											<IconEraser size={16} stroke={1.5} />
+											{t("cachePurge")}
+										</Button>
+									</div>
+									<FieldHelp>{t("cachePurgePatternHelp")}</FieldHelp>
+								</div>
+								<div>
+									<FieldLabel htmlFor="cache-purge-tag">
+										<span className="flex items-center gap-1.5">
+											<IconWorldWww size={16} stroke={1.5} className="text-icon" />
+											{t("cachePurgeTag")}
+										</span>
+									</FieldLabel>
+									<div className="flex items-center gap-2">
+										<Input
+											id="cache-purge-tag"
+											dir="ltr"
+											type="text"
+											autoComplete="off"
+											placeholder="product-42"
+											value={purgeTag}
+											onChange={(event) => setPurgeTag(event.target.value)}
+											onKeyDown={(event) => {
+												if (event.key === "Enter") void submitPurgeTag();
+											}}
+											disabled={purgingTag}
+										/>
+										<Button
+											variant="outline-danger"
+											disabled={purgingTag || !purgeTag.trim()}
+											loading={purgingTag}
+											onClick={() => void submitPurgeTag()}
+										>
+											<IconEraser size={16} stroke={1.5} />
+											{t("cachePurge")}
+										</Button>
+									</div>
+									<FieldHelp>{t("cachePurgeTagHelp")}</FieldHelp>
+								</div>
 								</FramePanel>
 							</Frame>
 						</div>
@@ -588,8 +748,10 @@ export function CachePage() {
 												<TableHead>{t("cacheTtl")}</TableHead>
 												<TableHead>{t("cacheEntries")}</TableHead>
 												<TableHead>{t("cacheHits")}</TableHead>
-												<TableHead>{t("cacheMisses")}</TableHead>
 												<TableHead>{t("cacheHitRatio")}</TableHead>
+												<TableHead>{t("cacheNegative")}</TableHead>
+												<TableHead>{t("cacheBgRevalidate")}</TableHead>
+												<TableHead>{t("cacheAdmission")}</TableHead>
 												<TableHead>{t("actions")}</TableHead>
 											</TableRow>
 										</TableHeader>
@@ -649,11 +811,41 @@ export function CachePage() {
 																)}
 															</div>
 														</TableCell>
-														<TableCell className="tabular-nums">{nf.format(host.entries)}</TableCell>
-														<TableCell className="tabular-nums">{nf.format(host.hits)}</TableCell>
-														<TableCell className="tabular-nums">{nf.format(host.misses)}</TableCell>
 														<TableCell className="tabular-nums">
+									{nf.format(host.entries)}
+									<span className="block text-xs text-muted-foreground">{formatBytes(host.bytes)}</span>
+								</TableCell>
+														<TableCell className="tabular-nums">{nf.format(host.hits)}</TableCell>
+																			<TableCell className="tabular-nums">
 															{decimal.format(Math.min(Math.max(host.hit_ratio, 0), 1) * 100)}%
+														</TableCell>
+																			<TableCell>
+															<Switch
+																checked={host.negative_enabled}
+																disabled={saving}
+																ariaLabel={`${t("cacheNegative")}: ${host.domains.join(", ") || `#${host.host_id}`}`}
+																onChange={(enabled) => void toggleNegative(host, enabled)}
+															/>
+														</TableCell>
+														<TableCell>
+															<Switch
+																checked={host.background_revalidate}
+																disabled={saving}
+																ariaLabel={`${t("cacheBgRevalidate")}: ${host.domains.join(", ") || `#${host.host_id}`}`}
+																onChange={(enabled) => void toggleBgRevalidate(host, enabled)}
+															/>
+														</TableCell>
+														<TableCell>
+															<SelectField
+																value={host.admission || "always"}
+																onChange={(admission) => void setAdmission(host, admission)}
+																ariaLabel={`${t("cacheAdmission")}: ${host.domains.join(", ") || `#${host.host_id}`}`}
+																options={[
+																	{ value: "always", label: t("httpCacheAdmissionAlways") },
+																	{ value: "min_uses_2", label: t("httpCacheAdmission2") },
+																	{ value: "min_uses_3", label: t("httpCacheAdmission3") },
+																]}
+															/>
 														</TableCell>
 														<TableCell>
 															<Button

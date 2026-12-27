@@ -715,6 +715,37 @@ pub(crate) fn prepare(
             }
             // HTTP cache TTL: 1s..=1day.
             h.http_cache_ttl_secs = h.http_cache_ttl_secs.clamp(1, 86400);
+            // Phase 5 part 3 cache depth: same TTL bounds;
+            // caps 0 = unlimited; admission is an enum; the
+            // strip list is plain parameter names/wildcards.
+            h.http_cache_negative_ttl_secs = h.http_cache_negative_ttl_secs.clamp(1, 86400);
+            h.http_cache_swr_secs = h.http_cache_swr_secs.clamp(1, 86400);
+            if h.http_cache_max_mb > 8192 {
+                return Err("http_cache_max_mb: must be 0 (unlimited) or 1-8192".into());
+            }
+            if h.http_cache_max_entries > 10_000_000 {
+                return Err(
+                    "http_cache_max_entries: must be 0 (unlimited) or at most 10000000".into(),
+                );
+            }
+            if !matches!(
+                h.http_cache_admission.as_str(),
+                "always" | "min_uses_2" | "min_uses_3"
+            ) {
+                return Err(
+                    "http_cache_admission: must be always, min_uses_2 or min_uses_3".into(),
+                );
+            }
+            if h.http_cache_strip_query_params.len() > 512
+                || h.http_cache_strip_query_params
+                    .chars()
+                    .any(|c| !(c.is_ascii_alphanumeric() || "_,-* ".contains(c)))
+            {
+                return Err(
+                    "http_cache_strip_query_params: comma-separated parameter names (trailing * wildcard), at most 512 chars"
+                        .into(),
+                );
+            }
             // Phase 3 upstream pool tuning: 0 = built-in default;
             // absurd values are refused, not silently clamped, so
             // the panel shows the operator their mistake.
@@ -5629,6 +5660,14 @@ pub(crate) mod security_checks {
                 cache_headers_enabled: true,
                 http_cache_enabled: false,
                 http_cache_ttl_secs: 300,
+                http_cache_negative_enabled: false,
+                http_cache_negative_ttl_secs: 60,
+                http_cache_max_mb: 0,
+                http_cache_max_entries: 0,
+                http_cache_admission: "always".into(),
+                http_cache_strip_query_params: String::new(),
+                http_cache_background_revalidate: false,
+                http_cache_swr_secs: 60,
                 upstream_http2: false,
                 upstream_grpc: false,
                 upstream_connect_timeout_secs: 0,
@@ -6300,6 +6339,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/cache/purge-url",
             post(crate::perf::http_cache_purge_url_h),
+        )
+        .route(
+            "/api/cache/purge-pattern",
+            post(crate::perf::http_cache_purge_pattern_h),
+        )
+        .route(
+            "/api/cache/purge-tag",
+            post(crate::perf::http_cache_purge_tag_h),
         )
         .route(
             "/api/proxy-hosts/{id}/cache/purge",

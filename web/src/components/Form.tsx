@@ -37,6 +37,9 @@ export interface FieldDef {
 	width?: number;
 	/** Pair consecutive `half` fields in a 2-column grid instead of full width. */
 	half?: boolean;
+	/** LTR identifier input (e.g. cache-key parameter names):
+	    keep LTR direction inside the RTL form. */
+	ltr?: boolean;
 	/** Custom section renderer (type "custom"): receives the whole form
 	    values plus a key setter, for editors spanning several model keys
 	    (e.g. load balancing + geo routing on proxy hosts). The field's
@@ -312,7 +315,7 @@ function FieldInput({
 			</FieldLabel>
 			<Input
 				id={inputId}
-				dir={field.type === "email" || field.type === "number" ? "ltr" : undefined}
+				dir={field.ltr || field.type === "email" || field.type === "number" ? "ltr" : undefined}
 				type={field.type === "number" ? "number" : field.type}
 				value={value === null || value === undefined ? "" : String(value)}
 				invalid={Boolean(invalid)}
