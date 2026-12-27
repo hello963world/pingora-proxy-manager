@@ -584,6 +584,20 @@ fn proxy_args() -> Vec<Arg> {
         "CA certificate id for client certificate verification",
     ));
     args.push(
+        Arg::new("max-request-body-bytes")
+            .long("max-request-body-bytes")
+            .value_name("BYTES")
+            .value_parser(clap::value_parser!(u64))
+            .help("Per-host request body cap in bytes (0 = unlimited, over-cap gets 413)"),
+    );
+    args.push(
+        Arg::new("max-request-header-bytes")
+            .long("max-request-header-bytes")
+            .value_name("BYTES")
+            .value_parser(clap::value_parser!(u64))
+            .help("Per-host request header cap in bytes (0 = unlimited, over-cap gets 431)"),
+    );
+    args.push(
         Arg::new("ddos-rate")
             .long("ddos-rate")
             .value_name("PER_MINUTE")
@@ -702,6 +716,12 @@ fn proxy_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
     set_i64(m, obj, "upstream-client-cert-id", "upstream_client_cert_id");
     set_bool(m, obj, "client-cert-verify", "no-client-cert-verify", "client_cert_verify_enabled");
     set_i64(m, obj, "client-cert-ca-id", "client_cert_ca_id");
+    if let Some(v) = m.get_one::<u64>("max-request-body-bytes") {
+        obj["max_request_body_bytes"] = json!(v);
+    }
+    if let Some(v) = m.get_one::<u64>("max-request-header-bytes") {
+        obj["max_request_header_bytes"] = json!(v);
+    }
     if let Some(v) = m.get_one::<u64>("ddos-rate") {
         obj["ddos_rate_per_minute"] = json!(v);
     }
@@ -725,6 +745,7 @@ const PROXY_SPEC: Spec = Spec {
         "exploit_block_strict", "branding_enabled",
         "upstream_mtls_enabled", "upstream_client_cert_id",
         "client_cert_verify_enabled", "client_cert_ca_id",
+        "max_request_body_bytes", "max_request_header_bytes",
         "branding_title_from", "branding_title_to",
         "pending_certificate_id", "pending_ssl_forced",
         "enabled", "created_at", "updated_at",

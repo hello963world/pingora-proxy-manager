@@ -22,6 +22,7 @@ mod certs;
 mod checklists;
 mod cloudflare;
 mod compress;
+mod conn;
 mod crypto;
 mod ddos;
 mod errpage;
@@ -102,6 +103,10 @@ fn main() {
     // applies changes immediately.
     ddos::init(&data_dir);
 
+    // Connection hardening (phase 5 part 1): pre-TLS filter,
+    // downstream timeouts and TCP connection caps (conn.rs).
+    conn::init(&data_dir);
+
     // Panel stealth + bot protection (Wave L): secret path, decoy,
     // ASN/good-bot data. Init after the store so the encryption
     // key exists for signing bot cookies.
@@ -122,6 +127,7 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(5));
                 proxy::health_supervisor_tick(&snapshot);
                 ddos::maintenance_tick();
+                conn::maintenance_tick();
                 stealth::maintenance_tick();
                 geoip::maybe_maintain(&data_dir, false);
                 if let Ok(body) = std::fs::read_to_string(&path) {
@@ -235,7 +241,16 @@ fn main() {
     let mut tls_settings = TlsSettings::with_callbacks(Box::new(cert_store)).unwrap();
     tls_settings.enable_h2();
 
-    let mut tls_proxy = pingora::proxy::http_proxy_service(
+    // Phase 5 part 1: one pre-TLS connection filter for both
+    // services (banned / access-list-denied IPs and TCP caps are
+    // dropped after accept, before the TLS handshake), and the
+    // boot-time HttpServerOptions (keepalive request limit, h2
+    // idle timeout — restart-applied, see conn.rs).
+    let conn_filter: std::sync::Arc<dyn pingora::listeners::ConnectionFilter> =
+        std::sync::Arc::new(conn::PreTlsFilter::new(snapshot.clone()));
+    let server_options = conn::boot_server_options();
+
+    let mut tls_proxy = pingora::proxy::ProxyServiceBuilder::new(
         &server.configuration,
         ManagerProxy {
             snapshot: snapshot.clone(),
@@ -245,11 +260,14 @@ fn main() {
             challenges: challenges.clone(),
             reqlog: reqlog.clone(),
         },
-    );
+    )
+    .server_options(server_options.clone())
+    .build();
+    tls_proxy.set_connection_filter(conn_filter.clone());
     tls_proxy.add_tls_with_settings(&https_addr, None, tls_settings);
     server.add_service(tls_proxy);
 
-    let mut http_proxy = pingora::proxy::http_proxy_service(
+    let mut http_proxy = pingora::proxy::ProxyServiceBuilder::new(
         &server.configuration,
         ManagerProxy {
             snapshot,
@@ -259,7 +277,10 @@ fn main() {
             challenges,
             reqlog,
         },
-    );
+    )
+    .server_options(server_options)
+    .build();
+    http_proxy.set_connection_filter(conn_filter);
     http_proxy.add_tcp(&http_addr);
     server.add_service(http_proxy);
 

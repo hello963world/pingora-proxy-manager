@@ -76,6 +76,10 @@ export interface ProxyHost {
 	    Absent/off = no client certificate requested. */
 	client_cert_verify_enabled?: boolean;
 	client_cert_ca_id?: number | null;
+	/** Request size caps in bytes; 0/absent = unlimited.
+	    Over-cap bodies get 413, over-cap headers 431. */
+	max_request_body_bytes?: number;
+	max_request_header_bytes?: number;
 	/** One-click SSL intent while issuance is in flight; the cert
 	    attaches only after successful issuance. Server-managed. */
 	pending_certificate_id?: number | null;

@@ -744,6 +744,27 @@ pub fn release(ip: IpAddr) {
     state().lock().unwrap().release(ip);
 }
 
+/// True when `ip` is under an active ban right now (phase 5
+/// pre-TLS filter, conn.rs). Mirrors `check`: protection disabled
+/// or whitelisted means not banned, so the pre-TLS drop never
+/// diverges from the L7 decision.
+pub fn is_banned(ip: IpAddr) -> bool {
+    maybe_refresh_config();
+    let cfg = config().read().unwrap().clone();
+    if !cfg.enabled || cfg.is_whitelisted(ip) {
+        return false;
+    }
+    let now = Instant::now();
+    state()
+        .lock()
+        .unwrap()
+        .ips
+        .get(&ip)
+        .and_then(|s| s.banned_until)
+        .map(|until| until > now)
+        .unwrap_or(false)
+}
+
 /// 5s poller cadence (main.rs): prune idle state.
 pub fn maintenance_tick() {
     state().lock().unwrap().prune(Instant::now());

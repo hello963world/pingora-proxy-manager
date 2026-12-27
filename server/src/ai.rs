@@ -1813,6 +1813,8 @@ fn settings_key_is_sensitive(key: &str) -> bool {
         || key == "ip_whitelist"
         || key == "ddos_whitelist"
         || key.starts_with("ddos_")
+        || key.starts_with("conn_")
+        || key.starts_with("downstream_")
         || key.starts_with("bot_")
         || key == "allow_private_upstreams"
         || key == "decoy_redirect_url"
@@ -1837,6 +1839,15 @@ const SETTINGS_READ_ALLOWLIST: &[&str] = &[
     "ddos_rate_per_host_per_minute",
     "ddos_max_connections_per_ip",
     "ddos_ban_minutes",
+    "conn_pre_tls_reject_enabled",
+    "conn_filter_access_list_deny",
+    "conn_max_connections",
+    "conn_max_connections_per_ip",
+    "downstream_read_timeout_secs",
+    "downstream_write_timeout_secs",
+    "downstream_min_send_rate_bps",
+    "downstream_keepalive_request_limit",
+    "downstream_h2_idle_timeout_secs",
     "bot_protection_enabled",
     "bot_challenge_difficulty",
 ];

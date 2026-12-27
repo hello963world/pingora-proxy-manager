@@ -22,6 +22,8 @@ repo already builds against it, so no upgrade was needed).
 | Ketama consistent hashing (`pingora-ketama`) | **Done in 0.1.6** (`lb_algorithm: "ketama"`, client-IP key, per-host cached ring) |
 | mTLS upstream / client-cert verification | **Done in 0.1.6** (per-host upstream client cert via `HttpPeer::client_cert_key`; per-SNI downstream verify in the certificate callback + fail-closed request gate) |
 | Subrequests / background revalidation spawning | Not used — deliberate: the predictor (0.1.4) covers the uncacheable-key case and stale windows are served by Pingora's CacheMeta; no background revalidation spawning |
+| ConnectionFilter before TLS (`connection_filter` feature) | **Done in 0.1.7** (phase 5 part 1: banned / access-list-denied IPs dropped pre-handshake, TCP caps) |
+| Downstream timeouts + `HttpServerOptions` (keepalive limit, h2 idle) | **Done in 0.1.7** (phase 5 part 1; keepalive/h2-idle are boot-time, restart-applied) |
 
 ## Phases
 
@@ -84,3 +86,46 @@ unit tests; mTLS fixture (origin requiring a client cert: 200
 with the toggle on, handshake failure without; downstream verify
 host: no cert and rogue-CA cert rejected, CA-signed cert 200,
 other host unaffected).
+
+### Phase 5 — gap-analysis follow-ups (in progress)
+From the 2026-12-27 gap analysis of PPM 0.1.6 vs Pingora 0.9.1,
+in priority order:
+1. **Connection hardening — Done in 0.1.7.** Pre-TLS
+   `ConnectionFilter` (feature `connection_filter`): IPs under an
+   active DDoS ban are dropped after TCP accept, before the TLS
+   handshake; access-list rejection pre-TLS is conservative
+   (all-hosts hard-fail always, explicit deny rules behind an
+   opt-in toggle, whitelist always exempt). Downstream timeouts
+   in Settings: read (default 60s = Pingora's own), write,
+   min-send-rate (hot-applied per session), keepalive request
+   limit and h2 idle timeout (`HttpServerOptions`, boot-time —
+   restart-applied, Pingora takes them per service). Per-host
+   request size caps (`max_request_body_bytes` → 413 via
+   Content-Length pre-check + streaming count in
+   `request_body_filter`; `max_request_header_bytes` → 431;
+   0 = unlimited). Downstream TCP connection caps, global and
+   per-IP, enforced in the filter with session-hook
+   reconciliation (Pingora 0.9.1 has no connection-close
+   callback; see conn.rs for the sweep semantics). Defaults
+   preserve pre-0.1.7 behaviour except the banned-IP pre-TLS
+   drop. Known Pingora limits: no hook runs before the request
+   header is read, so header-phase slowloris keeps Pingora's
+   built-in 60s H1 read timeout; read/min-send-rate setters are
+   H1-only upstream (write timeout also covers H2).
+2. LB correctness — real HTTPS health checks with configurable
+   thresholds, passive failover on 5xx/read-timeout, retry with
+   `select_with`, per-member drain, cookie sticky.
+3. Cache depth 2 — real variance/CacheKey, negative caching,
+   per-host cap, admission policy, sharded eviction, background
+   revalidation via subrequest.
+4. Operations — ServerConf from panel/env, explicit graceful
+   shutdown, internal backup/restore, zero-downtime upgrade
+   evaluation in Docker.
+5. Protocol & TLS — gRPC-Web bridge, zstd compression, ALPN
+   fallback/per-host, min-TLS/ciphers per host, OCSP stapling,
+   ACME DNS-01/wildcard, PROXY protocol via PreTls hook.
+6. Observability — latency histograms, upstream/LB/connection
+   metrics, request ID, timing breakdown.
+7. Manipulation & auth — custom headers, rewrite/strip-prefix,
+   per-path redirects, CORS, forward-auth, geo-blocking,
+   custom WAF rules.

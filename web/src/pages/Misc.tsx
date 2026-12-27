@@ -1061,6 +1061,27 @@ const DDOS_DEFAULTS = {
 	ddos_whitelist: [] as string[],
 } as const;
 
+const CONN_DEFAULTS = {
+	conn_pre_tls_reject_enabled: true,
+	conn_filter_access_list_deny: false,
+	conn_max_connections: 0,
+	conn_max_connections_per_ip: 0,
+	downstream_read_timeout_secs: 60,
+	downstream_write_timeout_secs: 0,
+	downstream_min_send_rate_bps: 0,
+	downstream_keepalive_request_limit: 0,
+	downstream_h2_idle_timeout_secs: 0,
+} as const;
+
+type ConnNumericKey =
+	| "conn_max_connections"
+	| "conn_max_connections_per_ip"
+	| "downstream_read_timeout_secs"
+	| "downstream_write_timeout_secs"
+	| "downstream_min_send_rate_bps"
+	| "downstream_keepalive_request_limit"
+	| "downstream_h2_idle_timeout_secs";
+
 type DdosNumericKey =
 	| "ddos_rate_per_ip_per_minute"
 	| "ddos_burst_per_ip"
@@ -1079,6 +1100,7 @@ const STEALTH_BOT_DEFAULTS = {
 function normalizeDdosSettings(data: SettingsData): SettingsData {
 	return {
 		...DDOS_DEFAULTS,
+		...CONN_DEFAULTS,
 		...STEALTH_BOT_DEFAULTS,
 		...data,
 		ddos_whitelist: Array.isArray(data.ddos_whitelist)
@@ -1117,6 +1139,15 @@ function cleanDdosSettings(data: SettingsData): SettingsData {
 		ddos_rate_per_host_per_minute: Number(data.ddos_rate_per_host_per_minute),
 		ddos_max_connections_per_ip: Number(data.ddos_max_connections_per_ip),
 		ddos_ban_minutes: Number(data.ddos_ban_minutes),
+		conn_pre_tls_reject_enabled: Boolean(data.conn_pre_tls_reject_enabled),
+		conn_filter_access_list_deny: Boolean(data.conn_filter_access_list_deny),
+		conn_max_connections: Number(data.conn_max_connections),
+		conn_max_connections_per_ip: Number(data.conn_max_connections_per_ip),
+		downstream_read_timeout_secs: Number(data.downstream_read_timeout_secs),
+		downstream_write_timeout_secs: Number(data.downstream_write_timeout_secs),
+		downstream_min_send_rate_bps: Number(data.downstream_min_send_rate_bps),
+		downstream_keepalive_request_limit: Number(data.downstream_keepalive_request_limit),
+		downstream_h2_idle_timeout_secs: Number(data.downstream_h2_idle_timeout_secs),
 		ddos_whitelist: [...new Set(whitelist.map((item) => String(item).trim()).filter(Boolean))],
 		acme_email: String(data.acme_email ?? "").trim(),
 		panel_secret_path: String(data.panel_secret_path ?? "").trim().replace(/^\/+|\/+$/g, ""),
@@ -1146,6 +1177,18 @@ function validateDdosSettings(
 	];
 	if (numericKeys.some((key) => !Number.isInteger(Number(data[key])) || Number(data[key]) < 1)) {
 		return t("ddosNumericInvalid");
+	}
+	const connNumericKeys: ConnNumericKey[] = [
+		"conn_max_connections",
+		"conn_max_connections_per_ip",
+		"downstream_read_timeout_secs",
+		"downstream_write_timeout_secs",
+		"downstream_min_send_rate_bps",
+		"downstream_keepalive_request_limit",
+		"downstream_h2_idle_timeout_secs",
+	];
+	if (connNumericKeys.some((key) => !Number.isInteger(Number(data[key])) || Number(data[key]) < 0)) {
+		return t("connNumericInvalid");
 	}
 	const whitelist = Array.isArray(data.ddos_whitelist) ? data.ddos_whitelist : [];
 	if (whitelist.some((item) => String(item).trim() && !validIpOrCidr(String(item)))) {
@@ -1501,6 +1544,128 @@ function DdosSettingsSection({
 					{submitting ? t("loading") : t("save")}
 				</Button>
 			</FrameFooter>
+		</Frame>
+	);
+}
+
+/* ---------- Connection hardening settings (phase 5 part 1) ---------- */
+
+function ConnSettingsSection({
+	data,
+	setData,
+}: {
+	data: SettingsData;
+	setData: React.Dispatch<React.SetStateAction<SettingsData>>;
+}) {
+	const { t } = useLocale();
+	const setNumeric = (key: ConnNumericKey, value: string) => {
+		setData((prev) => ({ ...prev, [key]: value === "" ? "" : Number(value) }));
+	};
+	const numericRow = (key: ConnNumericKey, title: string, desc: string, icon: ReactNode) => (
+		<SettingRow
+			title={
+				<span className="flex items-center gap-2">
+					{icon}
+					{title}
+				</span>
+			}
+			desc={desc}
+		>
+			<Input
+				className="w-[132px] tabular-nums"
+				dir="ltr"
+				type="number"
+				min={0}
+				step={1}
+				value={typeof data[key] === "number" || typeof data[key] === "string" ? data[key] : ""}
+				onChange={(event) => setNumeric(key, event.target.value)}
+				aria-label={title}
+			/>
+		</SettingRow>
+	);
+	const switchRow = (
+		key: "conn_pre_tls_reject_enabled" | "conn_filter_access_list_deny",
+		title: string,
+		desc: string,
+	) => (
+		<SettingRow
+			title={
+				<span className="flex items-center gap-2">
+					<IconShieldLock size={16} stroke={1.5} className="shrink-0 text-icon" />
+					{title}
+				</span>
+			}
+			desc={desc}
+		>
+			<Switch
+				checked={Boolean(data[key])}
+				onChange={(checked) => setData((prev) => ({ ...prev, [key]: checked }))}
+			/>
+		</SettingRow>
+	);
+	return (
+		<Frame className="xl:col-span-2">
+			<FrameHeader className="flex-row flex-wrap items-center justify-between gap-3">
+				<div>
+					<FrameTitle className="flex items-center gap-2">
+						<IconNetwork size={18} stroke={1.5} className="shrink-0 text-icon" />
+						{t("connHardening")}
+					</FrameTitle>
+					<FrameDescription>{t("connHardeningDesc")}</FrameDescription>
+				</div>
+				<CossBadge variant={data.conn_pre_tls_reject_enabled ? "success" : "secondary"} className="rounded-full">
+					<span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+					{data.conn_pre_tls_reject_enabled ? t("enabled") : t("disabled")}
+				</CossBadge>
+			</FrameHeader>
+			<FramePanel>
+				<div className="divide-y divide-border">
+					{switchRow("conn_pre_tls_reject_enabled", t("connPreTlsReject"), t("connPreTlsRejectDesc"))}
+					{switchRow("conn_filter_access_list_deny", t("connAccessListDeny"), t("connAccessListDenyDesc"))}
+					{numericRow(
+						"conn_max_connections",
+						t("connMaxConnections"),
+						t("connMaxConnectionsDesc"),
+						<IconNetwork size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					{numericRow(
+						"conn_max_connections_per_ip",
+						t("connMaxConnectionsPerIp"),
+						t("connMaxConnectionsPerIpDesc"),
+						<IconNetwork size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					{numericRow(
+						"downstream_read_timeout_secs",
+						t("downstreamReadTimeout"),
+						t("downstreamReadTimeoutDesc"),
+						<IconClock size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					{numericRow(
+						"downstream_write_timeout_secs",
+						t("downstreamWriteTimeout"),
+						t("downstreamWriteTimeoutDesc"),
+						<IconClock size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					{numericRow(
+						"downstream_min_send_rate_bps",
+						t("downstreamMinSendRate"),
+						t("downstreamMinSendRateDesc"),
+						<IconGauge size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					{numericRow(
+						"downstream_keepalive_request_limit",
+						t("downstreamKeepaliveLimit"),
+						t("downstreamKeepaliveLimitDesc"),
+						<IconActivity size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+					{numericRow(
+						"downstream_h2_idle_timeout_secs",
+						t("downstreamH2IdleTimeout"),
+						t("downstreamH2IdleTimeoutDesc"),
+						<IconClock size={16} stroke={1.5} className="shrink-0 text-icon" />,
+					)}
+				</div>
+			</FramePanel>
 		</Frame>
 	);
 }
@@ -2240,6 +2405,7 @@ export function SettingsPage() {
 						<StealthSettingsSection data={data} setData={setData} submitting={submitting} />
 						<BotSettingsSection data={data} setData={setData} submitting={submitting} />
 						<DdosSettingsSection data={data} setData={setData} submitting={submitting} />
+						<ConnSettingsSection data={data} setData={setData} />
 					</form>
 					{/* Local preferences: kept outside the server-backed form
 					    above — this frame never submits to /api/settings. */}

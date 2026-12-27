@@ -470,6 +470,14 @@ pub struct Ctx {
     upstream_client_cert_id: Option<i64>,
     /// Routed proxy host id (0 until routing), for log lines.
     proxy_host_id: i64,
+    /// Per-host request size caps (phase 5 part 1), captured at
+    /// routing; 0 = unlimited. `request_body_seen` is the
+    /// streaming byte count request_body_filter enforces.
+    max_request_body_bytes: u64,
+    request_body_seen: u64,
+    /// Downstream TCP peer, for the connection-cap registry
+    /// (conn.rs); captured in early_request_filter.
+    conn_addr: Option<SocketAddr>,
     /// Verified downstream client-certificate subject (phase 4),
     /// captured at routing for the access log; None when the
     /// connection presented no (verified) client certificate.
@@ -766,6 +774,23 @@ pub(crate) fn add_vary_accept_encoding(resp: &mut ResponseHeader) -> Result<()> 
         resp.insert_header("Vary", format!("{}, Accept-Encoding", values.join(", ")))?;
     }
     Ok(())
+}
+
+/// Wire-size estimate of the request header block: request line
+/// plus `name: value\r\n` per header. The per-host header cap
+/// (phase 5 part 1) compares against this; Pingora's own parser
+/// limits (H1: ~256 headers / ~1MiB) still apply before our hook,
+/// so a cap above those is inert on H1 and binding on H2.
+pub fn request_header_bytes(
+    method: &str,
+    uri: &str,
+    headers: impl Iterator<Item = (usize, usize)>,
+) -> u64 {
+    let mut total = (method.len() + uri.len() + 12) as u64; // " HTTP/1.1\r\n" + spaces
+    for (name_len, value_len) in headers {
+        total += (name_len + value_len + 4) as u64; // ": " + "\r\n"
+    }
+    total + 2 // final "\r\n"
 }
 
 pub struct ManagerProxy {
@@ -1819,6 +1844,9 @@ impl ProxyHttp for ManagerProxy {
             upstream_tuning: UpstreamTuning::default(),
             upstream_mtls_enabled: false,
             upstream_client_cert_id: None,
+            max_request_body_bytes: 0,
+            request_body_seen: 0,
+            conn_addr: None,
             proxy_host_id: 0,
             client_cert_subject: None,
             grpc_request: false,
@@ -1843,6 +1871,78 @@ impl ProxyHttp for ManagerProxy {
             branding_compress: None,
             start: std::time::Instant::now(),
         }
+    }
+
+    /// Phase 5 part 1: apply the global downstream timeouts to
+    /// this session (hot-applied from settings; defaults are
+    /// Pingora's own) and register the connection with the cap
+    /// registry. Runs after the request header is read — Pingora
+    /// 0.9.1 has no hook before that, so the header read itself
+    /// keeps Pingora's built-in 60s H1 read timeout (conn.rs).
+    async fn early_request_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        let cfg = crate::conn::current_config();
+        let downstream = session.as_downstream_mut();
+        downstream.set_read_timeout(
+            (cfg.read_timeout_secs > 0)
+                .then(|| Duration::from_secs(cfg.read_timeout_secs as u64)),
+        );
+        downstream.set_write_timeout(
+            (cfg.write_timeout_secs > 0)
+                .then(|| Duration::from_secs(cfg.write_timeout_secs as u64)),
+        );
+        downstream.set_min_send_rate(
+            (cfg.min_send_rate_bps > 0).then_some(cfg.min_send_rate_bps as usize),
+        );
+        ctx.conn_addr = session.client_addr().and_then(|a| a.as_inet()).copied();
+        crate::conn::session_started(ctx.conn_addr);
+        Ok(())
+    }
+
+    /// Per-host request body cap (phase 5 part 1): streaming
+    /// count for chunked / understated bodies; the declared
+    /// Content-Length case is already refused in request_filter
+    /// before any body byte reaches the upstream. On overflow
+    /// the branded 413 is forced via ctx.error_override (the
+    /// fail_to_proxy path); if the upstream already answered,
+    /// that response stands and the connection is dropped.
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<bytes::Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if ctx.max_request_body_bytes > 0 {
+            if let Some(chunk) = body.as_ref() {
+                ctx.request_body_seen =
+                    ctx.request_body_seen.saturating_add(chunk.len() as u64);
+                if ctx.request_body_seen > ctx.max_request_body_bytes {
+                    ctx.error_override = Some(413);
+                    let mut e = Error::explain(
+                        pingora::ErrorType::HTTPStatus(413),
+                        "request body exceeds the per-host size cap",
+                    );
+                    e.set_retry(false);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// H1 keepalive reuse: the connection stays counted against
+    /// the TCP caps for its keepalive window (conn.rs).
+    fn persist_connection_context(
+        &self,
+        _session: &Session,
+        ctx: &Self::CTX,
+    ) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        crate::conn::mark_reusable(ctx.conn_addr);
+        None
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
@@ -1949,6 +2049,50 @@ impl ProxyHttp for ManagerProxy {
             }
         };
         ctx.error_pages = entry.error_pages;
+        // Per-host request size caps (phase 5 part 1), before any
+        // other host policy or upstream work: headers over the
+        // cap get 431, a declared Content-Length over the body
+        // cap gets 413 without reading the body. 0 = unlimited.
+        ctx.max_request_body_bytes = entry.max_request_body_bytes;
+        if entry.max_request_header_bytes > 0 {
+            let header_bytes = request_header_bytes(
+                session.req_header().method.as_str(),
+                &uri,
+                session
+                    .req_header()
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str().len(), value.len())),
+            );
+            if header_bytes > entry.max_request_header_bytes {
+                return respond_branded_hsts(
+                    session,
+                    431,
+                    entry.error_pages,
+                    &[],
+                    self.tls && entry.hsts_enabled,
+                )
+                .await;
+            }
+        }
+        if entry.max_request_body_bytes > 0 {
+            let declared = session
+                .req_header()
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            if declared.map(|n| n > entry.max_request_body_bytes).unwrap_or(false) {
+                return respond_branded_hsts(
+                    session,
+                    413,
+                    entry.error_pages,
+                    &[],
+                    self.tls && entry.hsts_enabled,
+                )
+                .await;
+            }
+        }
         ctx.client_cert_subject = tls_info(session)
             .filter(|info| info.client_cert_verified)
             .and_then(|info| info.client_cert_subject.clone());
@@ -3062,6 +3206,10 @@ impl ProxyHttp for ManagerProxy {
         if let Some(ip) = ctx.ddos_conn_ip.take() {
             crate::ddos::release(ip);
         }
+        // Connection-cap registry (conn.rs): this session ended;
+        // a keepalive-reused connection is re-marked by
+        // persist_connection_context right after logging.
+        crate::conn::session_ended(ctx.conn_addr);
         let host = request_host(session);
         let method = session.req_header().method.to_string();
         let uri = session.req_header().uri.to_string();
@@ -3466,10 +3614,21 @@ mod tests {
             upstream_client_cert_id: None,
             client_cert_verify_enabled: false,
             client_cert_ca_id: None,
+            max_request_body_bytes: 0,
+            max_request_header_bytes: 0,
             enabled: true,
             created_at: 0,
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn request_header_bytes_counts_wire_size() {
+        // "GET / HTTP/1.1\r\n" (16) + "host: a.b\r\n" (11) + "\r\n" (2)
+        let n = request_header_bytes("GET", "/", [("host".len(), "a.b".len())].into_iter());
+        assert_eq!(n, 29);
+        // No headers: request line + final CRLF only.
+        assert_eq!(request_header_bytes("POST", "/upload", [].into_iter()), 25);
     }
 
     #[test]

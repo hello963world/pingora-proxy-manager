@@ -251,6 +251,21 @@ pub fn render(input: &MetricsInput, cache: &serde_json::Value) -> String {
         }
     }
     drop(map);
+    // Connection hardening (phase 5 part 1): counted downstream
+    // TCP connections (0 while both caps are off) and pre-TLS
+    // rejections (ban / access-list / cap).
+    gauge(
+        &mut out,
+        "ppm_downstream_connections",
+        "Counted downstream TCP connections (connection caps).",
+        crate::conn::active_connections() as u64,
+    );
+    counter(
+        &mut out,
+        "ppm_pre_tls_rejected_total",
+        "Connections dropped before TLS by the connection filter.",
+        crate::conn::rejected_total(),
+    );
     counter(
         &mut out,
         "ppm_http_requests_all_total",
@@ -271,6 +286,10 @@ pub fn summary(input: &MetricsInput, cache: &serde_json::Value) -> serde_json::V
         "dead_hosts": input.dead_hosts,
         "certificates": input.certificates,
         "requests_total": requests_total(),
+        "connections": {
+            "active": crate::conn::active_connections(),
+            "pre_tls_rejected_total": crate::conn::rejected_total(),
+        },
         "cache": {
             "hits": json_u64(cache, "hits"),
             "misses": json_u64(cache, "misses"),
@@ -292,7 +311,7 @@ mod tests {
 
     fn input() -> MetricsInput {
         MetricsInput {
-            version: "0.1.6",
+            version: "0.1.7",
             host_cache: vec![(
                 "app.example.com".to_string(),
                 serde_json::json!({"hits": 7, "misses": 3, "stores": 3, "bypasses": 1,
@@ -330,7 +349,7 @@ mod tests {
             "ppm_cache_entries 9\n",
             "ppm_proxy_hosts 2\n",
             "ppm_proxy_hosts_enabled 1\n",
-            "ppm_build_info{version=\"0.1.6\"} 1\n",
+            "ppm_build_info{version=\"0.1.7\"} 1\n",
             "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"2xx\"} 1\n",
             "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"4xx\"} 1\n",
             "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"5xx\"} 1\n",
@@ -367,7 +386,7 @@ mod tests {
     #[test]
     fn summary_shape() {
         let s = summary(&input(), &cache());
-        assert_eq!(s["version"], "0.1.6");
+        assert_eq!(s["version"], "0.1.7");
         assert_eq!(s["proxy_hosts"], 2);
         assert_eq!(s["cache"]["hits"], 10);
         assert_eq!(s["cache"]["evictions"], 5);

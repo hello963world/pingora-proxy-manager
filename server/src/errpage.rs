@@ -32,13 +32,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Every status code the renderer covers. 405/413/429 have no trigger
-/// in the proxy today (Pingora answers CONNECT-method 405 itself,
-/// before our hooks; there is no body-size limit or rate limiter yet)
-/// — their templates ship ready for those features.
+/// Every status code the renderer covers. 405 has no trigger in
+/// the proxy today (Pingora answers CONNECT-method 405 itself,
+/// before our hooks); 413/431 are the per-host request size caps
+/// and 429 the DDoS rate limiter.
 #[allow(dead_code)] // exercised by the renderer tests; documents coverage
 pub const SUPPORTED: &[u16] = &[
-    400, 401, 403, 404, 405, 408, 413, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525,
+    400, 401, 403, 404, 405, 408, 413, 429, 431, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525,
     526,
 ];
 
@@ -135,6 +135,15 @@ fn case(status: u16) -> Case {
             happened_fa: "در بازهٔ کوتاهی درخواست‌های زیادی ارسال شده است و این درخواست برای محافظت از سایت رد شد.",
             todo_en: "Wait a moment and try again. Avoid refreshing repeatedly.",
             todo_fa: "کمی صبر کنید و دوباره تلاش کنید. از بارگذاری پی‌درپی صفحه خودداری کنید.",
+            fault: Fault::Client,
+        },
+        431 => Case {
+            title_en: "Request Header Fields Too Large",
+            title_fa: "هدرهای درخواست بیش از حد بزرگ‌اند",
+            happened_en: "The request headers — usually very large cookies — are bigger than this site accepts.",
+            happened_fa: "هدرهای درخواست، معمولاً کوکی‌های بسیار بزرگ، بزرگ‌تر از حدی هستند که این سایت می‌پذیرد.",
+            todo_en: "Clear this site's cookies and reload. If you own the site, raise the header size limit in its configuration.",
+            todo_fa: "کوکی‌های این سایت را پاک کنید و صفحه را دوباره بارگذاری کنید. اگر مالک سایت هستید، سقف اندازهٔ هدر را در پیکربندی آن افزایش دهید.",
             fault: Fault::Client,
         },
         500 => Case {

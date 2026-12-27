@@ -167,7 +167,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(Prebuilt tarballs are the 0.1.6 release.)
+(Prebuilt tarballs are the 0.1.7 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -176,7 +176,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.1.6 .
+docker build -t pingora-proxy-manager:0.1.7 .
 docker compose up -d
 ```
 
@@ -199,12 +199,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.1.6 .
+docker build -t pingora-proxy-manager:0.1.7 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.1.6
+  pingora-proxy-manager:0.1.7
 ```
 
 ## CLI and MCP
@@ -373,6 +373,36 @@ stored for mTLS; neither can be attached as a server certificate
 (readiness still requires serverAuth). Hosts without the new
 fields keep exact pre-0.1.6 behaviour.
 
+Phase 5 part 1 (0.1.7) adds connection hardening. A pre-TLS
+**connection filter** (Pingora's `connection_filter` feature)
+drops IPs under an active DDoS ban after TCP accept, before the
+TLS handshake; access-list rejection pre-TLS is conservative —
+an IP hard-failing every enabled host's access list is dropped,
+explicit deny rules only behind the opt-in
+`conn_filter_access_list_deny` setting, and the DDoS whitelist
+is always exempt so the operator cannot be locked out.
+**Downstream timeouts** in Settings: read (default 60s,
+Pingora's own; 0 disables), write and minimum send rate apply
+hot per session, while the keepalive request limit and HTTP/2
+idle timeout ride in `HttpServerOptions` and apply after a
+restart (Pingora takes them per service at boot; the request
+header read itself keeps Pingora's built-in 60s H1 timeout —
+no hook runs before it in Pingora 0.9.1). **Per-host request
+size caps**: `max_request_body_bytes` refuses over-cap bodies
+with 413 (Content-Length pre-check, then a streaming count in
+`request_body_filter` for chunked bodies) and
+`max_request_header_bytes` refuses over-cap header blocks with
+431; 0 = unlimited. **Downstream TCP connection caps**, global
+(`conn_max_connections`) and per-IP
+(`conn_max_connections_per_ip`), are enforced in the filter at
+accept time with session-hook reconciliation (Pingora has no
+connection-close callback; idle entries sweep after 90s).
+Prometheus gains `ppm_downstream_connections` and
+`ppm_pre_tls_rejected_total`. Defaults preserve pre-0.1.7
+behaviour except that banned IPs are now also dropped before
+the handshake instead of only receiving the branded 403 after
+it.
+
 The AI assistant chat (0.1.5) keeps confirmation cards inline in
 the conversation timeline (similar proposals grouped into one
 card with one decision, continuation replies below the card),
@@ -489,7 +519,7 @@ Design contract that lives in this repository: [ACME.md](ACME.md)
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 301 tests
+cd server && source build-env.sh && cargo test   # 308 tests
 cd web && npm ci && npm run build                # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios

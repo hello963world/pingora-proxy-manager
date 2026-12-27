@@ -247,6 +247,15 @@ pub struct ProxyHost {
     pub client_cert_verify_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_cert_ca_id: Option<i64>,
+    /// Request size caps (phase 5 part 1); 0 = unlimited, the
+    /// pre-0.1.7 behaviour. A body over the cap is answered 413
+    /// (Content-Length pre-check, then streaming count in
+    /// request_body_filter); request headers over the cap are
+    /// answered 431 before routing to the upstream.
+    #[serde(default)]
+    pub max_request_body_bytes: u64,
+    #[serde(default)]
+    pub max_request_header_bytes: u64,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -568,6 +577,9 @@ mod tests {
         assert_eq!(h.upstream_client_cert_id, None);
         assert!(!h.client_cert_verify_enabled);
         assert_eq!(h.client_cert_ca_id, None);
+        // Phase 5 part 1 size caps default to unlimited.
+        assert_eq!(h.max_request_body_bytes, 0);
+        assert_eq!(h.max_request_header_bytes, 0);
 
         // Partial new fields: upstream weight and health-check
         // subfields default individually.
@@ -638,6 +650,8 @@ mod tests {
             upstream_client_cert_id: None,
             client_cert_verify_enabled: false,
             client_cert_ca_id: None,
+            max_request_body_bytes: 0,
+            max_request_header_bytes: 0,
             enabled: true,
             created_at: 0,
             updated_at: 0,

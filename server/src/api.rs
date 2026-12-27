@@ -714,6 +714,20 @@ pub(crate) fn prepare(
                     return Err(format!("{field}: must be 0 (default) or 1-{max}"));
                 }
             }
+            // Phase 5 part 1 request size caps: 0 = unlimited;
+            // absurd values are refused like the pool tuning.
+            if h.max_request_body_bytes > (1 << 40) {
+                return Err(
+                    "max_request_body_bytes: must be 0 (unlimited) or at most 1099511627776"
+                        .into(),
+                );
+            }
+            if h.max_request_header_bytes > (16 << 20) {
+                return Err(
+                    "max_request_header_bytes: must be 0 (unlimited) or at most 16777216"
+                        .into(),
+                );
+            }
             if h.geo_rules.len() > 32 {
                 return Err("geo_rules: at most 32 rules".into());
             }
@@ -3704,6 +3718,9 @@ async fn settings_put_h(
     // stored value, explicit null resets to the default, explicit
     // values validated/clamped (whitelist entries must be IP/CIDR).
     crate::ddos::normalize_settings_keys(obj, &existing_doc).map_err(|e| bad(&e))?;
+    // Connection-hardening keys (phase 5 part 1): same merge
+    // semantics (conn.rs).
+    crate::conn::normalize_settings_keys(obj, &existing_doc).map_err(|e| bad(&e))?;
     // Wave L stealth/bot keys: same merge semantics. Note this
     // whole PUT is step-up gated (stepup.rs), which is what makes
     // changing panel_secret_path a step-up operation.
@@ -3796,6 +3813,7 @@ async fn settings_put_h(
     // Apply to the data plane immediately (it also re-reads the
     // settings document behind a 5s gate for out-of-band changes).
     crate::ddos::apply_settings(&merged);
+    crate::conn::apply_settings(&merged);
     crate::stealth::apply_settings(&merged);
     st.store.audit(auth.id, "update", "settings", 0);
     // Return the document as the client sees it: without the token
@@ -5605,6 +5623,8 @@ pub(crate) mod security_checks {
                 upstream_client_cert_id: None,
                 client_cert_verify_enabled: false,
                 client_cert_ca_id: None,
+                max_request_body_bytes: 0,
+                max_request_header_bytes: 0,
                 enabled: true,
                 created_at: 0,
                 updated_at: 0,

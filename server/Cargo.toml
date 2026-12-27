@@ -1,10 +1,13 @@
 [package]
 name = "pingora-proxy-manager"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 
 [dependencies]
-pingora = { version = "0.9", features = ["proxy", "boringssl", "cache"] }
+# connection_filter (phase 5 part 1): pre-TLS ConnectionFilter —
+# banned/access-list-denied IPs and connection caps are enforced
+# after TCP accept, before the TLS handshake (see conn.rs).
+pingora = { version = "0.9", features = ["proxy", "boringssl", "cache", "connection_filter"] }
 # Pingora's native HTTP cache (see httpcache.rs): HttpCache state
 # machine, MemCache storage, official simple_lru eviction and
 # CacheLock. Already in the tree via pingora's cache feature;
