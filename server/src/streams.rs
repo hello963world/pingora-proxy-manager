@@ -29,26 +29,31 @@
 //! cadence. Functionally equivalent; when `Snapshot` grows a streams
 //! field this is the only function that needs to change.
 //!
-//! # Explicit non-support in this phase (never silent)
+//! UDP streams (phase 3) run on a tokio `UdpSocket` per stream with
+//! a per-client session map: each client address gets its own
+//! connected upstream socket, so replies can never cross clients.
+//! Sessions expire after an idle timeout and are capped per stream
+//! and globally, exactly like TCP connections. TCP and UDP may
+//! claim the same incoming port (different protocols); two streams
+//! of the same protocol on one port conflict, lowest id wins.
 //!
-//! - UDP streams: `protocol = "udp"` is reported in the status map and
-//!   logged as unsupported; no listener is bound. Pingora's UDP support
-//!   targets QUIC/HTTP3, not generic UDP forwarding.
+//! # Explicit non-support (never silent)
+//!
 //! - TLS-terminated streams (`ssl_enabled = true`): reported/logged as
-//!   not implemented; no listener is bound. Plain TCP only.
+//!   not implemented; no listener is bound.
 //!
 //! Connection logs carry peer, target, byte counts and duration only —
 //! never payload bytes.
 
 use crate::model::Stream;
 use crate::store::{Kind, Store};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{watch, Notify};
 
 /// How often the running listener set is reconciled with the store.
@@ -70,12 +75,19 @@ static GLOBAL_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 /// A write that cannot complete in this long (peer not reading)
 /// tears the connection down instead of pinning buffers forever.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// UDP session idle expiry: a client silent this long loses its
+/// upstream socket (the next datagram opens a fresh session).
+pub const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Largest UDP datagram payload handled (full IPv4 UDP maximum).
+const UDP_BUF: usize = 65_535;
 
 /// The parts of a stream that decide its listener. Two specs that differ
 /// in any field cannot share a running listener — the stream restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamSpec {
     pub incoming_port: u16,
+    /// "tcp" | "udp" (normalized lowercase).
+    pub protocol: String,
     pub forward_host: String,
     pub forward_port: u16,
 }
@@ -84,6 +96,7 @@ impl From<&Stream> for StreamSpec {
     fn from(s: &Stream) -> Self {
         StreamSpec {
             incoming_port: s.incoming_port,
+            protocol: s.protocol.trim().to_ascii_lowercase(),
             forward_host: s.forward_host.clone(),
             forward_port: s.forward_port,
         }
@@ -106,15 +119,15 @@ pub fn plan(streams: &[Stream]) -> Plan {
     let mut out = Plan::default();
     let mut enabled: Vec<&Stream> = streams.iter().filter(|s| s.enabled).collect();
     enabled.sort_by_key(|s| s.id);
-    let mut port_owner: BTreeMap<u16, i64> = BTreeMap::new();
+    // TCP and UDP are separate port spaces: the same incoming port
+    // may be claimed once per protocol.
+    let mut port_owner: BTreeMap<(String, u16), i64> = BTreeMap::new();
     for s in enabled {
-        if !s.protocol.eq_ignore_ascii_case("tcp") {
+        let spec = StreamSpec::from(s);
+        if !["tcp", "udp"].contains(&spec.protocol.as_str()) {
             out.blocked.insert(
                 s.id,
-                format!(
-                    "protocol '{}' is not supported in this phase (TCP only)",
-                    s.protocol
-                ),
+                format!("protocol '{}' is not supported (tcp or udp)", s.protocol),
             );
             continue;
         }
@@ -126,18 +139,19 @@ pub fn plan(streams: &[Stream]) -> Plan {
             );
             continue;
         }
-        if let Some(owner) = port_owner.get(&s.incoming_port) {
+        let key = (spec.protocol.clone(), s.incoming_port);
+        if let Some(owner) = port_owner.get(&key) {
             out.blocked.insert(
                 s.id,
                 format!(
-                    "incoming_port {} is already claimed by stream {owner}",
-                    s.incoming_port
+                    "incoming_port {}/{} is already claimed by stream {owner}",
+                    s.incoming_port, spec.protocol
                 ),
             );
             continue;
         }
-        port_owner.insert(s.incoming_port, s.id);
-        out.runnable.insert(s.id, StreamSpec::from(s));
+        port_owner.insert(key, s.id);
+        out.runnable.insert(s.id, spec);
     }
     out
 }
@@ -172,7 +186,7 @@ pub fn diff(running: &BTreeMap<i64, StreamSpec>, want: &BTreeMap<i64, StreamSpec
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListenerStatus {
     Running,
-    /// Not running, by design (UDP, TLS, port conflict) — reason attached.
+    /// Not running, by design (TLS, port conflict) — reason attached.
     Blocked(String),
     /// Wanted to run but could not (bind failure, task exit) — reason.
     Failed(String),
@@ -458,6 +472,365 @@ async fn listener_main(
     log::info!("stream {id}: listener on :{} stopped", spec.incoming_port);
 }
 
+
+// ---------- UDP streams (phase 3) ----------
+
+/// One UDP client session: a dedicated connected upstream socket.
+/// Replies received on it can only belong to this client, so two
+/// clients can never receive each other's datagrams.
+struct UdpSession {
+    upstream: Arc<UdpSocket>,
+    last_seen: Arc<std::sync::Mutex<Instant>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+type UdpSessions = Arc<std::sync::Mutex<HashMap<SocketAddr, Arc<UdpSession>>>>;
+
+/// Drop sessions idle longer than `timeout`; returns how many were
+/// pruned. Pure over the map + clock so expiry is unit-testable.
+fn prune_expired_udp_sessions(
+    sessions: &mut HashMap<SocketAddr, Arc<UdpSession>>,
+    now: Instant,
+    timeout: Duration,
+) -> usize {
+    let before = sessions.len();
+    sessions.retain(|_, sess| {
+        let fresh = now.duration_since(*sess.last_seen.lock().unwrap()) < timeout;
+        if !fresh {
+            for task in &sess.tasks {
+                task.abort();
+            }
+        }
+        fresh
+    });
+    before - sessions.len()
+}
+
+/// Resolve + SSRF-pin the UDP upstream exactly like TCP streams:
+/// resolve once, check every address, connect to the pinned IP.
+async fn resolve_pinned_upstream(
+    id: i64,
+    spec: &StreamSpec,
+    allow_private: &AtomicBool,
+) -> Option<SocketAddr> {
+    let ips: Vec<IpAddr> = if let Ok(ip) = spec.forward_host.parse::<IpAddr>() {
+        vec![ip]
+    } else {
+        match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio::net::lookup_host((spec.forward_host.as_str(), spec.forward_port)),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => {
+                let mut ips: Vec<IpAddr> = Vec::new();
+                for addr in addrs {
+                    if !ips.contains(&addr.ip()) {
+                        ips.push(addr.ip());
+                    }
+                }
+                ips
+            }
+            _ => {
+                log::warn!(
+                    "stream {id}: UDP resolve {}:{} failed",
+                    spec.forward_host,
+                    spec.forward_port
+                );
+                return None;
+            }
+        }
+    };
+    match pinned_stream_ip(&ips, allow_private.load(Ordering::Relaxed)) {
+        Some(ip) => Some(SocketAddr::new(ip, spec.forward_port)),
+        None => {
+            log::warn!(
+                "stream {id}: refusing UDP session: {}:{} resolves to a                  loopback/private/link-local address (allow_private_upstreams is off)",
+                spec.forward_host,
+                spec.forward_port
+            );
+            None
+        }
+    }
+}
+
+/// Client-facing socket for one session, bound to the listen
+/// address (specific interface IP + incoming port, SO_REUSEADDR)
+/// and connected to the client. Replies then leave from the exact
+/// address the client sent to, and the client's later datagrams
+/// are delivered here directly (kernel picks the connected,
+/// most-specific socket) instead of the wildcard listener. This
+/// also keeps working where unconnected `send_to` is restricted.
+/// None = caller falls back to `send_to` on the listen socket.
+async fn udp_client_socket(client: SocketAddr, incoming_port: u16) -> Option<Arc<UdpSocket>> {
+    // Local interface IP the kernel would use toward this client.
+    let probe = UdpSocket::bind(if client.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    })
+    .await
+    .ok()?;
+    probe.connect(client).await.ok()?;
+    let local_ip = probe.local_addr().ok()?.ip();
+    drop(probe);
+    let raw = bind_reuse_udp(local_ip, incoming_port)?;
+    raw.set_nonblocking(true).ok()?;
+    let sock = UdpSocket::from_std(raw).ok()?;
+    sock.connect(client).await.ok()?;
+    Some(Arc::new(sock))
+}
+
+/// std UDP socket bound with SO_REUSEADDR (set before bind).
+fn bind_reuse_udp(ip: IpAddr, port: u16) -> Option<std::net::UdpSocket> {
+    use std::os::fd::FromRawFd;
+    let domain = if ip.is_ipv6() {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    };
+    let fd = unsafe { libc::socket(domain, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+    let on: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &on as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    let addr = SocketAddr::new(ip, port);
+    let (storage, len) = sockaddr_storage(&addr);
+    let rc = unsafe {
+        libc::bind(
+            fd,
+            &storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+            len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    Some(sock)
+}
+
+fn sockaddr_storage(addr: &SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    match addr {
+        SocketAddr::V4(v4) => {
+            let sin = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_in) };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = v4.port().to_be();
+            sin.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+            (storage, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
+        }
+        SocketAddr::V6(v6) => {
+            let sin6 = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_in6) };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = v6.port().to_be();
+            sin6.sin6_addr.s6_addr = v6.ip().octets();
+            sin6.sin6_scope_id = v6.scope_id();
+            (storage, std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)
+        }
+    }
+}
+
+/// Create the session for a new client (spawned so DNS resolution
+/// never head-of-line blocks other clients), flush the datagrams
+/// queued while it was pending, and start its reply pump.
+#[allow(clippy::too_many_arguments)]
+async fn open_udp_session(
+    id: i64,
+    spec: StreamSpec,
+    client: SocketAddr,
+    queued: Vec<Vec<u8>>,
+    listen_sock: Arc<UdpSocket>,
+    sessions: UdpSessions,
+    pending: Arc<std::sync::Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>>,
+    tracker: Arc<ConnTracker>,
+    allow_private: Arc<AtomicBool>,
+) {
+    let finish = |pending: &Arc<std::sync::Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>>| {
+        pending.lock().unwrap().remove(&client);
+    };
+    let Some(target) = resolve_pinned_upstream(id, &spec, &allow_private).await else {
+        finish(&pending);
+        return;
+    };
+    // Bind the family matching the pinned upstream.
+    let bind: SocketAddr = if target.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let upstream = match UdpSocket::bind(bind).await {
+        Ok(sock) => Arc::new(sock),
+        Err(e) => {
+            log::warn!("stream {id}: UDP upstream bind failed: {e}");
+            finish(&pending);
+            return;
+        }
+    };
+    if let Err(e) = upstream.connect(target).await {
+        log::warn!("stream {id}: UDP connect to {target} failed: {e}");
+        finish(&pending);
+        return;
+    }
+    let Some(guard) = tracker.try_track() else {
+        log::warn!("stream {id}: UDP session cap reached, refusing {client}");
+        finish(&pending);
+        return;
+    };
+    let last_seen = Arc::new(std::sync::Mutex::new(Instant::now()));
+    // Client-facing connected socket (see udp_client_socket);
+    // falls back to send_to on the listen socket when unavailable.
+    let client_sock = udp_client_socket(client, spec.incoming_port).await;
+    // Reply pump: upstream -> this client only. Holds the cap guard
+    // for the session's whole life.
+    let reply_sock = upstream.clone();
+    let reply_listen = listen_sock.clone();
+    let reply_client = client_sock.clone();
+    let reply_task = tokio::spawn(async move {
+        let _guard = guard;
+        let mut buf = vec![0u8; UDP_BUF];
+        loop {
+            match reply_sock.recv(&mut buf).await {
+                Ok(n) => {
+                    let sent = match &reply_client {
+                        Some(sock) => sock.send(&buf[..n]).await,
+                        None => reply_listen.send_to(&buf[..n], client).await,
+                    };
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut tasks = vec![reply_task];
+    // Client pump: datagrams the kernel delivers to the connected
+    // client socket (instead of the wildcard listener) go upstream.
+    if let Some(sock) = client_sock {
+        let upstream_fwd = upstream.clone();
+        let seen = last_seen.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut buf = vec![0u8; UDP_BUF];
+            loop {
+                match sock.recv(&mut buf).await {
+                    Ok(n) => {
+                        *seen.lock().unwrap() = Instant::now();
+                        if upstream_fwd.send(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }));
+    }
+    let session = Arc::new(UdpSession {
+        upstream: upstream.clone(),
+        last_seen,
+        tasks,
+    });
+    // Datagrams that arrived while resolving, plus the first one.
+    let mut all = queued;
+    if let Some(mut extra) = pending.lock().unwrap().remove(&client) {
+        all.append(&mut extra);
+    }
+    for dgram in &all {
+        let _ = upstream.send(dgram).await;
+    }
+    sessions.lock().unwrap().insert(client, session);
+    log::info!("stream {id}: UDP session {client} -> {target}");
+}
+
+async fn udp_listener_main(
+    id: i64,
+    spec: StreamSpec,
+    sock: Arc<UdpSocket>,
+    mut shutdown: watch::Receiver<bool>,
+    tracker: Arc<ConnTracker>,
+    allow_private: Arc<AtomicBool>,
+) {
+    let sessions: UdpSessions = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let pending: Arc<std::sync::Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut buf = vec![0u8; UDP_BUF];
+    let mut reaper = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        tokio::select! {
+            recv = sock.recv_from(&mut buf) => {
+                let (n, client) = match recv {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::warn!("stream {id}: UDP recv on :{} failed: {e}", spec.incoming_port);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let existing = sessions.lock().unwrap().get(&client).cloned();
+                if let Some(sess) = existing {
+                    *sess.last_seen.lock().unwrap() = Instant::now();
+                    let _ = sess.upstream.send(&buf[..n]).await;
+                    continue;
+                }
+                // New client: queue while its session resolves.
+                let mut pend = pending.lock().unwrap();
+                if let Some(queue) = pend.get_mut(&client) {
+                    if queue.len() < 16 {
+                        queue.push(buf[..n].to_vec());
+                    }
+                    continue;
+                }
+                pend.insert(client, Vec::new());
+                drop(pend);
+                tokio::spawn(open_udp_session(
+                    id,
+                    spec.clone(),
+                    client,
+                    vec![buf[..n].to_vec()],
+                    sock.clone(),
+                    sessions.clone(),
+                    pending.clone(),
+                    tracker.clone(),
+                    allow_private.clone(),
+                ));
+            }
+            _ = reaper.tick() => {
+                let pruned = prune_expired_udp_sessions(
+                    &mut sessions.lock().unwrap(),
+                    Instant::now(),
+                    UDP_IDLE_TIMEOUT,
+                );
+                if pruned > 0 {
+                    log::info!("stream {id}: pruned {pruned} idle UDP session(s)");
+                }
+            }
+            _ = shutdown.changed() => break,
+        }
+    }
+    // Stop: abort every reply pump and drop the sockets.
+    let drained: Vec<Arc<UdpSession>> = sessions
+        .lock()
+        .unwrap()
+        .drain()
+        .map(|(_, sess)| sess)
+        .collect();
+    for sess in drained {
+        for task in &sess.tasks {
+            task.abort();
+        }
+    }
+    log::info!("stream {id}: UDP listener on :{} stopped", spec.incoming_port);
+}
+
 /// Bind and spawn one listener. Bind failure is returned synchronously so
 /// the manager can record an accurate status immediately.
 async fn start_listener(
@@ -466,6 +839,36 @@ async fn start_listener(
     allow_private: Arc<AtomicBool>,
 ) -> Result<RunningListener, String> {
     let addr = format!("0.0.0.0:{}", spec.incoming_port);
+    let (shutdown, rx) = watch::channel(false);
+    let tracker = ConnTracker::new();
+    if spec.protocol == "udp" {
+        // SO_REUSEADDR so per-session client sockets can bind the
+        // specific interface address on the same port.
+        let raw = bind_reuse_udp(IpAddr::from([0, 0, 0, 0]), spec.incoming_port)
+            .ok_or_else(|| format!("bind {addr}/udp: {}", std::io::Error::last_os_error()))?;
+        raw.set_nonblocking(true)
+            .map_err(|e| format!("bind {addr}/udp: {e}"))?;
+        let sock = UdpSocket::from_std(raw).map_err(|e| format!("bind {addr}/udp: {e}"))?;
+        log::info!(
+            "stream {id}: listening on :{}/udp -> {}:{}",
+            spec.incoming_port,
+            spec.forward_host,
+            spec.forward_port
+        );
+        let handle = tokio::spawn(udp_listener_main(
+            id,
+            spec.clone(),
+            Arc::new(sock),
+            rx,
+            tracker,
+            allow_private,
+        ));
+        return Ok(RunningListener {
+            spec,
+            shutdown,
+            handle,
+        });
+    }
     let listener = TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
@@ -475,8 +878,6 @@ async fn start_listener(
         spec.forward_host,
         spec.forward_port
     );
-    let (shutdown, rx) = watch::channel(false);
-    let tracker = ConnTracker::new();
     let handle = tokio::spawn(listener_main(
         id,
         spec.clone(),
@@ -591,7 +992,7 @@ async fn run_loop(store: Arc<Store>, statuses: Arc<RwLock<BTreeMap<i64, Listener
             }
         }
 
-        // Blocked streams (UDP / TLS / port conflict): record the status
+        // Blocked streams (TLS / port conflict): record the status
         // and log it — once per change, never silently, never spammed.
         for (id, reason) in &plan.blocked {
             let new = ListenerStatus::Blocked(reason.clone());
@@ -661,6 +1062,7 @@ mod tests {
     fn spec(port: u16) -> StreamSpec {
         StreamSpec {
             incoming_port: port,
+            protocol: "tcp".to_string(),
             forward_host: "127.0.0.1".to_string(),
             forward_port: 9000,
         }
@@ -675,11 +1077,21 @@ mod tests {
     }
 
     #[test]
-    fn plan_blocks_udp_explicitly() {
-        let p = plan(&[stream(1, 5001, "udp", true)]);
-        assert!(p.runnable.is_empty());
-        let reason = p.blocked.get(&1).expect("udp stream must be blocked");
-        assert!(reason.contains("not supported"), "reason: {reason}");
+    fn plan_udp_runnable_and_protocol_port_spaces() {
+        // UDP is runnable (phase 3), case-insensitively.
+        let p = plan(&[stream(1, 5001, "UDP", true)]);
+        assert_eq!(p.runnable[&1].protocol, "udp");
+        assert!(p.blocked.is_empty());
+        // TCP and UDP may share an incoming port.
+        let p = plan(&[stream(1, 5001, "tcp", true), stream(2, 5001, "udp", true)]);
+        assert_eq!(p.runnable.len(), 2);
+        // Same protocol + port: lowest id wins, loser blocked.
+        let p = plan(&[stream(7, 5001, "udp", true), stream(3, 5001, "udp", true)]);
+        assert!(p.runnable.contains_key(&3));
+        assert!(p.blocked.get(&7).unwrap().contains("stream 3"));
+        // Unknown protocols stay blocked with an explicit reason.
+        let p = plan(&[stream(1, 5001, "sctp", true)]);
+        assert!(p.blocked.get(&1).unwrap().contains("not supported"));
     }
 
     #[test]
@@ -810,6 +1222,7 @@ mod tests {
         let allow_private = Arc::new(AtomicBool::new(false));
         let spec = StreamSpec {
             incoming_port: listen_port,
+            protocol: "tcp".to_string(),
             forward_host: "127.0.0.1".to_string(),
             forward_port: echo_port,
         };
@@ -880,6 +1293,7 @@ mod tests {
 
         let spec = StreamSpec {
             incoming_port: listen_port,
+            protocol: "tcp".to_string(),
             forward_host: "127.0.0.1".to_string(),
             forward_port: echo_port,
         };
@@ -904,4 +1318,118 @@ mod tests {
         stop_listener(99, running).await;
         assert!(TcpStream::connect(("127.0.0.1", listen_port)).await.is_err());
     }
+    /// Live UDP fixture: echo upstream, two simultaneous clients
+    /// through one stream listener — replies must reach the right
+    /// client with the right payload, never crossed.
+    #[tokio::test]
+    async fn udp_echo_two_clients_no_crossover() {
+        // Echo upstream with a connected socket per peer (the same
+        // pattern the proxy itself uses; unconnected send_to is
+        // restricted in some sandboxes).
+        let echo_raw = bind_reuse_udp(IpAddr::from([127, 0, 0, 1]), 0).unwrap();
+        echo_raw.set_nonblocking(true).unwrap();
+        let echo = UdpSocket::from_std(echo_raw).unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, peer) = echo.recv_from(&mut buf).await.unwrap();
+                let first = buf[..n].to_vec();
+                tokio::spawn(async move {
+                    let raw = bind_reuse_udp(IpAddr::from([127, 0, 0, 1]), echo_port).unwrap();
+                    raw.set_nonblocking(true).unwrap();
+                    let sock = UdpSocket::from_std(raw).unwrap();
+                    sock.connect(peer).await.unwrap();
+                    // Tag replies so a crossed session is visible.
+                    let mut reply = b"echo:".to_vec();
+                    reply.extend_from_slice(&first);
+                    let _ = sock.send(&reply).await;
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        match sock.recv(&mut buf).await {
+                            Ok(n) => {
+                                let mut reply = b"echo:".to_vec();
+                                reply.extend_from_slice(&buf[..n]);
+                                if sock.send(&reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+        });
+        let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let spec = StreamSpec {
+            incoming_port: listen_port,
+            protocol: "udp".to_string(),
+            forward_host: "127.0.0.1".to_string(),
+            forward_port: echo_port,
+        };
+        let running = start_listener(97, spec, Arc::new(AtomicBool::new(true)))
+            .await
+            .expect("udp listener binds");
+
+        let c1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c1.connect(("127.0.0.1", listen_port)).await.unwrap();
+        c2.connect(("127.0.0.1", listen_port)).await.unwrap();
+        c1.send(b"alpha").await.unwrap();
+        c2.send(b"beta-beta").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(5), c1.recv(&mut buf))
+            .await
+            .expect("c1 reply in time")
+            .unwrap();
+        assert_eq!(&buf[..n], b"echo:alpha");
+        let n = tokio::time::timeout(Duration::from_secs(5), c2.recv(&mut buf))
+            .await
+            .expect("c2 reply in time")
+            .unwrap();
+        assert_eq!(&buf[..n], b"echo:beta-beta");
+        // Second round reuses the sessions.
+        c2.send(b"again").await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(5), c2.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"echo:again");
+
+        stop_listener(97, running).await;
+    }
+
+    #[tokio::test]
+    async fn udp_session_prune_expired_only() {
+        let mk = |age: Duration| {
+            let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_nonblocking(true).unwrap();
+            Arc::new(UdpSession {
+                upstream: Arc::new(UdpSocket::from_std(sock).unwrap()),
+                last_seen: Arc::new(std::sync::Mutex::new(Instant::now() - age)),
+                tasks: vec![tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_secs(60)).await
+                })],
+            })
+        };
+        let mut sessions: HashMap<SocketAddr, Arc<UdpSession>> = HashMap::new();
+        sessions.insert("127.0.0.1:1001".parse().unwrap(), mk(Duration::from_secs(400)));
+        sessions.insert("127.0.0.1:1002".parse().unwrap(), mk(Duration::from_secs(10)));
+        let pruned = prune_expired_udp_sessions(
+            &mut sessions,
+            Instant::now(),
+            UDP_IDLE_TIMEOUT,
+        );
+        assert_eq!(pruned, 1);
+        assert!(sessions.contains_key(&"127.0.0.1:1002".parse().unwrap()));
+        for sess in sessions.values() {
+            for task in &sess.tasks {
+                task.abort();
+            }
+        }
+    }
+
 }

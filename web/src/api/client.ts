@@ -691,10 +691,20 @@ export const api = {
 	aiDeleteConversation: async (id: number) => {
 		await request(`/ai/conversations/${id}`, { method: "DELETE" });
 	},
-	aiChat: (body: { conversation_id?: number; provider_id?: number; message: string }) =>
-		request<AiChatReply>("/ai/chat", { method: "POST", body: JSON.stringify(body) }),
-	aiChatConfirm: (body: { conversation_id: number; action_id: string; approve: boolean }) =>
-		request<AiChatReply>("/ai/chat/confirm", { method: "POST", body: JSON.stringify(body) }),
+	aiChat: (
+		body: { conversation_id?: number; provider_id?: number; message: string },
+		signal?: AbortSignal,
+	) =>
+		request<AiChatReply>("/ai/chat", { method: "POST", body: JSON.stringify(body), signal }),
+	aiChatConfirm: (
+		body: { conversation_id: number; action_id: string; approve: boolean },
+		signal?: AbortSignal,
+	) =>
+		request<AiChatReply>("/ai/chat/confirm", {
+			method: "POST",
+			body: JSON.stringify(body),
+			signal,
+		}),
 };
 
 /* ---------- Cloudflare ---------- */

@@ -450,6 +450,14 @@ pub struct Ctx {
     /// in request_cache_filter and filled by Pingora.
     http_cache_enabled: bool,
     http_cache_ttl_secs: u32,
+    /// Phase 3 upstream protocol/pool tuning captured at routing.
+    upstream_tuning: UpstreamTuning,
+    /// This request is gRPC (host toggle on + application/grpc):
+    /// cache and body compression bypass, trailers pass through.
+    grpc_request: bool,
+    /// WebSocket upgrade request: never forced onto h2 upstream
+    /// (upgrade semantics are HTTP/1.1 here).
+    websocket_upgrade: bool,
     cache_key: Option<String>,
     cache_host_id: i64,
     /// X-PPM-Cache value for this response (HIT/MISS/BYPASS),
@@ -914,16 +922,107 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// legitimately idle between messages/pings far longer than 30s.
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(96);
 
+/// Per-host upstream protocol + pool tuning (phase 3), captured
+/// from the ProxyHost at routing time. Zero timeouts/pool mean the
+/// built-in defaults, so a host without the new fields produces a
+/// peer identical to pre-phase-3.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct UpstreamTuning {
+    http2: bool,
+    grpc: bool,
+    connect_timeout_secs: u32,
+    read_timeout_secs: u32,
+    idle_timeout_secs: u32,
+    tcp_keepalive_secs: u32,
+    pool_size: u32,
+}
+
+impl From<&ProxyHost> for UpstreamTuning {
+    fn from(h: &ProxyHost) -> Self {
+        UpstreamTuning {
+            http2: h.upstream_http2,
+            grpc: h.upstream_grpc,
+            connect_timeout_secs: h.upstream_connect_timeout_secs,
+            read_timeout_secs: h.upstream_read_timeout_secs,
+            idle_timeout_secs: h.upstream_idle_timeout_secs,
+            tcp_keepalive_secs: h.upstream_tcp_keepalive_secs,
+            pool_size: h.upstream_pool_size,
+        }
+    }
+}
+
+/// gRPC request detection: only on hosts with the gRPC toggle, and
+/// only for the gRPC media type (application/grpc, +proto/+json).
+fn is_grpc_content_type(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let ty = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        ty == "application/grpc" || ty.starts_with("application/grpc+")
+    })
+}
+
 fn apply_peer_timeouts(peer: &mut HttpPeer, websocket_support: bool) {
-    peer.options.connection_timeout = Some(CONNECT_TIMEOUT);
-    peer.options.total_connection_timeout = Some(TOTAL_CONNECT_TIMEOUT);
-    peer.options.read_timeout = Some(if websocket_support {
+    apply_peer_options(peer, websocket_support, false, &UpstreamTuning::default());
+}
+
+/// Apply timeouts, ALPN and pool tuning to an upstream peer.
+/// `websocket_upgrade` requests stay on HTTP/1.1 even on h2 hosts.
+fn apply_peer_options(
+    peer: &mut HttpPeer,
+    websocket_support: bool,
+    websocket_upgrade: bool,
+    tuning: &UpstreamTuning,
+) {
+    let connect = if tuning.connect_timeout_secs > 0 {
+        Duration::from_secs(tuning.connect_timeout_secs as u64)
+    } else {
+        CONNECT_TIMEOUT
+    };
+    peer.options.connection_timeout = Some(connect);
+    // Total connect (incl. TLS) keeps the default headroom over the
+    // per-host connect timeout, never below the built-in ladder.
+    peer.options.total_connection_timeout = Some(
+        TOTAL_CONNECT_TIMEOUT.max(connect + Duration::from_secs(4)),
+    );
+    peer.options.read_timeout = Some(if tuning.read_timeout_secs > 0 {
+        Duration::from_secs(tuning.read_timeout_secs as u64)
+    } else if websocket_support {
         WS_READ_TIMEOUT
     } else {
         READ_TIMEOUT
     });
     peer.options.write_timeout = Some(Duration::from_secs(96));
-    peer.options.idle_timeout = Some(Duration::from_secs(126));
+    peer.options.idle_timeout = Some(if tuning.idle_timeout_secs > 0 {
+        Duration::from_secs(tuning.idle_timeout_secs as u64)
+    } else {
+        Duration::from_secs(126)
+    });
+    if tuning.tcp_keepalive_secs > 0 {
+        let idle = Duration::from_secs(tuning.tcp_keepalive_secs as u64);
+        peer.options.tcp_keepalive = Some(pingora::protocols::TcpKeepalive {
+            idle,
+            interval: idle,
+            count: 5,
+            #[cfg(target_os = "linux")]
+            user_timeout: Duration::ZERO,
+        });
+    }
+    if (tuning.http2 || tuning.grpc) && !websocket_upgrade {
+        // Strict h2: ALPN h2 on TLS upstreams, h2c
+        // prior-knowledge on plaintext (use_tls=false). No h1
+        // fallback — the operator opted into an h2 origin, and a
+        // silent downgrade would break gRPC trailers.
+        peer.options.alpn = pingora::protocols::ALPN::H2;
+        if tuning.pool_size > 0 {
+            // Pingora's keepalive pool size is server-global
+            // (ServerConf), not per-peer; the per-host pool size
+            // caps concurrent h2 streams on each pooled
+            // connection instead (see ROADMAP phase 3).
+            peer.options.max_h2_streams = tuning.pool_size as usize;
+        }
+        // Keep pooled h2 connections alive with periodic pings so
+        // idle-timeout reuse actually survives NAT/LB idle drops.
+        peer.options.h2_ping_interval = Some(Duration::from_secs(30));
+    }
 }
 
 // ---------- LB connect retry (D4) ----------
@@ -1506,6 +1605,9 @@ impl ProxyHttp for ManagerProxy {
             cache_headers_enabled: true,
             http_cache_enabled: false,
             http_cache_ttl_secs: 300,
+            upstream_tuning: UpstreamTuning::default(),
+            grpc_request: false,
+            websocket_upgrade: false,
             cache_key: None,
             cache_host_id: 0,
             cache_status: None,
@@ -1901,6 +2003,14 @@ impl ProxyHttp for ManagerProxy {
         ctx.cache_headers_enabled = entry.cache_headers_enabled;
         ctx.http_cache_enabled = entry.http_cache_enabled;
         ctx.http_cache_ttl_secs = entry.http_cache_ttl_secs.clamp(1, 86400);
+        ctx.upstream_tuning = UpstreamTuning::from(&entry);
+        ctx.grpc_request = entry.upstream_grpc
+            && is_grpc_content_type(header_str(session, "content-type").as_deref());
+        ctx.websocket_upgrade = session
+            .get_header(http::header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false);
         ctx.branding_enabled = entry.branding_enabled;
         ctx.branding_title_from = entry.branding_title_from.clone();
         ctx.branding_title_to = entry.branding_title_to.clone();
@@ -1929,6 +2039,7 @@ impl ProxyHttp for ManagerProxy {
         // capture the key here — Pingora's cache lookup runs
         // after request_filter via request_cache_filter.
         if ctx.http_cache_enabled
+            && !ctx.grpc_request
             && httpcache::enabled()
             && !panel_managed
             && entry.access_list_id.is_none()
@@ -2215,7 +2326,7 @@ impl ProxyHttp for ManagerProxy {
                 String::new()
             };
             let mut peer = Box::new(HttpPeer::new(SocketAddr::new(ip, cand.port), use_tls, sni));
-            apply_peer_timeouts(&mut peer, ctx.websocket_support);
+            apply_peer_options(&mut peer, ctx.websocket_support, ctx.websocket_upgrade, &ctx.upstream_tuning);
             return Ok(peer);
         }
         if saw_dns_failure {
@@ -2250,6 +2361,7 @@ impl ProxyHttp for ManagerProxy {
             && ctx.request_accepts_html
             && branding::may_be_html_path(&ctx.request_path);
         if (ctx.compression_enabled
+            && !ctx.grpc_request
             && !ctx.request_has_authorization
             && !ctx.request_has_cookie
             && compress::negotiate(ctx.accept_encoding.as_deref()).is_some())
@@ -2293,7 +2405,7 @@ impl ProxyHttp for ManagerProxy {
         // Cache-header rules: only inject when the upstream set no
         // Cache-Control and the response is not an API/auth answer
         // (compress::cache_control_to_inject enforces all of it).
-        if ctx.cache_headers_enabled {
+        if ctx.cache_headers_enabled && !ctx.grpc_request {
             let other_cache_headers = ["expires", "pragma", "surrogate-control", "vary"]
                 .iter()
                 .any(|h| upstream_response.headers.contains_key(*h));
@@ -2321,6 +2433,7 @@ impl ProxyHttp for ManagerProxy {
         let content_encoding = header(upstream_response, "content-encoding");
         let cache_control = header(upstream_response, "cache-control");
         let compressible = ctx.compression_enabled
+            && !ctx.grpc_request
             && compress::should_compress(
                 &ctx.request_method,
                 status,
@@ -2879,6 +2992,13 @@ mod tests {
             cache_headers_enabled: true,
             http_cache_enabled: false,
             http_cache_ttl_secs: 300,
+            upstream_http2: false,
+            upstream_grpc: false,
+            upstream_connect_timeout_secs: 0,
+            upstream_read_timeout_secs: 0,
+            upstream_idle_timeout_secs: 0,
+            upstream_tcp_keepalive_secs: 0,
+            upstream_pool_size: 0,
             enabled: true,
             created_at: 0,
             updated_at: 0,
@@ -3434,6 +3554,58 @@ mod tests {
             peer.options.connection_timeout,
             Some(Duration::from_secs(5))
         );
+    }
+
+    #[test]
+    fn peer_options_phase3_tuning() {
+        use pingora::protocols::ALPN;
+        let addr: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        // Default tuning: exact pre-phase-3 peer (h1, no keepalive).
+        let mut peer = HttpPeer::new(addr, true, "example.com".to_string());
+        apply_peer_options(&mut peer, false, false, &UpstreamTuning::default());
+        assert!(matches!(peer.options.alpn, ALPN::H1));
+        assert!(peer.options.tcp_keepalive.is_none());
+        assert_eq!(peer.options.idle_timeout, Some(Duration::from_secs(126)));
+
+        // h2 + pool tuning reflected in peer options.
+        let tuning = UpstreamTuning {
+            http2: true,
+            grpc: false,
+            connect_timeout_secs: 3,
+            read_timeout_secs: 45,
+            idle_timeout_secs: 600,
+            tcp_keepalive_secs: 60,
+            pool_size: 32,
+        };
+        let mut peer = HttpPeer::new(addr, false, String::new());
+        apply_peer_options(&mut peer, false, false, &tuning);
+        assert!(matches!(peer.options.alpn, ALPN::H2));
+        assert_eq!(peer.options.connection_timeout, Some(Duration::from_secs(3)));
+        assert_eq!(peer.options.read_timeout, Some(Duration::from_secs(45)));
+        assert_eq!(peer.options.idle_timeout, Some(Duration::from_secs(600)));
+        assert_eq!(peer.options.max_h2_streams, 32);
+        let ka = peer.options.tcp_keepalive.expect("keepalive set");
+        assert_eq!(ka.idle, Duration::from_secs(60));
+
+        // gRPC implies h2; a WebSocket upgrade never does.
+        let grpc = UpstreamTuning { grpc: true, ..Default::default() };
+        let mut peer = HttpPeer::new(addr, false, String::new());
+        apply_peer_options(&mut peer, false, false, &grpc);
+        assert!(matches!(peer.options.alpn, ALPN::H2));
+        let mut peer = HttpPeer::new(addr, false, String::new());
+        apply_peer_options(&mut peer, true, true, &tuning);
+        assert!(matches!(peer.options.alpn, ALPN::H1));
+        assert_eq!(peer.options.read_timeout, Some(Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn grpc_content_type_detection() {
+        assert!(is_grpc_content_type(Some("application/grpc")));
+        assert!(is_grpc_content_type(Some("application/grpc+proto")));
+        assert!(is_grpc_content_type(Some("Application/GRPC; charset=utf-8")));
+        assert!(!is_grpc_content_type(Some("application/json")));
+        assert!(!is_grpc_content_type(Some("application/grpc-web")));
+        assert!(!is_grpc_content_type(None));
     }
 
     #[test]

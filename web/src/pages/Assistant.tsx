@@ -33,11 +33,13 @@ import {
 import {
 	AssistantChatMessage,
 	AssistantLoadingOlder,
-	AssistantPendingActionCard,
+	AssistantPendingGroupCard,
+	groupPendingActions,
 	isVisibleAssistantMessage,
 	useAssistantSmoothScroll,
 	type AssistantPendingState,
 } from "../components/AssistantWidget";
+import { ListPaginationFooter, useListPagination } from "../components/ListPagination";
 import { Button, ConfirmDialog, FieldLabel, Input, SelectField, Switch } from "../components/primitives";
 import { EmptyState, ErrorState, PageHeader } from "../components/ui";
 import { localeMeta, useLocale } from "../context/LocaleContext";
@@ -95,6 +97,7 @@ export function AssistantPage() {
 		transcriptScrollRef,
 		Boolean(transcript) && !transcriptLoading,
 	);
+	const conversationsPage = useListPagination(conversations);
 
 	const load = useCallback(async () => {
 		setState("loading");
@@ -122,10 +125,18 @@ export function AssistantPage() {
 				if (seq !== openSeqRef.current) return; // a newer open won
 				initialScrollForRef.current = null;
 				setTranscript(conv);
+				const visible = conv.messages.filter(isVisibleAssistantMessage);
+				const anchored = new Map<string, { seq: number; anchor: string }>();
+				visible.forEach((m, i) => {
+					for (const action of m.pending_actions ?? [])
+						anchored.set(action.action_id, { seq: i * 2 + 1, anchor: String(m.id) });
+				});
 				setPending(
 					(conv.pending_actions ?? []).map((action) => ({
 						action,
 						status: "pending" as const,
+						seq: anchored.get(action.action_id)?.seq ?? -1,
+						anchor: anchored.get(action.action_id)?.anchor,
 					})),
 				);
 				setHasMore(Boolean(conv.has_more));
@@ -175,13 +186,33 @@ export function AssistantPage() {
 					oldest_id: conv.oldest_id,
 				};
 			});
+			const olderVisible = conv.messages.filter(isVisibleAssistantMessage);
+			const anchored = new Map<string, { seq: number; anchor: string }>();
+			olderVisible.forEach((m, i) => {
+				for (const action of m.pending_actions ?? [])
+					anchored.set(action.action_id, {
+						seq: (i - olderVisible.length) * 2 + 1,
+						anchor: String(m.id),
+					});
+			});
 			setPending((prev) => {
 				const seen = new Set(prev.map((entry) => entry.action.action_id));
+				const updated = prev.map((entry) => {
+					const found = anchored.get(entry.action.action_id);
+					return found && entry.seq < 0 && entry.anchor == null
+						? { ...entry, ...found }
+						: entry;
+				});
 				return [
-					...prev,
+					...updated,
 					...(conv.pending_actions ?? [])
 						.filter((action) => !seen.has(action.action_id))
-						.map((action) => ({ action, status: "pending" as const })),
+						.map((action) => ({
+							action,
+							status: "pending" as const,
+							seq: anchored.get(action.action_id)?.seq ?? -1,
+							anchor: anchored.get(action.action_id)?.anchor,
+						})),
 				];
 			});
 			setHasMore(Boolean(conv.has_more));
@@ -227,69 +258,77 @@ export function AssistantPage() {
 		return () => viewport.removeEventListener("scroll", onScroll);
 	}, [hasMore, loadOlder, transcript, transcriptLoading]);
 
-	const decidePending = async (entry: AssistantPendingState, approve: boolean) => {
-		if (!transcript || entry.status !== "pending") return;
+	/* One decision for a group of similar proposals; each action is
+	   confirmed in turn and continuation replies append below the card. */
+	const decideGroup = async (entries: AssistantPendingState[], approve: boolean) => {
+		if (!transcript || entries.some((entry) => entry.status !== "pending")) return;
+		const ids = new Set(entries.map((entry) => entry.action.action_id));
 		setPending((prev) =>
-			prev.map((item) =>
-				item.action.action_id === entry.action.action_id
-					? { ...item, status: "busy" }
-					: item,
-			),
+			prev.map((item) => (ids.has(item.action.action_id) ? { ...item, status: "busy" } : item)),
 		);
-		try {
-			const reply = await api.aiChatConfirm({
-				conversation_id: transcript.id,
-				action_id: entry.action.action_id,
-				approve,
-			});
-			setPending((prev) => {
-				const decided = prev.map((item) =>
-					item.action.action_id === entry.action.action_id
-						? { ...item, status: approve ? ("approved" as const) : ("rejected" as const) }
-						: item,
+		for (const entry of entries) {
+			try {
+				const reply = await api.aiChatConfirm({
+					conversation_id: transcript.id,
+					action_id: entry.action.action_id,
+					approve,
+				});
+				const replyId = -Date.now() - Math.floor(Math.random() * 1000);
+				setPending((prev) => {
+					const decided = prev.map((item) =>
+						item.action.action_id === entry.action.action_id
+							? { ...item, status: approve ? ("approved" as const) : ("rejected" as const) }
+							: item,
+					);
+					const seen = new Set(decided.map((item) => item.action.action_id));
+					return [
+						...decided,
+						...(reply.pending_actions ?? [])
+							.filter((action) => !seen.has(action.action_id))
+							.map((action) => ({
+								action,
+								status: "pending" as const,
+								seq: Number.MAX_SAFE_INTEGER,
+								anchor: String(replyId),
+							})),
+					];
+				});
+				if (reply.reply.trim()) {
+					setTranscript((prev) =>
+						prev
+							? {
+									...prev,
+									messages: [
+										...prev.messages,
+										{
+											id: replyId,
+											role: "assistant",
+											content: reply.reply,
+											created_at: Math.floor(Date.now() / 1000),
+										},
+									],
+								}
+							: prev,
+					);
+				}
+				if (
+					reply.navigate_to &&
+					reply.navigate_to.startsWith("/") &&
+					!reply.navigate_to.startsWith("//")
+				) {
+					navigate(reply.navigate_to);
+				}
+			} catch (e) {
+				setPending((prev) =>
+					prev.map((item) =>
+						ids.has(item.action.action_id) && item.status === "busy"
+							? { ...item, status: "pending" }
+							: item,
+					),
 				);
-				const seen = new Set(decided.map((item) => item.action.action_id));
-				return [
-					...decided,
-					...(reply.pending_actions ?? [])
-						.filter((action) => !seen.has(action.action_id))
-						.map((action) => ({ action, status: "pending" as const })),
-				];
-			});
-			if (reply.reply.trim()) {
-				setTranscript((prev) =>
-					prev
-						? {
-								...prev,
-								messages: [
-									...prev.messages,
-									{
-										id: -Date.now(),
-										role: "assistant",
-										content: reply.reply,
-										created_at: Math.floor(Date.now() / 1000),
-									},
-								],
-							}
-						: prev,
-				);
+				toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
+				break;
 			}
-			if (
-				reply.navigate_to &&
-				reply.navigate_to.startsWith("/") &&
-				!reply.navigate_to.startsWith("//")
-			) {
-				navigate(reply.navigate_to);
-			}
-		} catch (e) {
-			setPending((prev) =>
-				prev.map((item) =>
-					item.action.action_id === entry.action.action_id
-						? { ...item, status: "pending" }
-						: item,
-				),
-			);
-			toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
 		}
 	};
 
@@ -358,8 +397,9 @@ export function AssistantPage() {
 									{conversations.length === 0 ? (
 										<EmptyState text={t("assistantArchiveEmpty")} description={t("assistantArchiveEmptyDesc")} />
 									) : (
+										<>
 										<ul className="divide-y">
-											{conversations.map((c) => (
+											{conversationsPage.paged.map((c) => (
 												<li key={c.id}>
 													<div
 														className={`flex items-start gap-2 rounded-[9px] px-2.5 py-2.5 ${
@@ -401,6 +441,13 @@ export function AssistantPage() {
 												</li>
 											))}
 										</ul>
+											<ListPaginationFooter
+												page={conversationsPage.page}
+												totalPages={conversationsPage.totalPages}
+												total={conversationsPage.total}
+												onPage={conversationsPage.setPage}
+											/>
+											</>
 									)}
 								</FramePanel>
 							</Frame>
@@ -439,29 +486,67 @@ export function AssistantPage() {
 												className="max-h-[min(648px,72dvh)] overflow-y-auto overscroll-y-contain pe-1"
 											>
 												<div className="flex flex-col gap-3 py-1">
-													{transcript.messages
-														.filter(isVisibleAssistantMessage)
-														.map((m, i, arr) => (
-															<AssistantChatMessage
-																key={m.id}
-																role={m.role as "user" | "assistant"}
-																content={m.content}
-																author={t("assistant")}
-																grouped={i > 0 && arr[i - 1].role === m.role}
-																createdAt={m.created_at}
-																timestampWithDate
-															/>
-														))}
-													{pending.map((entry) => (
-														<AssistantPendingActionCard
-															key={entry.action.action_id}
-															entry={entry}
-															author={t("assistant")}
-															onDecide={(item, approve) =>
-																void decidePending(item, approve)
-															}
-														/>
-													))}
+													{(() => {
+														const visible = transcript.messages.filter(
+															isVisibleAssistantMessage,
+														);
+														const indexById = new Map(
+															visible.map((m, i) => [String(m.id), i]),
+														);
+														const timeline = [
+															...visible.map((m, i) => ({
+																kind: "message" as const,
+																seq: i * 2,
+																message: m,
+															})),
+															...groupPendingActions(pending).map((entries) => {
+																const anchorIndex =
+																	entries[0].anchor != null
+																		? indexById.get(entries[0].anchor)
+																		: undefined;
+																return {
+																	kind: "pending" as const,
+																	seq:
+																		anchorIndex != null
+																			? anchorIndex * 2 + 1
+																			: Math.min(...entries.map((e) => e.seq)),
+																	entries,
+																};
+															}),
+														].sort((a, b) => a.seq - b.seq);
+														return timeline.map((item, i) =>
+															item.kind === "message" ? (
+																<AssistantChatMessage
+																	key={item.message.id}
+																	role={item.message.role as "user" | "assistant"}
+																	content={item.message.content}
+																	author={t("assistant")}
+																	grouped={
+																		i > 0 &&
+																		timeline[i - 1].kind === "message" &&
+																		(
+																			timeline[i - 1] as {
+																				message: (typeof visible)[number];
+																			}
+																		).message.role === item.message.role
+																	}
+																	createdAt={item.message.created_at}
+																	timestampWithDate
+																/>
+															) : (
+																<AssistantPendingGroupCard
+																	key={item.entries
+																		.map((e) => e.action.action_id)
+																		.join(",")}
+																	entries={item.entries}
+																	author={t("assistant")}
+																	onDecide={(entries, approve) =>
+																		void decideGroup(entries, approve)
+																	}
+																/>
+															),
+														);
+													})()}
 												</div>
 											</div>
 										</div>
@@ -505,6 +590,7 @@ function ProvidersSection({
 	onChanged: () => Promise<void>;
 }) {
 	const { t } = useLocale();
+	const providersPage = useListPagination(providers, 6);
 	return (
 		<Frame>
 			<FrameHeader>
@@ -515,11 +601,17 @@ function ProvidersSection({
 			</FrameHeader>
 			<FramePanel>
 				<div className="grid items-start gap-[18px] xl:grid-cols-2">
-					{providers.map((p) => (
+					{providersPage.paged.map((p) => (
 						<ProviderCard key={p.id} provider={p} onChanged={onChanged} />
 					))}
 					<AddProviderCard onChanged={onChanged} />
 				</div>
+				<ListPaginationFooter
+					page={providersPage.page}
+					totalPages={providersPage.totalPages}
+					total={providersPage.total}
+					onPage={providersPage.setPage}
+				/>
 			</FramePanel>
 		</Frame>
 	);

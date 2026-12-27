@@ -677,6 +677,20 @@ pub(crate) fn prepare(
             }
             // HTTP cache TTL: 1s..=1day.
             h.http_cache_ttl_secs = h.http_cache_ttl_secs.clamp(1, 86400);
+            // Phase 3 upstream pool tuning: 0 = built-in default;
+            // absurd values are refused, not silently clamped, so
+            // the panel shows the operator their mistake.
+            for (field, value, max) in [
+                ("upstream_connect_timeout_secs", h.upstream_connect_timeout_secs, 120),
+                ("upstream_read_timeout_secs", h.upstream_read_timeout_secs, 86_400),
+                ("upstream_idle_timeout_secs", h.upstream_idle_timeout_secs, 86_400),
+                ("upstream_tcp_keepalive_secs", h.upstream_tcp_keepalive_secs, 86_400),
+                ("upstream_pool_size", h.upstream_pool_size, 10_000),
+            ] {
+                if value > max {
+                    return Err(format!("{field}: must be 0 (default) or 1-{max}"));
+                }
+            }
             if h.geo_rules.len() > 32 {
                 return Err("geo_rules: at most 32 rules".into());
             }
@@ -726,13 +740,12 @@ pub(crate) fn prepare(
                 return Err(e);
             }
             validate::port(h.forward_port as u32)?;
-            // D2: UDP and TLS-terminating streams are not implemented;
-            // reject at create/update instead of accepting a dead stream.
-            if h.protocol == "udp" {
-                return Err("protocol: udp streams are not supported yet; use tcp".into());
-            }
-            if h.protocol != "tcp" {
-                return Err("protocol: must be tcp".into());
+            // Phase 3: TCP and UDP streams both run; TLS-terminating
+            // streams are still not implemented and are rejected at
+            // create/update instead of accepting a dead stream.
+            h.protocol = h.protocol.trim().to_ascii_lowercase();
+            if !["tcp", "udp"].contains(&h.protocol.as_str()) {
+                return Err("protocol: must be tcp or udp".into());
             }
             if h.ssl_enabled {
                 return Err("ssl_enabled: TLS streams are not supported yet".into());
@@ -5486,6 +5499,13 @@ pub(crate) mod security_checks {
                 cache_headers_enabled: true,
                 http_cache_enabled: false,
                 http_cache_ttl_secs: 300,
+                upstream_http2: false,
+                upstream_grpc: false,
+                upstream_connect_timeout_secs: 0,
+                upstream_read_timeout_secs: 0,
+                upstream_idle_timeout_secs: 0,
+                upstream_tcp_keepalive_secs: 0,
+                upstream_pool_size: 0,
                 enabled: true,
                 created_at: 0,
                 updated_at: 0,
@@ -8163,13 +8183,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streams_udp_and_tls_rejected_at_create() {
+    async fn streams_udp_accepted_tls_and_bad_protocol_rejected() {
         let (st, dir) = test_state("streams-d2");
         let admin_id = make_user(&st, "admin@x.com", &["admin"]);
         let admin = auth_of(&st, admin_id);
+        // Phase 3: UDP streams are real and accepted (case-folded).
+        let r = create_h(
+            State(st.clone()),
+            admin.clone(),
+            Kind::Streams,
+            Json(json!({"incoming_port": 9001, "protocol": "UDP", "forward_host": "8.8.8.8", "forward_port": 53})),
+        )
+        .await;
+        assert!(r.is_ok(), "udp stream must be accepted: {:?}", r.err());
         for body in [
-            json!({"incoming_port": 9001, "protocol": "udp", "forward_host": "example.com", "forward_port": 53}),
             json!({"incoming_port": 9002, "protocol": "tcp", "ssl_enabled": true, "forward_host": "example.com", "forward_port": 443}),
+            json!({"incoming_port": 9003, "protocol": "sctp", "forward_host": "example.com", "forward_port": 53}),
         ] {
             let r = create_h(State(st.clone()), admin.clone(), Kind::Streams, Json(body)).await;
             assert_eq!(r.unwrap_err().0, StatusCode::BAD_REQUEST);

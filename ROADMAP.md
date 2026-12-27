@@ -14,9 +14,9 @@ repo already builds against it, so no upgrade was needed).
 | Cache predictor (`predictor::Predictor`) | **Done in 0.1.4** (bypass counted global + per-host) |
 | File-backed cache storage (custom `Storage` impl; upstream MemCache is in-memory) | **Done in 0.1.4** (`PPM_HTTP_CACHE_DIR`, restart persistence) |
 | Range serving from cache (native range filter) | **Done in 0.1.4** (Range eligible, If-Range bypasses, 206 from cache) |
-| Upstream connection pooling / keepalive tuning | Defaults only — phase 3 |
-| HTTP/2 upstream, gRPC proxying | Not exposed — phase 3 |
-| TCP/UDP proxy (`pingora` L4) | TCP streams done; UDP not — phase 3 |
+| Upstream connection pooling / keepalive tuning | **Done in 0.1.5** (per-host timeouts/keepalive; pool size = max h2 streams per pooled connection — Pingora's keepalive pool size is server-global, not per-peer) |
+| HTTP/2 upstream, gRPC proxying | **Done in 0.1.5** (per-host toggles, ALPN h2 / h2c, gRPC trailers, cache+compression bypass) |
+| TCP/UDP proxy (`pingora` L4) | **Done in 0.1.5** (TCP + UDP streams, per-client UDP sessions) |
 | Prometheus metrics (`pingora-prometheus`) | Not exposed — phase 4 |
 | Rate limiting primitives | Own implementation done |
 | Ketama consistent hashing (`pingora-ketama`) | Not used (IP-hash instead) — phase 4 |
@@ -44,11 +44,24 @@ predictor bypass measured (`predictor_bypasses` counter +
 BYPASS label); cache survives restart (SIGKILL) when file
 storage is enabled, purge after restart removes the entry.
 
-### Phase 3 — Protocol depth
-Upstream HTTP/2 + gRPC toggle per host, connection-pool tuning
-per host (keepalive, pool size, timeouts), UDP streams.
-Acceptance: h2 upstream proof against a local fixture; pool
-settings reflected in peer options; UDP echo fixture passes.
+### Phase 3 — 0.1.5 Protocol depth (done)
+Upstream HTTP/2 + gRPC toggle per host (ALPN `h2` on TLS, h2c
+prior-knowledge on plaintext; gRPC trailers preserved, cache and
+compression bypassed for gRPC, WebSocket upgrades stay h1),
+connection-pool tuning per host (connect/read/idle timeouts, TCP
+keepalive, pool size), UDP streams (per-client session sockets,
+idle expiry, caps; TCP/UDP share a port number).
+Pool-size note: Pingora 0.9.1 `PeerOptions` has no per-peer pool
+size — `upstream_keepalive_pool_size` is server-global
+(`ServerConf`, default 128). The per-host `upstream_pool_size`
+therefore caps concurrent h2 streams per pooled connection
+(`max_h2_streams`), and pooled lifetime is the per-host idle
+timeout.
+Acceptance met: h2 upstream proof against a local fixture
+(toggle on = h2 at the origin, off = h1); gRPC call returns
+`grpc-status: 0` trailers intact; pool settings reflected in
+peer options (unit tests); UDP echo fixture passes with two
+simultaneous clients and no reply crossover.
 
 ### Phase 4 — Observability & identity
 Prometheus `/metrics` (admin-gated), ketama LB strategy,

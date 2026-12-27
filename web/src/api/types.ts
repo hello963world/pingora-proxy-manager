@@ -56,6 +56,17 @@ export interface ProxyHost {
 	http_cache_enabled?: boolean;
 	/** Cache freshness cap in seconds (default 300). */
 	http_cache_ttl_secs?: number;
+	/** Upstream HTTP/2 (ALPN h2 / h2c); absent/off = HTTP/1.1. */
+	upstream_http2?: boolean;
+	/** gRPC upstream (implies HTTP/2, trailers preserved). */
+	upstream_grpc?: boolean;
+	/** Per-host pool tuning; 0/absent = built-in defaults. */
+	upstream_connect_timeout_secs?: number;
+	upstream_read_timeout_secs?: number;
+	upstream_idle_timeout_secs?: number;
+	upstream_tcp_keepalive_secs?: number;
+	/** Max concurrent h2 streams per pooled connection. */
+	upstream_pool_size?: number;
 	/** One-click SSL intent while issuance is in flight; the cert
 	    attaches only after successful issuance. Server-managed. */
 	pending_certificate_id?: number | null;

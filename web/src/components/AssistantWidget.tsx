@@ -6,7 +6,7 @@ import {
 	IconSparkles,
 	IconX,
 } from "@tabler/icons-react";
-import { ArrowUpIcon } from "lucide-react";
+import { ArrowUpIcon, SquareIcon } from "lucide-react";
 import Lenis from "lenis";
 import { motion, useReducedMotion } from "motion/react";
 import {
@@ -33,7 +33,8 @@ import { Button, SelectField } from "./primitives";
 import { Button as CossButton } from "./ui/button";
 import { ChatConversation } from "./ui/chat-conversation";
 import { ChatMessage } from "./ui/chat-message";
-import { ChatTypingIndicator } from "./ui/chat-typing-indicator";
+import { Progress } from "./ui/progress";
+import { Spinner } from "./ui/spinner";
 import {
 	Composer,
 	ComposerActionGroup,
@@ -282,6 +283,36 @@ export function AssistantChatMessage({
 export interface AssistantPendingState {
 	action: AiPendingAction;
 	status: "pending" | "busy" | "approved" | "rejected";
+	/** Timeline position: the confirmation card renders inline in the
+	    chat at this sequence, as a continuation of the conversation —
+	    never in a separate list after all messages. Messages carry the
+	    same sequence space, so a reply that follows an approval renders
+	    below the (now decided) card, not above it. */
+	seq: number;
+	/** Key/id of the message that proposed this action, when known. */
+	anchor?: string;
+}
+
+/** Similar proposals (same tool, same proposing message, same decision
+    state) collapse into ONE confirmation message with one decision,
+    instead of one card per request. */
+export function groupPendingActions(
+	entries: AssistantPendingState[],
+): AssistantPendingState[][] {
+	const groups = new Map<string, AssistantPendingState[]>();
+	for (const entry of entries) {
+		const bucket =
+			entry.status === "approved" || entry.status === "rejected"
+				? entry.status
+				: "open";
+		const key = `${entry.anchor ?? ""}|${entry.action.tool}|${bucket}`;
+		const group = groups.get(key);
+		if (group) group.push(entry);
+		else groups.set(key, [entry]);
+	}
+	return [...groups.values()].sort(
+		(a, b) => Math.min(...a.map((e) => e.seq)) - Math.min(...b.map((e) => e.seq)),
+	);
 }
 
 /** Tactile confirmation button: a raised face over a hard lower edge.
@@ -324,8 +355,33 @@ export function AssistantPendingActionCard({
 	author: string;
 	onDecide: (entry: AssistantPendingState, approve: boolean) => void;
 }) {
+	return (
+		<AssistantPendingGroupCard
+			entries={[entry]}
+			author={author}
+			onDecide={(entries, approve) => onDecide(entries[0], approve)}
+		/>
+	);
+}
+
+/** One confirmation message for a group of similar proposals: every
+    request is listed inside the single card and one approve/reject
+    decides the whole group. */
+export function AssistantPendingGroupCard({
+	entries,
+	author,
+	onDecide,
+}: {
+	entries: AssistantPendingState[];
+	author: string;
+	onDecide: (entries: AssistantPendingState[], approve: boolean) => void;
+}) {
 	const { t, lang } = useLocale();
 	const dir = localeMeta(lang)?.dir ?? "ltr";
+	const first = entries[0];
+	const decided =
+		first.status === "approved" || first.status === "rejected" ? first.status : null;
+	const busy = entries.some((entry) => entry.status === "busy");
 	return (
 		<ChatMessage
 			side="incoming"
@@ -340,53 +396,84 @@ export function AssistantPendingActionCard({
 			<div dir={dir}>
 				<div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-warning-text">
 					<IconSparkles size={15} stroke={1.5} className="shrink-0 text-icon" />
-					{t("assistantPendingAction")}
+					{entries.length > 1
+						? t("assistantPendingActions").replace("{n}", String(entries.length))
+						: t("assistantPendingAction")}
 					<code dir="ltr" className="ms-auto font-mono text-[11.5px] font-normal">
-						{entry.action.tool}
+						{first.action.tool}
 					</code>
 				</div>
-				<p dir="auto" className="mt-1 text-start text-[13px] leading-relaxed">
-					{entry.action.summary}
-				</p>
-				{entry.action.args != null && (
-					<pre
-						dir="ltr"
-						className="mt-1.5 max-h-36 overflow-auto rounded-[9px] bg-background/70 p-2 text-left font-mono text-[11.5px] leading-relaxed"
-					>
-						{JSON.stringify(entry.action.args, null, 2)}
-					</pre>
-				)}
-				{entry.status === "approved" || entry.status === "rejected" ? (
+				<div className={entries.length > 1 ? "mt-1 divide-y divide-warning/30" : undefined}>
+					{entries.map((entry) => (
+						<div key={entry.action.action_id} className={entries.length > 1 ? "py-1.5 first:pt-0.5 last:pb-0" : undefined}>
+							<p dir="auto" className="mt-1 text-start text-[13px] leading-relaxed">
+								{entry.action.summary}
+							</p>
+							{entry.action.args != null && (
+								<pre
+									dir="ltr"
+									className="mt-1.5 max-h-36 overflow-auto rounded-[9px] bg-background/70 p-2 text-left font-mono text-[11.5px] leading-relaxed"
+								>
+									{JSON.stringify(entry.action.args, null, 2)}
+								</pre>
+							)}
+						</div>
+					))}
+				</div>
+				{decided ? (
 					<p className="mt-2 flex items-center gap-1.5 text-[12.5px] font-medium text-muted-foreground">
-						{entry.status === "approved" ? (
+						{decided === "approved" ? (
 							<IconCheck size={15} stroke={1.5} className="text-success" />
 						) : (
 							<IconX size={15} stroke={1.5} className="text-destructive" />
 						)}
-						{t(entry.status === "approved" ? "assistantApproved" : "assistantRejected")}
+						{t(decided === "approved" ? "assistantApproved" : "assistantRejected")}
 					</p>
 				) : (
 					<div className="mt-3 flex flex-wrap gap-2 pb-1">
 						<PhysicalDecisionButton
 							kind="approve"
-							disabled={entry.status === "busy"}
-							onClick={() => onDecide(entry, true)}
+							disabled={busy}
+							onClick={() => onDecide(entries, true)}
 						>
 							<IconCheck size={15} stroke={1.5} />
-							{t("assistantApprove")}
+							{t(entries.length > 1 ? "assistantApproveAll" : "assistantApprove")}
 						</PhysicalDecisionButton>
 						<PhysicalDecisionButton
 							kind="reject"
-							disabled={entry.status === "busy"}
-							onClick={() => onDecide(entry, false)}
+							disabled={busy}
+							onClick={() => onDecide(entries, false)}
 						>
 							<IconX size={15} stroke={1.5} />
-							{t("assistantReject")}
+							{t(entries.length > 1 ? "assistantRejectAll" : "assistantReject")}
 						</PhysicalDecisionButton>
 					</div>
 				)}
 			</div>
 		</ChatMessage>
+	);
+}
+
+/** Working state while the assistant executes — never a typing
+    indicator, which would imply the assistant is merely composing
+    text. Built only from existing coss pieces (Spinner, Progress)
+    and the chat's own avatar tile / bubble anatomy. */
+export function AssistantWorkingIndicator({ visible }: { visible: boolean }) {
+	const { t } = useLocale();
+	if (!visible) return null;
+	return (
+		<div role="status" aria-live="polite" className="flex items-center gap-2">
+			<span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-icon-tile text-icon">
+				<IconSparkles size={15} stroke={1.5} className="animate-pulse motion-reduce:animate-none" />
+			</span>
+			<div className="flex items-center gap-2.5 rounded-[9px] border bg-card px-3 py-2 shadow-sm">
+				<Spinner className="size-3.5 shrink-0 text-primary" />
+				<span className="text-[12.5px] font-medium text-muted-foreground">
+					{t("assistantWorking")}
+				</span>
+				<Progress value={null} className="w-24 shrink-0" aria-label={t("assistantWorking")} />
+			</div>
+		</div>
 	);
 }
 
@@ -492,6 +579,8 @@ interface ChatMessage {
 	role: "user" | "assistant";
 	content: string;
 	createdAt?: number | string;
+	/** Shared timeline sequence with pending confirmation cards. */
+	seq: number;
 }
 
 type PendingState = AssistantPendingState;
@@ -526,6 +615,9 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	const [oldestId, setOldestId] = useState<number | null>(null);
 	const [loadingOlder, setLoadingOlder] = useState(false);
 	const loadingOlderRef = useRef(false);
+	const seqRef = useRef(0);
+	const messagesRef = useRef<ChatMessage[]>([]);
+	const abortRef = useRef<AbortController | null>(null);
 	const prependAnchorRef = useRef<{ height: number; top: number } | null>(null);
 	const inputRef = useRef<HTMLDivElement>(null);
 	const chatScroll = useChatScroll({
@@ -533,6 +625,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 		itemCount: messages.length + pending.length + (sending ? 1 : 0),
 	});
 	const smoothScroll = useAssistantSmoothScroll(chatScroll.viewportRef, open);
+	messagesRef.current = messages;
 	const chatScrollForConversation = {
 		...chatScroll,
 		scrollToLatest: () => {
@@ -578,21 +671,32 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	const loadConversation = useCallback(async (id: number) => {
 		try {
 			const conv = await api.aiConversation(id, { limit: 30 });
+			const visible = conv.messages.filter(isVisibleAssistantMessage);
+			seqRef.current = visible.length * 2;
 			setMessages(
-				conv.messages
-					.filter(isVisibleAssistantMessage)
-					.map((m) => ({
-						key: `s${m.id}`,
-						id: m.id,
-						role: m.role as "user" | "assistant",
-						content: m.content,
-						createdAt: m.created_at,
-					})),
+				visible.map((m, i) => ({
+					key: `s${m.id}`,
+					id: m.id,
+					role: m.role as "user" | "assistant",
+					content: m.content,
+					createdAt: m.created_at,
+					seq: i * 2,
+				})),
 			);
+			/* Confirmation cards sit inline right after the message that
+			   proposed them; proposals whose message is outside the loaded
+			   page keep their chronological place before it. */
+			const anchored = new Map<string, { seq: number; anchor: string }>();
+			visible.forEach((m, i) => {
+				for (const action of m.pending_actions ?? [])
+					anchored.set(action.action_id, { seq: i * 2 + 1, anchor: `s${m.id}` });
+			});
 			setPending(
 				(conv.pending_actions ?? []).map((action) => ({
 					action,
 					status: "pending" as const,
+					seq: anchored.get(action.action_id)?.seq ?? -1,
+					anchor: anchored.get(action.action_id)?.anchor,
 				})),
 			);
 			setHasMore(Boolean(conv.has_more));
@@ -632,26 +736,44 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 				limit: 30,
 				before: oldestId,
 			});
-			const older = conv.messages
-				.filter(isVisibleAssistantMessage)
-				.map((m) => ({
-					key: `s${m.id}`,
-					id: m.id,
-					role: m.role as "user" | "assistant",
-					content: m.content,
-					createdAt: m.created_at,
-				}));
+			const visibleOlder = conv.messages.filter(isVisibleAssistantMessage);
+			/* Older page sequences sit below everything already loaded. */
+			const base = Math.min(0, ...messagesRef.current.map((m) => m.seq)) - visibleOlder.length * 2;
+			const older = visibleOlder.map((m, i) => ({
+				key: `s${m.id}`,
+				id: m.id,
+				role: m.role as "user" | "assistant",
+				content: m.content,
+				createdAt: m.created_at,
+				seq: base + i * 2,
+			}));
 			setMessages((prev) => {
 				const seen = new Set(prev.map((m) => m.id).filter((id) => id != null));
 				return [...older.filter((m) => !seen.has(m.id)), ...prev];
 			});
+			const anchored = new Map<string, { seq: number; anchor: string }>();
+			visibleOlder.forEach((m, i) => {
+				for (const action of m.pending_actions ?? [])
+					anchored.set(action.action_id, { seq: base + i * 2 + 1, anchor: `s${m.id}` });
+			});
 			setPending((prev) => {
 				const seen = new Set(prev.map((entry) => entry.action.action_id));
+				/* Already-known orphan cards gain their real anchor once
+				   their proposing message page loads. */
+				const updated = prev.map((entry) => {
+					const found = anchored.get(entry.action.action_id);
+					return found && entry.seq < 0 ? { ...entry, ...found } : entry;
+				});
 				return [
-					...prev,
+					...updated,
 					...(conv.pending_actions ?? [])
 						.filter((action) => !seen.has(action.action_id))
-						.map((action) => ({ action, status: "pending" as const })),
+						.map((action) => ({
+							action,
+							status: "pending" as const,
+							seq: anchored.get(action.action_id)?.seq ?? -1,
+							anchor: anchored.get(action.action_id)?.anchor,
+						})),
 				];
 			});
 			setHasMore(Boolean(conv.has_more));
@@ -762,6 +884,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	};
 
 	const newChat = () => {
+		seqRef.current = 0;
 		setConversationId(null);
 		setLoadedConversation(null);
 		setMessages([]);
@@ -776,26 +899,38 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 		setConversationId(reply.conversation_id);
 		setLoadedConversation(reply.conversation_id);
 		localStorage.setItem(CONVERSATION_KEY, String(reply.conversation_id));
+		const replyKey = nextKey();
+		const replySeq = seqRef.current++;
 		if (reply.reply.trim())
 			setMessages((prev) => [
 				...prev,
 				{
-					key: nextKey(),
+					key: replyKey,
 					role: "assistant",
 					content: reply.reply,
 					createdAt: Math.floor(Date.now() / 1000),
+					seq: replySeq,
 				},
 			]);
-		if (reply.pending_actions?.length)
+		if (reply.pending_actions?.length) {
+			/* The confirmation card continues the chat right after the
+			   proposing reply — same timeline, next sequence. */
+			const cardSeq = seqRef.current++;
 			setPending((prev) => {
 				const seen = new Set(prev.map((entry) => entry.action.action_id));
 				return [
 					...prev,
 					...reply.pending_actions
 						.filter((action) => !seen.has(action.action_id))
-						.map((action) => ({ action, status: "pending" as const })),
+						.map((action) => ({
+							action,
+							status: "pending" as const,
+							seq: cardSeq,
+							anchor: replyKey,
+						})),
 				];
 			});
+		}
 		if (
 			reply.navigate_to &&
 			reply.navigate_to.startsWith("/") &&
@@ -804,6 +939,10 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 			navigate(reply.navigate_to);
 			if (window.innerWidth < 768) setOpen(false);
 		}
+	};
+
+	const stopSending = () => {
+		abortRef.current?.abort();
 	};
 
 	const send = async () => {
@@ -819,53 +958,108 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 				role: "user",
 				content: message,
 				createdAt: Math.floor(Date.now() / 1000),
+				seq: seqRef.current++,
 			},
 		]);
 		setSending(true);
+		const controller = new AbortController();
+		abortRef.current = controller;
 		try {
-			const reply = await api.aiChat({
-				conversation_id: conversationId ?? undefined,
-				provider_id: providerId ?? undefined,
-				message,
-			});
+			const reply = await api.aiChat(
+				{
+					conversation_id: conversationId ?? undefined,
+					provider_id: providerId ?? undefined,
+					message,
+				},
+				controller.signal,
+			);
 			applyReply(reply);
 		} catch (e) {
-			/* Send failed: drop the optimistic bubble and give the draft
-			   back (unless the user already typed something new). */
-			setMessages((prev) => prev.filter((m) => m.key !== optimisticKey));
-			setComposerValue((prev) => (getComposerText(prev).trim() ? prev : draft));
-			toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
+			if (controller.signal.aborted) {
+				/* Stopped by the user: the message stays in the chat and a
+				   stopped note continues the timeline. */
+				setMessages((prev) => [
+					...prev,
+					{
+						key: nextKey(),
+						role: "assistant",
+						content: t("assistantStopped"),
+						createdAt: Math.floor(Date.now() / 1000),
+						seq: seqRef.current++,
+					},
+				]);
+			} else {
+				/* Send failed: drop the optimistic bubble and give the draft
+				   back (unless the user already typed something new). */
+				setMessages((prev) => prev.filter((m) => m.key !== optimisticKey));
+				setComposerValue((prev) => (getComposerText(prev).trim() ? prev : draft));
+				toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
+			}
 		} finally {
+			if (abortRef.current === controller) abortRef.current = null;
 			setSending(false);
 			inputRef.current?.focus();
 		}
 	};
 
-	const decide = async (entry: PendingState, approve: boolean) => {
-		if (!conversationId || entry.status !== "pending") return;
+	/* One decision for the whole group of similar proposals: each action
+	   is confirmed in turn, its card stays in place marked decided, and
+	   every continuation reply renders below the card. */
+	const decideGroup = async (entries: PendingState[], approve: boolean) => {
+		if (!conversationId || entries.some((entry) => entry.status !== "pending")) return;
+		const ids = new Set(entries.map((entry) => entry.action.action_id));
 		setPending((prev) =>
-			prev.map((p) => (p.action.action_id === entry.action.action_id ? { ...p, status: "busy" } : p)),
+			prev.map((p) => (ids.has(p.action.action_id) ? { ...p, status: "busy" } : p)),
 		);
-		try {
-			const reply = await api.aiChatConfirm({
-				conversation_id: conversationId,
-				action_id: entry.action.action_id,
-				approve,
-			});
-			setPending((prev) =>
-				prev.map((p) =>
-					p.action.action_id === entry.action.action_id
-						? { ...p, status: approve ? "approved" : "rejected" }
-						: p,
-				),
-			);
-			applyReply(reply);
-		} catch (e) {
-			setPending((prev) =>
-				prev.map((p) => (p.action.action_id === entry.action.action_id ? { ...p, status: "pending" } : p)),
-			);
-			toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
+		setSending(true);
+		const controller = new AbortController();
+		abortRef.current = controller;
+		let stopped = false;
+		for (const entry of entries) {
+			try {
+				const reply = await api.aiChatConfirm(
+					{
+						conversation_id: conversationId,
+						action_id: entry.action.action_id,
+						approve,
+					},
+					controller.signal,
+				);
+				setPending((prev) =>
+					prev.map((p) =>
+						p.action.action_id === entry.action.action_id
+							? { ...p, status: approve ? "approved" : "rejected" }
+							: p,
+					),
+				);
+				applyReply(reply);
+			} catch (e) {
+				stopped = controller.signal.aborted;
+				setPending((prev) =>
+					prev.map((p) =>
+						ids.has(p.action.action_id) && p.status === "busy"
+							? { ...p, status: "pending" }
+							: p,
+					),
+				);
+				if (!stopped)
+					toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
+				break;
+			}
 		}
+		if (stopped)
+			setMessages((prev) => [
+				...prev,
+				{
+					key: nextKey(),
+					role: "assistant",
+					content: t("assistantStopped"),
+					createdAt: Math.floor(Date.now() / 1000),
+					seq: seqRef.current++,
+				},
+			]);
+		if (abortRef.current === controller) abortRef.current = null;
+		setSending(false);
 	};
 
 	if (!open) {
@@ -933,7 +1127,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 		<section
 			dir={dir}
 			aria-label={t("assistant")}
-			className="fixed end-[18px] bottom-[18px] z-50 flex h-[min(648px,calc(100dvh-36px))] w-[420px] max-w-[calc(100vw-36px)] flex-col overflow-hidden rounded-[9px] border bg-card shadow-2xl"
+			className="fixed end-[18px] bottom-[18px] z-50 flex h-[min(720px,calc(100dvh-36px))] w-[min(560px,calc(100vw-36px))] flex-col overflow-hidden rounded-[9px] border bg-card shadow-2xl"
 		>
 			<header className="border-b px-4 pt-3 pb-2.5">
 				<div className="flex items-center gap-[9px]">
@@ -1002,26 +1196,45 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 							{messages.length === 0 && (
 								<AssistantChatMessage role="assistant" content={t("assistantGreeting")} author={t("assistant")} />
 							)}
-							{messages.map((m, i) => (
-								<AssistantChatMessage
-									key={m.key}
-									role={m.role}
-									content={m.content}
-									author={t("assistant")}
-									grouped={i > 0 && messages[i - 1].role === m.role}
-									animateEntrance={m.key.startsWith("m")}
-									createdAt={m.createdAt}
-								/>
-							))}
-							{pending.map((entry) => (
-								<AssistantPendingActionCard
-									key={entry.action.action_id}
-									entry={entry}
-									author={t("assistant")}
-									onDecide={(item, approve) => void decide(item, approve)}
-								/>
-							))}
-							<ChatTypingIndicator visible={sending} label={t("assistantThinking")} />
+							{/* One timeline: messages and confirmation cards
+							    interleaved by sequence, so a card stays where it
+							    was proposed and the continuation after approval
+							    renders below it. */}
+							{[
+								...messages.map((m) => ({ kind: "message" as const, seq: m.seq, message: m })),
+								...groupPendingActions(pending).map((entries) => ({
+									kind: "pending" as const,
+									seq: Math.min(...entries.map((e) => e.seq)),
+									entries,
+								})),
+							]
+								.sort((a, b) => a.seq - b.seq)
+								.map((item, i, timeline) =>
+									item.kind === "message" ? (
+										<AssistantChatMessage
+											key={item.message.key}
+											role={item.message.role}
+											content={item.message.content}
+											author={t("assistant")}
+											grouped={
+												i > 0 &&
+												timeline[i - 1].kind === "message" &&
+												(timeline[i - 1] as { message: ChatMessage }).message.role ===
+													item.message.role
+											}
+											animateEntrance={item.message.key.startsWith("m")}
+											createdAt={item.message.createdAt}
+										/>
+									) : (
+										<AssistantPendingGroupCard
+											key={item.entries.map((e) => e.action.action_id).join(",")}
+											entries={item.entries}
+											author={t("assistant")}
+											onDecide={(entries, approve) => void decideGroup(entries, approve)}
+										/>
+									),
+								)}
+							<AssistantWorkingIndicator visible={sending} />
 						</div>
 					</ChatConversation>
 					<div dir={dir} className="shrink-0 px-3 pb-3">
@@ -1043,6 +1256,18 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 							/>
 							<ComposerActions>
 								<ComposerActionGroup align="end">
+									{sending ? (
+										<CossButton
+											type="button"
+											aria-label={t("assistantStop")}
+											title={t("assistantStop")}
+											className="rounded-full before:rounded-full"
+											size="icon"
+											onClick={stopSending}
+										>
+											<SquareIcon aria-hidden="true" className="size-3.5 fill-current" />
+										</CossButton>
+									) : (
 									<ComposerSubmit
 										aria-label={t("assistantSend")}
 										render={
@@ -1056,6 +1281,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 											</CossButton>
 										}
 									/>
+								)}
 								</ComposerActionGroup>
 							</ComposerActions>
 						</Composer>

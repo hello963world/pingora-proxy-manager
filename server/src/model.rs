@@ -194,6 +194,37 @@ pub struct ProxyHost {
     /// static assets without explicit upstream headers.
     #[serde(default = "default_http_cache_ttl")]
     pub http_cache_ttl_secs: u32,
+    /// Upstream HTTP/2 (phase 3): speak h2 to the origin — ALPN
+    /// `h2` on TLS upstreams, h2c prior-knowledge on plaintext.
+    /// Default off; hosts stored before the field load unchanged
+    /// and keep exact HTTP/1.1 upstream behaviour.
+    #[serde(default)]
+    pub upstream_http2: bool,
+    /// gRPC upstream (phase 3): implies upstream h2 and preserves
+    /// `application/grpc` semantics — trailers (grpc-status) pass
+    /// through, body compression and the HTTP cache are bypassed
+    /// for gRPC requests. Default off.
+    #[serde(default)]
+    pub upstream_grpc: bool,
+    /// Per-host upstream pool tuning (phase 3); 0 = the built-in
+    /// default for every field. Pingora's keepalive pool size is a
+    /// server-global (`ServerConf::upstream_keepalive_pool_size`),
+    /// not per-peer, so `upstream_pool_size` caps concurrent h2
+    /// streams per pooled connection (`PeerOptions::max_h2_streams`)
+    /// and pooled-connection lifetime is governed by
+    /// `upstream_idle_timeout_secs`. See ROADMAP phase 3.
+    #[serde(default)]
+    pub upstream_connect_timeout_secs: u32,
+    #[serde(default)]
+    pub upstream_read_timeout_secs: u32,
+    #[serde(default)]
+    pub upstream_idle_timeout_secs: u32,
+    /// TCP keepalive idle time before probes start; 0 = OS default
+    /// (no explicit keepalive option on the peer).
+    #[serde(default)]
+    pub upstream_tcp_keepalive_secs: u32,
+    #[serde(default)]
+    pub upstream_pool_size: u32,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -569,6 +600,13 @@ mod tests {
             cache_headers_enabled: true,
             http_cache_enabled: false,
             http_cache_ttl_secs: 300,
+            upstream_http2: false,
+            upstream_grpc: false,
+            upstream_connect_timeout_secs: 0,
+            upstream_read_timeout_secs: 0,
+            upstream_idle_timeout_secs: 0,
+            upstream_tcp_keepalive_secs: 0,
+            upstream_pool_size: 0,
             enabled: true,
             created_at: 0,
             updated_at: 0,

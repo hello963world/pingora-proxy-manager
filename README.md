@@ -167,7 +167,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(Prebuilt tarballs are the 0.1.4 release.)
+(Prebuilt tarballs are the 0.1.5 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -176,7 +176,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.1.4 .
+docker build -t pingora-proxy-manager:0.1.5 .
 docker compose up -d
 ```
 
@@ -199,12 +199,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.1.4 .
+docker build -t pingora-proxy-manager:0.1.5 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.1.4
+  pingora-proxy-manager:0.1.5
 ```
 
 ## CLI and MCP
@@ -306,6 +306,33 @@ Admin API: `GET /api/cache/stats`, `POST /api/cache/purge`,
 `POST /api/proxy-hosts/{id}/cache/purge`. Upstream
 `X-Forwarded-For`/`X-Real-IP` always carry the bare client IP
 (no port, no IPv6 brackets).
+
+Phase 3 (0.1.5) adds protocol depth: **upstream HTTP/2** per host
+(`upstream_http2`: ALPN `h2` on TLS origins, h2c prior-knowledge
+on plaintext; WebSocket upgrades stay HTTP/1.1), **gRPC**
+(`upstream_grpc`: implies upstream h2, `application/grpc`
+trailers such as `grpc-status` pass through, and the HTTP cache
+plus body compression bypass gRPC requests), **per-host pool
+tuning** (`upstream_connect_timeout_secs`,
+`upstream_read_timeout_secs`, `upstream_idle_timeout_secs`,
+`upstream_tcp_keepalive_secs`, `upstream_pool_size`; 0 = built-in
+default) and **UDP streams** (per-client session sockets, idle
+expiry, session caps; TCP and UDP may share an incoming port).
+Pingora's keepalive pool size is server-global
+(`ServerConf::upstream_keepalive_pool_size`), not per-peer, so
+`upstream_pool_size` caps concurrent HTTP/2 streams per pooled
+connection (`PeerOptions::max_h2_streams`) and pooled-connection
+lifetime is governed by the idle timeout. Hosts without the new
+fields keep exact pre-0.1.5 behaviour.
+
+The AI assistant chat (0.1.5) keeps confirmation cards inline in
+the conversation timeline (similar proposals grouped into one
+card with one decision, continuation replies below the card),
+paginates the conversation archive and older-message loading,
+auto-prunes request/audit logs by the retention settings, opens
+wider (560px), and has a Stop button while a reply is generating;
+the typing indicator is replaced by a working indicator (coss
+Spinner + indeterminate Progress).
 
 Two opt-in per-host switches default off:
 
@@ -414,7 +441,7 @@ Design contract that lives in this repository: [ACME.md](ACME.md)
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 285 tests
+cd server && source build-env.sh && cargo test   # 289 tests
 cd web && npm ci && npm run build                # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios
