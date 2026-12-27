@@ -52,6 +52,10 @@ export interface ProxyHost {
 	compression_enabled?: boolean;
 	/** Inject immutable/no-cache headers when upstream sends none; absent = on. */
 	cache_headers_enabled?: boolean;
+	/** In-memory HTTP response cache; absent/off = disabled (opt-in). */
+	http_cache_enabled?: boolean;
+	/** Cache freshness cap in seconds (default 300). */
+	http_cache_ttl_secs?: number;
 	/** One-click SSL intent while issuance is in flight; the cert
 	    attaches only after successful issuance. Server-managed. */
 	pending_certificate_id?: number | null;

@@ -502,6 +502,7 @@ pub async fn cache_clear_h(
     crate::cloudflare::clear_zones_cache();
     crate::errpage::clear_proxied_cache();
     crate::proxy::clear_dns_cache();
+    crate::httpcache::global().purge(None);
     st.store.audit(auth.id, "cache_clear", "cache", 0);
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
@@ -515,10 +516,41 @@ pub async fn cache_clear_h(
                 "cloudflare_zones",
                 "cloudflare_proxied_hostnames",
                 "upstream_dns",
+                "http_response_cache",
                 "browser_cache",
             ]
         })),
     ))
+}
+
+/// HTTP response cache stats (httpcache.rs). Admin-only.
+pub async fn http_cache_stats_h(auth: AuthUser) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    Ok(Json(crate::httpcache::global().stats()))
+}
+
+/// Purge the whole HTTP response cache. Admin-only.
+pub async fn http_cache_purge_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    let purged = crate::httpcache::global().purge(None);
+    st.store.audit(auth.id, "http_cache_purge", "cache", 0);
+    Ok(Json(json!({ "purged": purged })))
+}
+
+/// Purge one proxy host's HTTP cache entries. Admin-only.
+pub async fn http_cache_purge_host_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    let purged = crate::httpcache::global().purge(Some(id));
+    st.store
+        .audit(auth.id, "http_cache_purge_host", "proxy_host", id);
+    Ok(Json(json!({ "purged": purged, "host_id": id })))
 }
 
 #[cfg(test)]

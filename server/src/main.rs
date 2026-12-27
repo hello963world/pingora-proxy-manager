@@ -28,6 +28,7 @@ mod errpage;
 #[cfg(test)]
 mod fixtures;
 mod geoip;
+mod httpcache;
 mod model;
 mod outbound;
 mod panel;

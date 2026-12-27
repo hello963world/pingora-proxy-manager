@@ -270,6 +270,19 @@ only for filenames that really carry a content hash, `no-cache` for
 HTML, and never under `/api/` or on Cookie/Authorization/Set-Cookie
 responses. An upstream `Cache-Control` is never overridden.
 
+`http_cache_enabled` (default **off**, opt-in) adds an in-memory
+HTTP response cache: only public GET/HEAD responses are stored
+(never Authorization/Cookie/Range/conditional requests, never
+Set-Cookie/`private`/`no-store`/`no-cache` responses or
+non-Accept-Encoding `Vary`). Freshness is upstream
+`s-maxage`/`max-age` capped by `http_cache_ttl_secs` (default
+300); static assets without explicit headers use that TTL.
+Bodies are stored identity and compressed per hit. Responses
+carry `X-PPM-Cache: HIT|MISS|BYPASS` (and `Age` on hits).
+Global cap `PPM_HTTP_CACHE_MAX_MB` (default 256, 0 disables),
+8 MiB per entry, LRU eviction. Admin API: `GET /api/cache/stats`,
+`POST /api/cache/purge`, `POST /api/proxy-hosts/{id}/cache/purge`.
+
 Two opt-in per-host switches default off:
 
 - `exploit_block_strict` — scanner probes (`*.php*`, `*.asp*`,

@@ -24,6 +24,7 @@ use crate::access;
 use crate::branding;
 use crate::compress;
 use crate::errpage;
+use crate::httpcache;
 use crate::model::{GeoRule, ProxyHost, Snapshot, Upstream};
 
 pub type SharedSnapshot = Arc<RwLock<Snapshot>>;
@@ -389,6 +390,14 @@ async fn redirect_to_https(session: &mut Session, host: &str) -> Result<bool> {
     .await
 }
 
+struct CachePending {
+    key: String,
+    status: u16,
+    headers: Vec<(String, String)>,
+    ttl: Duration,
+    body: Vec<u8>,
+}
+
 pub struct Ctx {
     upstream: Option<(String, String, u16)>, // (scheme, host, port)
     /// Ordered upstream candidates (Wave G): LB pick first, then
@@ -441,6 +450,16 @@ pub struct Ctx {
     /// (see compress.rs).
     compression_enabled: bool,
     cache_headers_enabled: bool,
+    /// HTTP response cache (httpcache.rs): per-host opt-in,
+    /// key/TTL captured at routing, pending store armed in
+    /// response_filter and filled in response_body_filter.
+    http_cache_enabled: bool,
+    http_cache_ttl_secs: u32,
+    cache_key: Option<String>,
+    cache_pending: Option<CachePending>,
+    /// X-PPM-Cache value for this response (MISS/BYPASS);
+    /// HIT is served directly in request_filter.
+    cache_status: Option<&'static str>,
     accept_encoding: Option<String>,
     request_method: String,
     request_path: String,
@@ -720,6 +739,89 @@ pub(crate) fn add_vary_accept_encoding(resp: &mut ResponseHeader) -> Result<()> 
         resp.insert_header("Vary", format!("{}, Accept-Encoding", values.join(", ")))?;
     }
     Ok(())
+}
+
+/// Serve a cache HIT directly (request_filter short-circuit).
+/// Stored body is identity; per-client compression is applied
+/// here exactly as response_filter would on a miss.
+async fn serve_cache_hit(
+    session: &mut Session,
+    hit: &httpcache::CachedResponse,
+    ctx: &Ctx,
+    hsts: bool,
+) -> Result<bool> {
+    let status = StatusCode::from_u16(hit.status).unwrap_or(StatusCode::OK);
+    let mut resp = ResponseHeader::build(status, Some(hit.headers.len() + 6))?;
+    let content_type = hit
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone());
+    let cache_control = hit
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+        .map(|(_, v)| v.clone());
+    let encoding = if ctx.compression_enabled
+        && compress::should_compress(
+            &ctx.request_method,
+            hit.status,
+            content_type.as_deref(),
+            None,
+            cache_control.as_deref(),
+            Some(hit.body.len() as u64),
+            false,
+            false,
+            false,
+            false,
+        ) {
+        compress::negotiate(ctx.accept_encoding.as_deref())
+    } else {
+        None
+    };
+    let mut body: Vec<u8> = hit.body.clone();
+    if let Some(enc) = encoding {
+        let mut encoder = compress::Encoder::new(enc);
+        let encoded = encoder.encode_chunk(&body).and_then(|()| {
+            let mut out = encoder.take_output();
+            out.extend(encoder.finish()?);
+            Ok(out)
+        });
+        match encoded {
+            Ok(out) => body = out,
+            Err(e) => {
+                log::error!("cache-hit {} compression failed: {e}", enc.header_value());
+                return respond(session, StatusCode::INTERNAL_SERVER_ERROR, &[]).await;
+            }
+        }
+    }
+    for (k, v) in &hit.headers {
+        if encoding.is_some() && k.eq_ignore_ascii_case("etag") && !v.starts_with("W/") {
+            resp.insert_header("ETag", format!("W/{v}"))?;
+        } else {
+            let _ = resp.insert_header(k.clone(), v.clone());
+        }
+    }
+    if let Some(enc) = encoding {
+        resp.insert_header("Content-Encoding", enc.header_value())?;
+        add_vary_accept_encoding(&mut resp)?;
+    }
+    resp.insert_header("X-PPM-Cache", "HIT")?;
+    resp.insert_header("Age", hit.age_secs().to_string())?;
+    if hsts {
+        resp.insert_header("Strict-Transport-Security", HSTS_VALUE)?;
+    }
+    let is_head = ctx.request_method.eq_ignore_ascii_case("HEAD");
+    resp.insert_header("Content-Length", body.len().to_string())?;
+    session
+        .write_response_header(Box::new(resp), is_head)
+        .await?;
+    if !is_head {
+        session
+            .write_response_body(Some(bytes::Bytes::from(body)), true)
+            .await?;
+    }
+    Ok(true)
 }
 
 pub struct ManagerProxy {
@@ -1488,6 +1590,11 @@ impl ProxyHttp for ManagerProxy {
             websocket_support: false,
             compression_enabled: true,
             cache_headers_enabled: true,
+            http_cache_enabled: false,
+            http_cache_ttl_secs: 300,
+            cache_key: None,
+            cache_pending: None,
+            cache_status: None,
             accept_encoding: None,
             request_method: String::new(),
             request_path: String::new(),
@@ -1878,6 +1985,8 @@ impl ProxyHttp for ManagerProxy {
         ctx.websocket_support = entry.websocket_support;
         ctx.compression_enabled = entry.compression_enabled;
         ctx.cache_headers_enabled = entry.cache_headers_enabled;
+        ctx.http_cache_enabled = entry.http_cache_enabled;
+        ctx.http_cache_ttl_secs = entry.http_cache_ttl_secs.clamp(1, 86400);
         ctx.branding_enabled = entry.branding_enabled;
         ctx.branding_title_from = entry.branding_title_from.clone();
         ctx.branding_title_to = entry.branding_title_to.clone();
@@ -1897,6 +2006,41 @@ impl ProxyHttp for ManagerProxy {
                     || ty.eq_ignore_ascii_case("text/*")
             }),
         };
+        // HTTP response cache (httpcache.rs): opt-in per host,
+        // after DDoS/bot/access-list/branding gates so host
+        // policy always applies first. Panel, access-listed,
+        // branded and geo-routed hosts bypass (their answers
+        // can vary by caller); credential/conditional/range
+        // requests bypass inside request_eligible.
+        if ctx.http_cache_enabled
+            && !panel_managed
+            && entry.access_list_id.is_none()
+            && !entry.branding_enabled
+            && entry.geo_rules.is_empty()
+        {
+            let eligible = httpcache::request_eligible(
+                &ctx.request_method,
+                ctx.request_has_authorization,
+                ctx.request_has_cookie,
+                ctx.request_has_range,
+                session.get_header(http::header::IF_NONE_MATCH).is_some()
+                    || session
+                        .get_header(http::header::IF_MODIFIED_SINCE)
+                        .is_some(),
+                session.get_header(http::header::UPGRADE).is_some(),
+                header_str(session, "cache-control").as_deref(),
+            );
+            if eligible {
+                let key = httpcache::make_key(entry.id, &host, &path_and_query(session));
+                if let Some(hit) = httpcache::global().get(&key) {
+                    return serve_cache_hit(session, &hit, &ctx, hsts).await;
+                }
+                ctx.cache_key = Some(key);
+                ctx.cache_status = Some("MISS");
+            } else {
+                ctx.cache_status = Some("BYPASS");
+            }
+        }
         // Mark the panel-managed host (id carried in the snapshot from
         // settings at build time) so upstream_peer can exempt exactly
         // this host's loopback upstream from the SSRF guard.
@@ -2055,6 +2199,7 @@ impl ProxyHttp for ManagerProxy {
             && !ctx.request_has_cookie
             && compress::negotiate(ctx.accept_encoding.as_deref()).is_some())
             || branding_identity
+            || ctx.cache_key.is_some()
         {
             let _ = upstream_request.remove_header("accept-encoding");
         }
@@ -2133,6 +2278,47 @@ impl ProxyHttp for ManagerProxy {
                 ctx.request_has_cookie,
                 upstream_response.headers.contains_key("set-cookie"),
             );
+        // HTTP cache store decision on the identity response,
+        // before compression/branding mutate headers. Only a
+        // MISS (cache_key set) can store.
+        if let Some(key) = ctx.cache_key.clone() {
+            let vary = header(upstream_response, "vary");
+            let age = header(upstream_response, "age").and_then(|v| v.trim().parse::<u64>().ok());
+            if let Some(ttl) = httpcache::response_ttl(
+                &ctx.request_method,
+                status,
+                &ctx.request_path,
+                content_type.as_deref(),
+                cache_control.as_deref(),
+                vary.as_deref(),
+                content_encoding.as_deref(),
+                upstream_response.headers.contains_key("set-cookie"),
+                upstream_response.headers.contains_key("www-authenticate"),
+                content_length,
+                age,
+                ctx.http_cache_ttl_secs,
+            ) {
+                let raw: Vec<(String, String)> = upstream_response
+                    .headers
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.to_str()
+                            .ok()
+                            .map(|v| (k.as_str().to_string(), v.to_string()))
+                    })
+                    .collect();
+                ctx.cache_pending = Some(CachePending {
+                    key,
+                    status,
+                    headers: httpcache::storable_headers(&raw),
+                    ttl,
+                    body: Vec::new(),
+                });
+            }
+        }
+        if let Some(status_value) = ctx.cache_status {
+            upstream_response.insert_header("X-PPM-Cache", status_value)?;
+        }
         let negotiated = if compressible {
             compress::negotiate(ctx.accept_encoding.as_deref())
         } else {
@@ -2212,6 +2398,34 @@ impl ProxyHttp for ManagerProxy {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<Option<std::time::Duration>> {
+        // Tee identity bytes into the pending cache entry
+        // before any transform; oversize drops the entry.
+        if ctx.cache_pending.is_some() {
+            let mut drop_pending = false;
+            if let Some(chunk) = body.as_ref() {
+                let pending = ctx.cache_pending.as_mut().unwrap();
+                if pending.body.len() + chunk.len() > httpcache::MAX_ENTRY_BYTES {
+                    drop_pending = true;
+                } else {
+                    pending.body.extend_from_slice(chunk);
+                }
+            }
+            if drop_pending {
+                ctx.cache_pending = None;
+            } else if end_of_stream {
+                if let Some(pending) = ctx.cache_pending.take() {
+                    httpcache::global().put(
+                        pending.key,
+                        httpcache::new_entry(
+                            pending.status,
+                            pending.headers,
+                            pending.body,
+                            pending.ttl,
+                        ),
+                    );
+                }
+            }
+        }
         if ctx.branding_buffer.is_some() {
             if let Some(chunk) = body.as_ref() {
                 if !chunk.is_empty() && !ctx.branding_overflow {
@@ -2674,6 +2888,8 @@ mod tests {
             bot_protection: false,
             compression_enabled: true,
             cache_headers_enabled: true,
+            http_cache_enabled: false,
+            http_cache_ttl_secs: 300,
             enabled: true,
             created_at: 0,
             updated_at: 0,

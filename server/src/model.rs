@@ -185,6 +185,15 @@ pub struct ProxyHost {
     /// none (see compress.rs). Default on.
     #[serde(default = "default_true")]
     pub cache_headers_enabled: bool,
+    /// In-memory HTTP response cache for public GET/HEAD
+    /// responses (see httpcache.rs). Default OFF (opt-in):
+    /// caching changes freshness semantics per host.
+    #[serde(default)]
+    pub http_cache_enabled: bool,
+    /// Cap on cached freshness in seconds; also the TTL for
+    /// static assets without explicit upstream headers.
+    #[serde(default = "default_http_cache_ttl")]
+    pub http_cache_ttl_secs: u32,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -258,6 +267,10 @@ fn default_protocol() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_http_cache_ttl() -> u32 {
+    300
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -554,6 +567,8 @@ mod tests {
             bot_protection: false,
             compression_enabled: true,
             cache_headers_enabled: true,
+            http_cache_enabled: false,
+            http_cache_ttl_secs: 300,
             enabled: true,
             created_at: 0,
             updated_at: 0,

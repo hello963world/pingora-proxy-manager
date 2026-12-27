@@ -675,6 +675,8 @@ pub(crate) fn prepare(
                     Some(rate.min(100_000_000))
                 };
             }
+            // HTTP cache TTL: 1s..=1day.
+            h.http_cache_ttl_secs = h.http_cache_ttl_secs.clamp(1, 86400);
             if h.geo_rules.len() > 32 {
                 return Err("geo_rules: at most 32 rules".into());
             }
@@ -5482,6 +5484,8 @@ pub(crate) mod security_checks {
                 bot_protection: false,
                 compression_enabled: true,
                 cache_headers_enabled: true,
+                http_cache_enabled: false,
+                http_cache_ttl_secs: 300,
                 enabled: true,
                 created_at: 0,
                 updated_at: 0,
@@ -6133,6 +6137,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/perf/test", post(crate::perf::perf_test_h))
         .route("/api/perf/runs", get(crate::perf::perf_runs_h))
         .route("/api/cache/clear", post(crate::perf::cache_clear_h))
+        .route("/api/cache/stats", get(crate::perf::http_cache_stats_h))
+        .route("/api/cache/purge", post(crate::perf::http_cache_purge_h))
+        .route(
+            "/api/proxy-hosts/{id}/cache/purge",
+            post(crate::perf::http_cache_purge_host_h),
+        )
         .route("/api/geoip/status", get(crate::geoip::status_h))
         .route("/api/geoip/update", post(crate::geoip::update_h))
         .route("/api/bot/status", get(crate::stealth::status_h))
