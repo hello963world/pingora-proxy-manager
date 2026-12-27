@@ -1,0 +1,448 @@
+//! Prometheus metrics (phase 4): hand-rendered text exposition
+//! format served admin-gated at `GET /api/metrics`, plus the JSON
+//! summary behind the Monitoring page card
+//! (`GET /api/metrics/summary`).
+//!
+//! The exposition is rendered by hand instead of pulling in the
+//! `prometheus` crate: the metric set is small and fixed, every
+//! counter already exists as a relaxed atomic in httpcache.rs /
+//! this module, and a registry crate would add a dependency (and a
+//! second counting path) for string formatting. See README.
+//!
+//! Request counters are the one new counting path: the data
+//! plane's logging phase records every completed request here by
+//! host + status class. The host map is capped so a flood of
+//! distinct Host headers cannot grow it without bound; overflow
+//! folds into the `_other` label.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
+use std::time::Instant;
+
+/// Status classes in exposition order; index 4 is everything else
+/// (1xx, 0 = client vanished, branded 52x origin errors land in
+/// 5xx by their first digit).
+const STATUS_CLASSES: [&str; 5] = ["2xx", "3xx", "4xx", "5xx", "other"];
+
+fn status_class_index(status: u16) -> usize {
+    match status {
+        200..=299 => 0,
+        300..=399 => 1,
+        400..=499 => 2,
+        500..=599 => 3,
+        _ => 4,
+    }
+}
+
+/// Hard cap on distinct host labels kept in memory.
+const MAX_HOST_LABELS: usize = 512;
+const OTHER_HOST: &str = "_other";
+
+#[derive(Default)]
+struct HostRequests {
+    by_class: [AtomicU64; 5],
+}
+
+fn request_counters() -> &'static RwLock<HashMap<String, HostRequests>> {
+    static MAP: OnceLock<RwLock<HashMap<String, HostRequests>>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn process_start() -> &'static Instant {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now)
+}
+
+/// Anchor the uptime clock at process start (called from main).
+pub fn init() {
+    let _ = process_start();
+}
+
+pub fn uptime_seconds() -> u64 {
+    process_start().elapsed().as_secs()
+}
+
+/// Record one completed data-plane request. Called from the
+/// logging phase for every session, proxied or early-rejected.
+pub fn record_request(host: &str, status: u16) {
+    let class = status_class_index(status);
+    let map = request_counters();
+    {
+        let read = map.read().unwrap();
+        if let Some(entry) = read.get(host) {
+            entry.by_class[class].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if read.len() >= MAX_HOST_LABELS {
+            if let Some(other) = read.get(OTHER_HOST) {
+                other.by_class[class].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+    let mut write = map.write().unwrap();
+    // Re-check under the write lock: another thread may have
+    // inserted this host (or filled the map) meanwhile.
+    if !write.contains_key(host) && write.len() >= MAX_HOST_LABELS {
+        write
+            .entry(OTHER_HOST.to_string())
+            .or_default()
+            .by_class[class]
+            .fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    write
+        .entry(host.to_string())
+        .or_default()
+        .by_class[class]
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Total recorded requests across all hosts/classes.
+pub fn requests_total() -> u64 {
+    request_counters()
+        .read()
+        .unwrap()
+        .values()
+        .flat_map(|h| h.by_class.iter())
+        .map(|c| c.load(Ordering::Relaxed))
+        .sum()
+}
+
+/// Prometheus label-value escaping (backslash, quote, newline).
+fn escape_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Everything the exposition needs from the control plane,
+/// gathered by the API handler so this module stays store-free.
+pub struct MetricsInput {
+    pub version: &'static str,
+    /// (primary domain label, cache counters JSON) per proxy host,
+    /// in stored order. Counters come from httpcache::host_stats.
+    pub host_cache: Vec<(String, serde_json::Value)>,
+    pub proxy_hosts: usize,
+    pub proxy_hosts_enabled: usize,
+    pub redirection_hosts: usize,
+    pub dead_hosts: usize,
+    pub certificates: usize,
+}
+
+fn counter(out: &mut String, name: &str, help: &str, value: u64) {
+    out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"));
+}
+
+fn gauge(out: &mut String, name: &str, help: &str, value: u64) {
+    out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"));
+}
+
+fn json_u64(value: &serde_json::Value, key: &str) -> u64 {
+    value.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
+}
+
+/// Cache counter families: (metric name, help, stats JSON key).
+const CACHE_COUNTERS: [(&str, &str, &str); 7] = [
+    ("ppm_cache_hits_total", "HTTP cache hits.", "hits"),
+    ("ppm_cache_misses_total", "HTTP cache misses.", "misses"),
+    ("ppm_cache_stores_total", "Responses stored in the HTTP cache.", "stores"),
+    ("ppm_cache_bypasses_total", "Requests that bypassed the HTTP cache.", "bypasses"),
+    ("ppm_cache_range_hits_total", "Range requests served from the HTTP cache.", "range_hits"),
+    (
+        "ppm_cache_predictor_bypasses_total",
+        "Cache lookups bypassed by the uncacheable predictor.",
+        "predictor_bypasses",
+    ),
+    ("ppm_cache_evictions_total", "Entries evicted from the HTTP cache.", "evictions"),
+];
+
+/// Render the full exposition. `cache` is httpcache::stats().
+pub fn render(input: &MetricsInput, cache: &serde_json::Value) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("# HELP ppm_build_info Build information.\n# TYPE ppm_build_info gauge\n");
+    out.push_str(&format!(
+        "ppm_build_info{{version=\"{}\"}} 1\n",
+        escape_label(input.version)
+    ));
+    gauge(
+        &mut out,
+        "ppm_uptime_seconds",
+        "Seconds since the process started.",
+        uptime_seconds(),
+    );
+    gauge(&mut out, "ppm_proxy_hosts", "Configured proxy hosts.", input.proxy_hosts as u64);
+    gauge(
+        &mut out,
+        "ppm_proxy_hosts_enabled",
+        "Enabled proxy hosts.",
+        input.proxy_hosts_enabled as u64,
+    );
+    gauge(
+        &mut out,
+        "ppm_redirection_hosts",
+        "Configured redirection hosts.",
+        input.redirection_hosts as u64,
+    );
+    gauge(&mut out, "ppm_dead_hosts", "Configured dead (404) hosts.", input.dead_hosts as u64);
+    gauge(&mut out, "ppm_certificates", "Stored certificates.", input.certificates as u64);
+
+    // Cache counters: global series first, then the same families
+    // per host with a host label (evictions are global-only; the
+    // eviction manager does not attribute them per host).
+    for (name, help, key) in CACHE_COUNTERS {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+        out.push_str(&format!("{name} {}\n", json_u64(cache, key)));
+        if key != "evictions" {
+            for (host, stats) in &input.host_cache {
+                out.push_str(&format!(
+                    "{name}{{host=\"{}\"}} {}\n",
+                    escape_label(host),
+                    json_u64(stats, key)
+                ));
+            }
+        }
+    }
+    gauge(
+        &mut out,
+        "ppm_cache_entries",
+        "Entries currently in the HTTP cache.",
+        json_u64(cache, "entries"),
+    );
+    gauge(
+        &mut out,
+        "ppm_cache_bytes",
+        "Bytes currently in the HTTP cache.",
+        json_u64(cache, "bytes"),
+    );
+    gauge(
+        &mut out,
+        "ppm_cache_max_bytes",
+        "Configured HTTP cache size cap in bytes.",
+        json_u64(cache, "max_bytes"),
+    );
+
+    // Data-plane requests by host + status class. Hosts are
+    // sorted so scrapes diff cleanly.
+    out.push_str(
+        "# HELP ppm_http_requests_total Completed data-plane requests by host and status class.\n\
+         # TYPE ppm_http_requests_total counter\n",
+    );
+    let map = request_counters().read().unwrap();
+    let mut hosts: Vec<&String> = map.keys().collect();
+    hosts.sort();
+    for host in hosts {
+        let entry = &map[host];
+        for (class, counter) in STATUS_CLASSES.iter().zip(entry.by_class.iter()) {
+            out.push_str(&format!(
+                "ppm_http_requests_total{{host=\"{}\",status_class=\"{}\"}} {}\n",
+                escape_label(host),
+                class,
+                counter.load(Ordering::Relaxed)
+            ));
+        }
+    }
+    drop(map);
+    counter(
+        &mut out,
+        "ppm_http_requests_all_total",
+        "Completed data-plane requests, all hosts and status classes.",
+        requests_total(),
+    );
+    out
+}
+
+/// JSON summary for the Monitoring card.
+pub fn summary(input: &MetricsInput, cache: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "version": input.version,
+        "uptime_seconds": uptime_seconds(),
+        "proxy_hosts": input.proxy_hosts,
+        "proxy_hosts_enabled": input.proxy_hosts_enabled,
+        "redirection_hosts": input.redirection_hosts,
+        "dead_hosts": input.dead_hosts,
+        "certificates": input.certificates,
+        "requests_total": requests_total(),
+        "cache": {
+            "hits": json_u64(cache, "hits"),
+            "misses": json_u64(cache, "misses"),
+            "stores": json_u64(cache, "stores"),
+            "bypasses": json_u64(cache, "bypasses"),
+            "range_hits": json_u64(cache, "range_hits"),
+            "predictor_bypasses": json_u64(cache, "predictor_bypasses"),
+            "evictions": json_u64(cache, "evictions"),
+            "entries": json_u64(cache, "entries"),
+            "bytes": json_u64(cache, "bytes"),
+        },
+        "scrape_path": "/api/metrics",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input() -> MetricsInput {
+        MetricsInput {
+            version: "0.1.6",
+            host_cache: vec![(
+                "app.example.com".to_string(),
+                serde_json::json!({"hits": 7, "misses": 3, "stores": 3, "bypasses": 1,
+                    "range_hits": 2, "predictor_bypasses": 1, "evictions": 0}),
+            )],
+            proxy_hosts: 2,
+            proxy_hosts_enabled: 1,
+            redirection_hosts: 1,
+            dead_hosts: 0,
+            certificates: 3,
+        }
+    }
+
+    fn cache() -> serde_json::Value {
+        serde_json::json!({"hits": 10, "misses": 4, "stores": 4, "bypasses": 2,
+            "range_hits": 2, "predictor_bypasses": 1, "evictions": 5,
+            "entries": 9, "bytes": 12345, "max_bytes": 67108864})
+    }
+
+    #[test]
+    fn exposition_format_and_counters() {
+        record_request("metrics-test.example.com", 200);
+        record_request("metrics-test.example.com", 404);
+        record_request("metrics-test.example.com", 503);
+        let text = render(&input(), &cache());
+        // HELP/TYPE precede every family; global + per-host cache
+        // counters and host gauges are present with exact values.
+        for expected in [
+            "# TYPE ppm_cache_hits_total counter\nppm_cache_hits_total 10\n",
+            "ppm_cache_hits_total{host=\"app.example.com\"} 7\n",
+            "ppm_cache_misses_total{host=\"app.example.com\"} 3\n",
+            "ppm_cache_range_hits_total 2\n",
+            "ppm_cache_predictor_bypasses_total{host=\"app.example.com\"} 1\n",
+            "ppm_cache_evictions_total 5\n",
+            "ppm_cache_entries 9\n",
+            "ppm_proxy_hosts 2\n",
+            "ppm_proxy_hosts_enabled 1\n",
+            "ppm_build_info{version=\"0.1.6\"} 1\n",
+            "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"2xx\"} 1\n",
+            "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"4xx\"} 1\n",
+            "ppm_http_requests_total{host=\"metrics-test.example.com\",status_class=\"5xx\"} 1\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+        // Every sample line is `name[{labels}] <number>` and every
+        // family has exactly one HELP and one TYPE line.
+        let mut families = std::collections::HashSet::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                assert!(families.insert(rest.split(' ').next().unwrap().to_string()));
+            } else if !line.starts_with('#') {
+                let (series, value) = line.rsplit_once(' ').expect("sample has a value");
+                assert!(value.parse::<u64>().is_ok(), "bad sample {line:?}");
+                assert!(!series.is_empty());
+            }
+        }
+        assert!(families.contains("ppm_uptime_seconds"));
+        assert!(families.contains("ppm_http_requests_total"));
+    }
+
+    #[test]
+    fn label_escaping_and_status_classes() {
+        assert_eq!(escape_label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+        assert_eq!(status_class_index(200), 0);
+        assert_eq!(status_class_index(301), 1);
+        assert_eq!(status_class_index(404), 2);
+        assert_eq!(status_class_index(502), 3);
+        assert_eq!(status_class_index(0), 4);
+        assert_eq!(status_class_index(101), 4);
+    }
+
+    #[test]
+    fn summary_shape() {
+        let s = summary(&input(), &cache());
+        assert_eq!(s["version"], "0.1.6");
+        assert_eq!(s["proxy_hosts"], 2);
+        assert_eq!(s["cache"]["hits"], 10);
+        assert_eq!(s["cache"]["evictions"], 5);
+        assert_eq!(s["scrape_path"], "/api/metrics");
+    }
+}
+
+// ---------- HTTP handlers (admin-gated, like every other API) ----------
+
+use crate::api::{bad, require_admin, AppState, AuthUser};
+use crate::store::Kind;
+use axum::{
+    extract::State,
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+fn gather(st: &AppState) -> Result<(MetricsInput, Value), (StatusCode, Json<Value>)> {
+    let hosts = st.store.list(Kind::ProxyHosts).map_err(|e| bad(&e))?;
+    let host_cache = hosts
+        .iter()
+        .map(|h| {
+            let id = h["id"].as_i64().unwrap_or(0);
+            let label = h["domain_names"]
+                .as_array()
+                .and_then(|d| d.first())
+                .and_then(|d| d.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("#{id}"));
+            (label, crate::httpcache::host_stats(id))
+        })
+        .collect();
+    let count = |kind: Kind| st.store.count(kind).map(|n| n.max(0) as usize).unwrap_or(0);
+    let input = MetricsInput {
+        version: env!("CARGO_PKG_VERSION"),
+        host_cache,
+        proxy_hosts: hosts.len(),
+        proxy_hosts_enabled: hosts
+            .iter()
+            .filter(|h| h["enabled"].as_bool().unwrap_or(false))
+            .count(),
+        redirection_hosts: count(Kind::RedirectionHosts),
+        dead_hosts: count(Kind::DeadHosts),
+        certificates: count(Kind::Certificates),
+    };
+    Ok((input, crate::httpcache::stats()))
+}
+
+/// GET /api/metrics — Prometheus text exposition. Admin-only:
+/// host names and traffic shape are operator data, so a scrape
+/// needs the same bearer token as every other API call (no token
+/// = 401 from the AuthUser extractor, non-admin = 403).
+pub async fn metrics_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    let (input, cache) = gather(&st)?;
+    Ok((
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        render(&input, &cache),
+    )
+        .into_response())
+}
+
+/// GET /api/metrics/summary — the Monitoring card's JSON view of
+/// the same counters. Admin-only.
+pub async fn metrics_summary_h(
+    State(st): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    let (input, cache) = gather(&st)?;
+    Ok(Json(summary(&input, &cache)))
+}

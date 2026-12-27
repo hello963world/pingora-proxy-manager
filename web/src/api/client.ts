@@ -591,6 +591,9 @@ export const api = {
 		request<PerfTestResult>("/perf/test", { method: "POST", body: JSON.stringify(body) }),
 	perfRuns: (limit = 20) => request<PerfRun[]>(`/perf/runs?limit=${limit}`),
 	cacheStats: () => request<CacheStats>("/cache/stats"),
+	metricsSummary: () => request<MetricsSummary>("/metrics/summary"),
+	/** Raw Prometheus exposition text (admin-gated like the API). */
+	metricsText: () => request<string>("/metrics"),
 	cachePurgeAll: () => request<CachePurgeResult>("/cache/purge", { method: "POST" }),
 	cachePurgeHost: (hostId: number) =>
 		request<CachePurgeResult>(`/proxy-hosts/${hostId}/cache/purge`, { method: "POST" }),
@@ -1034,4 +1037,29 @@ export interface CacheStats {
 export interface CachePurgeResult {
 	purged: number;
 	host_id?: number;
+}
+
+/** GET /api/metrics/summary: the Monitoring card's view of the
+    Prometheus counters (full exposition at GET /api/metrics). */
+export interface MetricsSummary {
+	version: string;
+	uptime_seconds: number;
+	proxy_hosts: number;
+	proxy_hosts_enabled: number;
+	redirection_hosts: number;
+	dead_hosts: number;
+	certificates: number;
+	requests_total: number;
+	cache: {
+		hits: number;
+		misses: number;
+		stores: number;
+		bypasses: number;
+		range_hits: number;
+		predictor_bypasses: number;
+		evictions: number;
+		entries: number;
+		bytes: number;
+	};
+	scrape_path: string;
 }

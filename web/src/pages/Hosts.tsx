@@ -410,6 +410,7 @@ function LbGeoSection({
 											{ value: "least_connections", label: t("lbLeastConnections") },
 											{ value: "weighted", label: t("lbWeighted") },
 											{ value: "ip_hash", label: t("lbIpHash") },
+											{ value: "ketama", label: t("lbKetama") },
 										]}
 									/>
 								</div>
@@ -758,7 +759,7 @@ export function ProxyHostsPage() {
 	};
 	const { certs, lists } = useSelectOptions();
 	const res = useMemo(() => {
-		const base = coerce(proxyRes, ["certificate_id", "access_list_id", "forward_port"]);
+		const base = coerce(proxyRes, ["certificate_id", "access_list_id", "forward_port", "upstream_client_cert_id", "client_cert_ca_id"]);
 		const strip = (b: Partial<ProxyHost>) => {
 			const out = { ...(b as Record<string, unknown>) };
 			delete out.__lb_geo;
@@ -834,6 +835,22 @@ export function ProxyHostsPage() {
 		{ key: "upstream_idle_timeout_secs", label: "upstreamIdleTimeout", type: "number", help: "upstreamIdleTimeoutDesc", half: true },
 		{ key: "upstream_tcp_keepalive_secs", label: "upstreamTcpKeepalive", type: "number", help: "upstreamTcpKeepaliveDesc", half: true },
 		{ key: "upstream_pool_size", label: "upstreamPoolSize", type: "number", help: "upstreamPoolSizeDesc", half: true },
+		{ key: "upstream_mtls_enabled", label: "upstreamMtls", type: "checkbox", help: "upstreamMtlsDesc", half: true },
+		{
+			key: "upstream_client_cert_id",
+			label: "upstreamClientCert",
+			type: "select",
+			half: true,
+			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.domain_names[0] ?? `#${c.id}` }))],
+		},
+		{ key: "client_cert_verify_enabled", label: "clientCertVerify", type: "checkbox", help: "clientCertVerifyDesc", half: true },
+		{
+			key: "client_cert_ca_id",
+			label: "clientCertCa",
+			type: "select",
+			half: true,
+			options: [{ value: "", label: t("none") }, ...certs.map((c) => ({ value: String(c.id), label: c.domain_names[0] ?? `#${c.id}` }))],
+		},
 		{ key: "exploit_block_strict", label: "exploitBlockStrict", type: "checkbox", help: "exploitBlockStrictDesc", half: true },
 		{ key: "branding_enabled", label: "branding", type: "checkbox", help: "brandingDesc", half: true },
 		{ key: "branding_title_from", label: "brandingTitleFrom", type: "text", half: true },
@@ -1000,6 +1017,10 @@ export function ProxyHostsPage() {
 				upstream_idle_timeout_secs: 0,
 				upstream_tcp_keepalive_secs: 0,
 				upstream_pool_size: 0,
+				upstream_mtls_enabled: false,
+				upstream_client_cert_id: null,
+				client_cert_verify_enabled: false,
+				client_cert_ca_id: null,
 				exploit_block_strict: false,
 				branding_enabled: false,
 				branding_title_from: "",

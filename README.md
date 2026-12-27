@@ -73,15 +73,15 @@ Cloudflare control and an AI assistant — in one self-hosted panel:
 | Area | What you get |
 |---|---|
 | **Proxy** | Proxy, redirection and 404 hosts; TCP streams; per-path locations; WebSocket; Force SSL and HSTS per host; common-exploit blocking plus an opt-in strict scanner block (*.php*/*.asp*/*.cgi*/wp-* → 403); per-host Brotli/gzip upstream compression and cache headers; optional per-host branding (static files + HTML title/icon rewriting); branded error pages for 19 status codes (English/Persian, suppressed behind the Cloudflare CDN where Cloudflare serves its own) |
-| **Load balancing** | Multiple weighted upstreams per host — round-robin, weighted, least-connections, IP-hash — with passive failure marking, active health probes and failover |
+| **Load balancing** | Multiple weighted upstreams per host — round-robin, weighted, least-connections, IP-hash, ketama consistent hashing — with passive failure marking, active health probes and failover |
 | **Geo routing** | Country → upstream rules per host, backed by a GeoIP database that downloads and refreshes itself; a GeoDNS page shows every rule and the database status |
-| **TLS** | Let's Encrypt via built-in ACME (HTTP-01, queued issuance, automatic renewal) with one-click SSL per proxy host — the certificate attaches and Force SSL applies only after successful issuance, so a pending/failed issuance never takes the site down; custom certificate upload; Cloudflare Origin CA certificates issued and installed from the panel; per-SNI certificate store |
+| **TLS** | Let's Encrypt via built-in ACME (HTTP-01, queued issuance, automatic renewal) with one-click SSL per proxy host — the certificate attaches and Force SSL applies only after successful issuance, so a pending/failed issuance never takes the site down; custom certificate upload (server, client and CA certificates); upstream mTLS and downstream client-certificate verification per host; Cloudflare Origin CA certificates issued and installed from the panel; per-SNI certificate store |
 | **Panel domain** | Give the panel its own domain and it provisions the proxy host, certificate and HTTPS redirect itself |
 | **Cloudflare** | DNS record management, zone settings (SSL mode, TLS, cache, speed), cache purge and cache settings, Origin CA — without opening the Cloudflare dashboard |
 | **DDoS & bot protection** | Per-IP and per-host rate limiting with burst allowance, connection caps, automatic bans and sound alerts, IP whitelist; optional datacenter-IP bot challenge (proof-of-work plus puzzle) with verified Google/Bing/Cloudflare bot allowlist |
 | **Checklists** | 10 guided checklists — security, performance, SSL, DNS health, availability, Cloudflare, new-domain onboarding, panel hygiene, backup, incident response — 66 items evaluated against live state, with one-click fixes |
 | **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; 63 tools that read live panel state and propose changes that apply only after you confirm in chat; navigates the panel on request, archives every conversation, prompt-injection defenses fence tool data as untrusted |
-| **Operations** | Dashboard with live resource gauges and traffic chart; monitoring (host/container CPU, memory, disk, network) with 1-minute to 1-week ranges; request-log monitor with filters and retention; performance test page (latency percentiles, TTFB, history); audit log; notifications with sound |
+| **Operations** | Dashboard with live resource gauges and traffic chart; monitoring (host/container CPU, memory, disk, network) with 1-minute to 1-week ranges; request-log monitor with filters and retention; admin-gated Prometheus metrics at `GET /api/metrics`; performance test page (latency percentiles, TTFB, history); audit log; notifications with sound |
 | **Security** | 30 live security checks with remediation; access lists (IP allow/deny + Basic Auth); TOTP two-factor authentication with recovery codes and OTP step-up for sensitive operations; AES-256-GCM encryption at rest with per-message HMAC integrity; CSP and security headers; SSRF guard on upstreams; optional secret panel path with decoy redirect; role-based users |
 | **Interfaces** | Web panel (English/Persian, light/dark), `ppm` CLI, MCP server with 94 tools, REST API |
 
@@ -167,7 +167,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(Prebuilt tarballs are the 0.1.5 release.)
+(Prebuilt tarballs are the 0.1.6 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -176,7 +176,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.1.5 .
+docker build -t pingora-proxy-manager:0.1.6 .
 docker compose up -d
 ```
 
@@ -199,12 +199,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.1.5 .
+docker build -t pingora-proxy-manager:0.1.6 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.1.5
+  pingora-proxy-manager:0.1.6
 ```
 
 ## CLI and MCP
@@ -325,6 +325,48 @@ connection (`PeerOptions::max_h2_streams`) and pooled-connection
 lifetime is governed by the idle timeout. Hosts without the new
 fields keep exact pre-0.1.5 behaviour.
 
+Phase 4 (0.1.6) adds observability and identity. **Prometheus
+metrics**: `GET /api/metrics` (admin bearer token required, like
+every API call; `GET /api/metrics/summary` feeds the Monitoring
+card) serves hand-rendered text exposition — build info, uptime,
+host/certificate counts, HTTP-cache counters global and per host
+(`host` label), cache entries/bytes, and data-plane requests by
+host and status class. The exposition is rendered by hand instead
+of using the `prometheus` crate: the metric set is small and
+fixed and every counter already exists as an atomic, so a registry
+crate would add a dependency for string formatting. **Ketama**
+load balancing (`lb_algorithm: "ketama"`, `pingora-ketama`):
+clients hash by IP onto a continuum of virtual points (160 per
+weight unit, member weights honored, capped at 100), so removing
+or adding a member remaps only that member's share of clients;
+ring points derive from the member's host:port, never its pool
+position, and the ring is cached per host. **Upstream mTLS** per
+host (`upstream_mtls_enabled` + `upstream_client_cert_id`): the
+selected stored certificate is presented as the client
+certificate on TLS connections to the origin
+(`HttpPeer::client_cert_key`, cached by file mtime); a plaintext
+candidate or an unloadable certificate fails the request — never
+a silent fallback to no client certificate. When the stored
+client PEM carries its issuing chain, those CA certificates also
+anchor upstream server verification for the host (the usual
+private-PKI shape; a leaf-only PEM keeps the system roots), and
+for IP-literal upstreams the name check is skipped while chain
+verification stays on (BoringSSL matches SNI as a DNS name, so an
+IP SAN could never pass). **Downstream
+client-certificate verification** per host
+(`client_cert_verify_enabled` + `client_cert_ca_id`): connections
+whose SNI matches the host must present a certificate chaining to
+the selected CA (`SSL_VERIFY_PEER | FAIL_IF_NO_PEER_CERT` with a
+per-connection CA store set in the certificate callback; other
+hosts never request a certificate), and `request_filter`
+fail-closes anything the handshake could not cover (plain HTTP,
+resumed sessions). The verified subject is written to the access
+log (`client_cert=CN=...`). A CA certificate may be uploaded
+without its private key, and clientAuth-only certificates may be
+stored for mTLS; neither can be attached as a server certificate
+(readiness still requires serverAuth). Hosts without the new
+fields keep exact pre-0.1.6 behaviour.
+
 The AI assistant chat (0.1.5) keeps confirmation cards inline in
 the conversation timeline (similar proposals grouped into one
 card with one decision, continuation replies below the card),
@@ -441,7 +483,7 @@ Design contract that lives in this repository: [ACME.md](ACME.md)
 ## Development
 
 ```bash
-cd server && source build-env.sh && cargo test   # 289 tests
+cd server && source build-env.sh && cargo test   # 295 tests
 cd web && npm ci && npm run build                # panel frontend
 cd cli && cargo build --release                  # ppm CLI + MCP server
 ./tests/integration.sh                           # end-to-end HTTP scenarios

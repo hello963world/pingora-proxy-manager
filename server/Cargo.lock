@@ -2576,13 +2576,14 @@ dependencies = [
 
 [[package]]
 name = "pingora-proxy-manager"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "aes-gcm",
  "async-trait",
  "axum",
  "base64 0.23.1",
  "bcrypt",
+ "boring",
  "brotli",
  "bytes",
  "data-encoding",
@@ -2598,6 +2599,7 @@ dependencies = [
  "maxminddb",
  "pingora",
  "pingora-cache",
+ "pingora-ketama",
  "qrcode",
  "rcgen",
  "reqwest",

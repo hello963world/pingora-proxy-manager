@@ -214,6 +214,85 @@ fn extensions(der: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 /// digitalSignature or keyEncipherment (the two TLS server uses).
 /// Absent extensions impose no restriction (RFC 5280). A present but
 /// unparseable extension fails closed.
+/// Client-authentication purpose (phase 4): EKU, when present,
+/// must allow clientAuth (1.3.6.1.5.5.7.3.2) or anyEKU; KU, when
+/// present, must allow digitalSignature (the TLS client use).
+/// Absent extensions impose no restriction. This never makes a
+/// certificate usable as a *server* certificate — readiness()
+/// keeps judging that by leaf_purpose_ok alone.
+fn leaf_client_purpose_ok(der: &[u8]) -> bool {
+    let Some(exts) = extensions(der) else {
+        return false;
+    };
+    for (oid, value) in &exts {
+        match oid.as_str() {
+            "2.5.29.37" => {
+                let Some((seq, _)) = parse_tlv(value) else {
+                    return false;
+                };
+                if seq.tag != 0x30 {
+                    return false;
+                }
+                let Some(oids) = children(seq.content) else {
+                    return false;
+                };
+                let allowed = oids.iter().any(|o| {
+                    o.tag == 0x06
+                        && matches!(
+                            oid_string(o.content).as_deref(),
+                            Some("1.3.6.1.5.5.7.3.2") | Some("2.5.29.37.0")
+                        )
+                });
+                if !allowed {
+                    return false;
+                }
+            }
+            "2.5.29.15" => {
+                let Some((bits, _)) = parse_tlv(value) else {
+                    return false;
+                };
+                if bits.tag != 0x03 || bits.content.len() < 2 {
+                    return false;
+                }
+                if bits.content[1] & 0x80 == 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Basic-constraints CA:TRUE on the leaf (2.5.29.19). A CA
+/// certificate may be uploaded without its private key (phase 4
+/// client-cert verification needs only the CA certificate; the
+/// key must never have to leave the CA).
+fn leaf_is_ca(der: &[u8]) -> bool {
+    let Some(exts) = extensions(der) else {
+        return false;
+    };
+    for (oid, value) in &exts {
+        if oid == "2.5.29.19" {
+            // SEQUENCE { BOOLEAN cA DEFAULT FALSE, INTEGER pathLen OPTIONAL }
+            let Some((seq, _)) = parse_tlv(value) else {
+                return false;
+            };
+            if seq.tag != 0x30 {
+                return false;
+            }
+            let Some(parts) = children(seq.content) else {
+                return false;
+            };
+            return parts
+                .first()
+                .map(|b| b.tag == 0x01 && b.content.iter().any(|&v| v != 0))
+                .unwrap_or(false);
+        }
+    }
+    false
+}
+
 fn leaf_purpose_ok(der: &[u8]) -> bool {
     let Some(exts) = extensions(der) else {
         return false;
@@ -316,6 +395,11 @@ pub(crate) fn inspect_certificate(cert_pem: &str, key_pem: Option<&str>) -> Resu
         .to_der()
         .map(|der| leaf_purpose_ok(&der))
         .unwrap_or(false);
+    let client_purpose_ok = leaf
+        .to_der()
+        .map(|der| leaf_client_purpose_ok(&der))
+        .unwrap_or(false);
+    let is_ca = leaf.to_der().map(|der| leaf_is_ca(&der)).unwrap_or(false);
 
     let key_match = match key_pem {
         Some(kp) if !kp.is_empty() => {
@@ -360,6 +444,8 @@ pub(crate) fn inspect_certificate(cert_pem: &str, key_pem: Option<&str>) -> Resu
             "within_validity_window": all_within_validity,
             "chain_signatures": chain_signatures_ok,
             "server_purpose": purpose_ok,
+            "client_purpose": client_purpose_ok,
+            "is_ca": is_ca,
             "key_match": key_match,
         },
     }))

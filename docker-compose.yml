@@ -5,13 +5,13 @@
 # Or from a checkout:  ./install.sh
 #
 # This file deliberately has NO build: section. The image
-# pingora-proxy-manager:0.1.5 is built from this checkout by
-# install.sh (`docker build -t pingora-proxy-manager:0.1.5 .`,
+# pingora-proxy-manager:0.1.6 is built from this checkout by
+# install.sh (`docker build -t pingora-proxy-manager:0.1.6 .`,
 # after building web/dist) and then started with this file.
 # pull_policy: never stops Compose from trying to pull that name
 # from a registry, where it does not exist. Manual equivalent:
 #   cd web && npm ci && npm run build && cd ..
-#   docker build -t pingora-proxy-manager:0.1.5 .
+#   docker build -t pingora-proxy-manager:0.1.6 .
 #   docker compose up -d
 # Upgrade: git pull && ./install.sh (rebuilds the image, recreates
 # the container on the same ppm-data volume).
@@ -38,7 +38,7 @@
 
 services:
   app:
-    image: pingora-proxy-manager:0.1.5
+    image: pingora-proxy-manager:0.1.6
     pull_policy: never
     container_name: pingora-proxy-manager
     restart: unless-stopped

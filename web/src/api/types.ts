@@ -12,7 +12,7 @@ export interface ProxyUpstream {
 	weight: number;
 }
 
-export type LbAlgorithm = "round_robin" | "least_connections" | "weighted" | "ip_hash";
+export type LbAlgorithm = "round_robin" | "least_connections" | "weighted" | "ip_hash" | "ketama";
 
 /** Active health-check settings for a load-balanced proxy host. */
 export interface HealthCheck {
@@ -67,6 +67,15 @@ export interface ProxyHost {
 	upstream_tcp_keepalive_secs?: number;
 	/** Max concurrent h2 streams per pooled connection. */
 	upstream_pool_size?: number;
+	/** Upstream mTLS: present the selected certificate as the
+	    client certificate to the https origin. Absent/off = off. */
+	upstream_mtls_enabled?: boolean;
+	upstream_client_cert_id?: number | null;
+	/** Downstream client-certificate verification: TLS clients
+	    must present a certificate chaining to the selected CA.
+	    Absent/off = no client certificate requested. */
+	client_cert_verify_enabled?: boolean;
+	client_cert_ca_id?: number | null;
 	/** One-click SSL intent while issuance is in flight; the cert
 	    attaches only after successful issuance. Server-managed. */
 	pending_certificate_id?: number | null;

@@ -18,7 +18,7 @@ import { Card, CardDescription, CardHeader, CardPanel, CardTitle } from "@/compo
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api, type CacheStats } from "../api/client";
+import { api, type CacheStats, type MetricsSummary } from "../api/client";
 import type { SystemHistoryPoint, SystemInfo } from "../api/types";
 import { CfIcon } from "../components/CfIcon";
 import { Button, Segmented } from "../components/primitives";
@@ -571,6 +571,9 @@ export function MonitoringPage() {
 	const intl = localeMeta(lang)?.intl ?? "en-US";
 	const [sys, setSys] = useState<SystemInfo | null>(null);
 	const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
+	const [metrics, setMetrics] = useState<MetricsSummary | null>(null);
+	const [metricsBusy, setMetricsBusy] = useState(false);
+	const [metricsError, setMetricsError] = useState(false);
 	const [range, setRange] = useState<RangeKey>("5");
 	const [live, setLive] = useState(false);
 	const [history, setHistory] = useState<SystemHistoryPoint[] | null>(null);
@@ -651,6 +654,8 @@ export function MonitoringPage() {
 			try {
 				const data = await api.cacheStats();
 				if (alive) setCacheStats(data);
+				const summary = await api.metricsSummary();
+				if (alive) setMetrics(summary);
 			} catch {
 				/* keep the last good payload */
 			}
@@ -731,6 +736,25 @@ export function MonitoringPage() {
 		Math.max(1024, ...netInSeries.map((p) => p.v), ...netOutSeries.map((p) => p.v)) * 1.15;
 	const lastText = (s: SeriesPoint[]) =>
 		s.length > 0 ? formatPercent(s[s.length - 1].v, intl, 1) : undefined;
+
+	/* The scrape endpoint needs the admin bearer token, so a plain
+	   link cannot open it: fetch the exposition with the panel's
+	   token and open the text as a blob document. */
+	const viewScrape = async () => {
+		if (metricsBusy) return;
+		setMetricsBusy(true);
+		setMetricsError(false);
+		try {
+			const text = await api.metricsText();
+			const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+			window.open(url, "_blank", "noopener");
+			window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+		} catch {
+			setMetricsError(true);
+		} finally {
+			setMetricsBusy(false);
+		}
+	};
 
 	const host = sys?.host;
 	const container = sys?.container;
@@ -973,6 +997,49 @@ export function MonitoringPage() {
 									))}
 								</TableBody>
 							</Table>
+						)}
+					</CardPanel>
+				</Card>
+				<Card>
+					<CardHeader className="border-b px-[18px] py-3">
+						<CardTitle className="flex items-center gap-2 text-[14px]">
+							<IconActivity size={18} stroke={1.5} className="shrink-0 text-icon" />
+							{t("metricsTitle")}
+						</CardTitle>
+						<CardDescription className="text-xs">{t("metricsDesc")}</CardDescription>
+					</CardHeader>
+					<CardPanel className="p-[18px]">
+						{metrics === null ? (
+							<Skeleton className="h-[72px] w-full rounded-[9px]" />
+						) : (
+							<div className="flex flex-wrap items-center gap-x-8 gap-y-3">
+								{[
+									[t("metricsRequests"), nf.format(metrics.requests_total)],
+									[
+										t("metricsHosts"),
+										`${nf.format(metrics.proxy_hosts_enabled)}/${nf.format(metrics.proxy_hosts)}`,
+									],
+									[t("metricsCacheHits"), nf.format(metrics.cache.hits)],
+									[t("metricsCacheMisses"), nf.format(metrics.cache.misses)],
+									[t("metricsUptime"), formatUptime(metrics.uptime_seconds, intl)],
+								].map(([label, value]) => (
+									<div key={label} className="flex min-w-0 flex-col gap-[3px]">
+										<div className="ppm-stat-label">{label}</div>
+										<div className="ppm-stat-value tabular-nums">{value}</div>
+									</div>
+								))}
+								<div className="ms-auto flex items-center gap-3">
+									<span dir="ltr" className="font-mono text-[12px] text-muted-foreground">
+										GET {metrics.scrape_path}
+									</span>
+									<Button size="sm" disabled={metricsBusy} onClick={() => void viewScrape()}>
+										{t("metricsViewScrape")}
+									</Button>
+								</div>
+								{metricsError && (
+									<p className="w-full text-[12.5px] text-muted-foreground">{t("metricsScrapeFailed")}</p>
+								)}
+							</div>
 						)}
 					</CardPanel>
 				</Card>

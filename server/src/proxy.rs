@@ -81,18 +81,30 @@ fn absolute_form_mismatch(session: &Session, tls: bool) -> bool {
     }
 }
 
-/// SNI captured at handshake-complete (see DynamicCertStore).
-pub struct SniHost(pub String);
+/// TLS facts captured at handshake-complete (see
+/// DynamicCertStore): the SNI name the certificate was selected
+/// for, and the downstream client certificate when one was
+/// presented and verified against the host's CA (phase 4).
+pub struct TlsInfo {
+    pub sni: Option<String>,
+    pub client_cert_subject: Option<String>,
+    pub client_cert_verified: bool,
+}
 
-fn sni_host(session: &Session) -> Option<String> {
+fn tls_info(session: &Session) -> Option<&TlsInfo> {
     session
         .as_downstream()
         .digest()?
         .ssl_digest
         .as_ref()?
         .extension
-        .get::<SniHost>()
-        .map(|s| normalize_host(&s.0))
+        .get::<TlsInfo>()
+}
+
+fn sni_host(session: &Session) -> Option<String> {
+    tls_info(session)
+        .and_then(|info| info.sni.as_deref())
+        .map(normalize_host)
         .filter(|h| !h.is_empty())
 }
 
@@ -452,6 +464,16 @@ pub struct Ctx {
     http_cache_ttl_secs: u32,
     /// Phase 3 upstream protocol/pool tuning captured at routing.
     upstream_tuning: UpstreamTuning,
+    /// Phase 4 upstream mTLS captured at routing: present this
+    /// certificate as the client certificate to the origin.
+    upstream_mtls_enabled: bool,
+    upstream_client_cert_id: Option<i64>,
+    /// Routed proxy host id (0 until routing), for log lines.
+    proxy_host_id: i64,
+    /// Verified downstream client-certificate subject (phase 4),
+    /// captured at routing for the access log; None when the
+    /// connection presented no (verified) client certificate.
+    client_cert_subject: Option<String>,
     /// This request is gRPC (host toggle on + application/grpc):
     /// cache and body compression bypass, trailers pass through.
     grpc_request: bool,
@@ -960,6 +982,86 @@ fn is_grpc_content_type(value: Option<&str>) -> bool {
     })
 }
 
+
+// ---------- upstream mTLS client certificate (phase 4) ----------
+
+/// Cached client CertKey plus the file mtimes it was loaded from,
+/// mirroring DynamicCertStore: a replaced certificate is picked up
+/// on the next connection, never served stale until restart, and
+/// the files are not re-read per request.
+struct CachedClientCert {
+    cert_key: Arc<pingora::utils::tls::CertKey>,
+    /// Trust anchors for the upstream server certificate, taken
+    /// from the chain certificates after the leaf when the stored
+    /// PEM carries them (the usual private-PKI mTLS shape: one CA
+    /// signs both the client certificate and the origin). `None`
+    /// for a leaf-only PEM, which keeps the system roots.
+    ca: Option<Arc<Box<[X509]>>>,
+    crt_mtime: Option<std::time::SystemTime>,
+    key_mtime: Option<std::time::SystemTime>,
+}
+
+fn client_cert_cache() -> &'static Mutex<HashMap<i64, CachedClientCert>> {
+    static CACHE: OnceLock<Mutex<HashMap<i64, CachedClientCert>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Load (and cache) the client certificate/key pair of a stored
+/// Certificate record for upstream mTLS. Every failure is a hard
+/// error string: the caller must fail the connection rather than
+/// silently connect without a client certificate.
+fn load_client_cert_key(
+    data_dir: &std::path::Path,
+    cert_id: i64,
+) -> Result<(Arc<pingora::utils::tls::CertKey>, Option<Arc<Box<[X509]>>>), String> {
+    let crt_path = data_dir.join(format!("certs/{cert_id}.crt"));
+    let key_path = data_dir.join(format!("certs/{cert_id}.key"));
+    let crt_mtime = std::fs::metadata(&crt_path).and_then(|m| m.modified()).ok();
+    let key_mtime = std::fs::metadata(&key_path).and_then(|m| m.modified()).ok();
+    if crt_mtime.is_none() || key_mtime.is_none() {
+        client_cert_cache().lock().unwrap().remove(&cert_id);
+        return Err(format!(
+            "client certificate {cert_id}: files missing under {}",
+            crt_path.display()
+        ));
+    }
+    {
+        let cache = client_cert_cache().lock().unwrap();
+        if let Some(hit) = cache.get(&cert_id) {
+            if hit.crt_mtime == crt_mtime && hit.key_mtime == key_mtime {
+                return Ok((hit.cert_key.clone(), hit.ca.clone()));
+            }
+        }
+    }
+    let crt = std::fs::read(&crt_path)
+        .map_err(|e| format!("client certificate {cert_id}: read {}: {e}", crt_path.display()))?;
+    let key = std::fs::read(&key_path)
+        .map_err(|e| format!("client certificate {cert_id}: read {}: {e}", key_path.display()))?;
+    let chain = X509::stack_from_pem(&crt)
+        .map_err(|_| format!("client certificate {cert_id}: invalid certificate PEM"))?;
+    if chain.is_empty() {
+        return Err(format!("client certificate {cert_id}: empty certificate chain"));
+    }
+    let pkey = PKey::private_key_from_pem(&key)
+        .map_err(|_| format!("client certificate {cert_id}: invalid private key PEM"))?;
+    let ca: Option<Arc<Box<[X509]>>> = if chain.len() > 1 {
+        Some(Arc::new(chain[1..].to_vec().into_boxed_slice()))
+    } else {
+        None
+    };
+    let cert_key = Arc::new(pingora::utils::tls::CertKey::new(chain, pkey));
+    client_cert_cache().lock().unwrap().insert(
+        cert_id,
+        CachedClientCert {
+            cert_key: cert_key.clone(),
+            ca: ca.clone(),
+            crt_mtime,
+            key_mtime,
+        },
+    );
+    Ok((cert_key, ca))
+}
+
 fn apply_peer_timeouts(peer: &mut HttpPeer, websocket_support: bool) {
     apply_peer_options(peer, websocket_support, false, &UpstreamTuning::default());
 }
@@ -1152,6 +1254,20 @@ struct HostLb {
     members: Mutex<HashMap<(String, u16), Arc<MemberState>>>,
     /// Serializes smooth-WRR current-weight updates per host.
     swrr_lock: Mutex<()>,
+    /// Cached ketama continuum (phase 4), keyed by the candidate
+    /// fingerprint it was built from; rebuilt only when the
+    /// candidate set (member host/port/weight) changes, never
+    /// per request.
+    ketama: Mutex<Option<KetamaRing>>,
+}
+
+/// One built ketama ring plus the map back from the ring's
+/// synthetic node addresses to pool member indices.
+struct KetamaRing {
+    fingerprint: String,
+    continuum: pingora_ketama::Continuum,
+    /// Synthetic node address -> member index in the full pool.
+    nodes: HashMap<std::net::SocketAddr, usize>,
 }
 
 fn lb_registry() -> &'static Mutex<HashMap<i64, Arc<HostLb>>> {
@@ -1169,6 +1285,7 @@ fn host_lb(host_id: i64) -> Arc<HostLb> {
                 rr: AtomicU64::new(0),
                 members: Mutex::new(HashMap::new()),
                 swrr_lock: Mutex::new(()),
+                ketama: Mutex::new(None),
             })
         })
         .clone()
@@ -1244,10 +1361,104 @@ fn pick_index(
             client_ip.hash(&mut hasher);
             candidates[(hasher.finish() as usize) % candidates.len()]
         }
+        "ketama" => ketama_pick(members, candidates, lb, client_ip),
         // "round_robin" and anything unknown (validation whitelists
         // the stored value; this is the safe fallback).
         _ => candidates[(lb.rr.fetch_add(1, Ordering::Relaxed) as usize) % candidates.len()],
     }
+}
+
+/// FNV-1a 64-bit: stable across processes and Rust releases
+/// (unlike DefaultHasher), which the ketama node addresses need —
+/// a member's ring points must not move when the process restarts.
+fn fnv1a64(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hash = seed;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Stable synthetic ring address for one pool member.
+/// pingora-ketama buckets are SocketAddrs and ring points are
+/// hashed from the address string, but pool members may be
+/// hostnames. Deriving a synthetic IPv6 address from the member's
+/// host:port (never from its pool index) keeps every member's
+/// points identical when another member is added or removed —
+/// that is the whole point of consistent hashing. 128 bits of
+/// FNV-1a make an accidental address collision between distinct
+/// members negligible; identical host:port members are the same
+/// member by definition.
+fn ketama_node_addr(member: &Upstream) -> std::net::SocketAddr {
+    let key = format!("{}:{}", member.host.to_ascii_lowercase(), member.port);
+    let hi = fnv1a64(0xcbf2_9ce4_8422_2325, key.as_bytes());
+    let lo = fnv1a64(0x8422_2325_cbf2_9ce4, key.as_bytes());
+    let mut octets = [0u8; 16];
+    octets[..8].copy_from_slice(&hi.to_be_bytes());
+    octets[8..].copy_from_slice(&lo.to_be_bytes());
+    std::net::SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::from(octets)), member.port)
+}
+
+/// Ketama consistent hashing (phase 4, pingora-ketama): the
+/// client IP is hashed onto a continuum of virtual points
+/// (160 per weight unit, nginx-style), so clients spread evenly
+/// like ip_hash but removing/adding a member remaps only that
+/// member's share of clients instead of nearly all of them.
+/// Member weights scale the point count, capped so an absurd
+/// weight cannot blow up the ring (32 members x cap x 160
+/// points worst case). The ring is cached per host and rebuilt
+/// only when the candidate set changes (config edit or a member
+/// entering/leaving the healthy set).
+fn ketama_pick(
+    members: &[Upstream],
+    candidates: &[usize],
+    lb: &HostLb,
+    client_ip: Option<IpAddr>,
+) -> usize {
+    const MAX_KETAMA_WEIGHT: u32 = 100;
+    let fingerprint = candidates
+        .iter()
+        .map(|&i| {
+            format!(
+                "{}:{}:{}",
+                members[i].host.to_ascii_lowercase(),
+                members[i].port,
+                members[i].weight.clamp(1, MAX_KETAMA_WEIGHT)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut cache = lb.ketama.lock().unwrap();
+    let stale = cache
+        .as_ref()
+        .map(|ring| ring.fingerprint != fingerprint)
+        .unwrap_or(true);
+    if stale {
+        let mut nodes = HashMap::new();
+        let buckets: Vec<pingora_ketama::Bucket> = candidates
+            .iter()
+            .map(|&i| {
+                let addr = ketama_node_addr(&members[i]);
+                nodes.insert(addr, i);
+                pingora_ketama::Bucket::new(
+                    addr,
+                    members[i].weight.clamp(1, MAX_KETAMA_WEIGHT),
+                )
+            })
+            .collect();
+        *cache = Some(KetamaRing {
+            fingerprint,
+            continuum: pingora_ketama::Continuum::new(&buckets),
+            nodes,
+        });
+    }
+    let ring = cache.as_ref().expect("ring just built");
+    let key = client_ip.map(|ip| ip.to_string()).unwrap_or_default();
+    ring.continuum
+        .node(key.as_bytes())
+        .and_then(|addr| ring.nodes.get(&addr).copied())
+        .unwrap_or(candidates[0])
 }
 
 fn lb_member_current(state: &MemberState) -> std::sync::MutexGuard<'_, i64> {
@@ -1606,6 +1817,10 @@ impl ProxyHttp for ManagerProxy {
             http_cache_enabled: false,
             http_cache_ttl_secs: 300,
             upstream_tuning: UpstreamTuning::default(),
+            upstream_mtls_enabled: false,
+            upstream_client_cert_id: None,
+            proxy_host_id: 0,
+            client_cert_subject: None,
             grpc_request: false,
             websocket_upgrade: false,
             cache_key: None,
@@ -1734,6 +1949,9 @@ impl ProxyHttp for ManagerProxy {
             }
         };
         ctx.error_pages = entry.error_pages;
+        ctx.client_cert_subject = tls_info(session)
+            .filter(|info| info.client_cert_verified)
+            .and_then(|info| info.client_cert_subject.clone());
         ctx.hsts = entry.hsts_enabled;
         let hsts = self.tls && entry.hsts_enabled;
         let panel_managed = snap.is_panel_host(entry.id);
@@ -1863,6 +2081,29 @@ impl ProxyHttp for ManagerProxy {
             )
         {
             return redirect_to_https(session, &host).await;
+        }
+
+        // Downstream client-certificate verification (phase 4):
+        // the handshake already required a CA-signed certificate
+        // for this SNI (see DynamicCertStore); this is the
+        // fail-closed second line for every path the handshake
+        // cannot cover — plain HTTP without a Force-SSL redirect,
+        // a resumed session, or a verify toggle switched on after
+        // the connection was established. No verified client
+        // certificate, no service on this host.
+        if entry.client_cert_verify_enabled {
+            let verified = self.tls
+                && tls_info(session)
+                    .map(|info| info.client_cert_verified)
+                    .unwrap_or(false);
+            if !verified {
+                log::warn!(
+                    "proxy host {} ({}): client certificate required but not verified; refusing",
+                    entry.id,
+                    host
+                );
+                return respond_branded_hsts(session, 403, entry.error_pages, &[], hsts).await;
+            }
         }
 
         // Bot gate (Wave L, stealth.rs): datacenter/automation
@@ -2004,6 +2245,10 @@ impl ProxyHttp for ManagerProxy {
         ctx.http_cache_enabled = entry.http_cache_enabled;
         ctx.http_cache_ttl_secs = entry.http_cache_ttl_secs.clamp(1, 86400);
         ctx.upstream_tuning = UpstreamTuning::from(&entry);
+        ctx.upstream_mtls_enabled = entry.upstream_mtls_enabled;
+        ctx.upstream_client_cert_id = entry.upstream_client_cert_id;
+        ctx.proxy_host_id = entry.id;
+
         ctx.grpc_request = entry.upstream_grpc
             && is_grpc_content_type(header_str(session, "content-type").as_deref());
         ctx.websocket_upgrade = session
@@ -2318,6 +2563,56 @@ impl ProxyHttp for ManagerProxy {
             }
             ctx.upstream = Some((cand.scheme.clone(), cand.host.clone(), cand.port));
             let use_tls = cand.scheme == "https";
+            // Upstream mTLS (phase 4): when the host has it on,
+            // the selected client certificate is mandatory on
+            // every candidate. A plaintext candidate or an
+            // unloadable certificate fails the request outright —
+            // never a silent fallback to no client certificate,
+            // which would either break the origin handshake
+            // mysteriously or, worse, succeed unauthenticated.
+            let client_cert_key = if ctx.upstream_mtls_enabled {
+                if !use_tls {
+                    log::error!(
+                        "proxy host {}: upstream mTLS is on but candidate {}:{} is plaintext; refusing",
+                        ctx.proxy_host_id,
+                        cand.host,
+                        cand.port
+                    );
+                    ctx.error_override = Some(502);
+                    return Err(Error::new_str(
+                        "upstream mTLS requires an https upstream",
+                    ));
+                }
+                let Some(cert_id) = ctx.upstream_client_cert_id else {
+                    log::error!(
+                        "proxy host {}: upstream mTLS is on but no client certificate selected; refusing",
+                        ctx.proxy_host_id
+                    );
+                    ctx.error_override = Some(502);
+                    return Err(Error::new_str(
+                        "upstream mTLS enabled without a client certificate",
+                    ));
+                };
+                match load_client_cert_key(&self.data_dir, cert_id) {
+                    Ok(pair) => Some(pair),
+                    Err(e) => {
+                        log::error!(
+                            "proxy host {}: upstream mTLS client certificate load failed: {e}",
+                            ctx.proxy_host_id
+                        );
+                        ctx.error_override = Some(502);
+                        return Err(Error::new_str(
+                            "upstream mTLS client certificate failed to load",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let (client_cert_key, upstream_ca) = match client_cert_key {
+                Some((cert_key, ca)) => (Some(cert_key), ca),
+                None => (None, None),
+            };
             // SNI + certificate hostname verification use the
             // configured hostname, never the pinned IP.
             let sni = if use_tls {
@@ -2326,6 +2621,27 @@ impl ProxyHttp for ManagerProxy {
                 String::new()
             };
             let mut peer = Box::new(HttpPeer::new(SocketAddr::new(ip, cand.port), use_tls, sni));
+            // Pingora presents this on the upstream TLS handshake
+            // (HttpPeer::client_cert_key; the pool reuse hash
+            // includes the certificate serial, so mTLS and plain
+            // connections to the same origin never share a pooled
+            // connection).
+            peer.client_cert_key = client_cert_key;
+            // Private-PKI origins: when the stored client PEM
+            // carries its issuing chain, those CA certificates
+            // also anchor upstream server verification for this
+            // host (leaf-only PEMs keep the system roots).
+            if let Some(ca) = upstream_ca {
+                peer.options.ca = Some(ca);
+            }
+            // IP-literal upstream: Pingora/BoringSSL hostname
+            // verification matches the SNI as a DNS name, so an
+            // IP SAN can never match and every such origin would
+            // fail with CERTIFICATE_VERIFY_FAILED. Keep chain
+            // verification, skip only the name check for IP SNI.
+            if use_tls && cand.host.parse::<IpAddr>().is_ok() {
+                peer.options.verify_hostname = false;
+            }
             apply_peer_options(&mut peer, ctx.websocket_support, ctx.websocket_upgrade, &ctx.upstream_tuning);
             return Ok(peer);
         }
@@ -2763,14 +3079,15 @@ impl ProxyHttp for ManagerProxy {
             .map(|i| i.to_string())
             .unwrap_or_default();
         let line = format!(
-            "ts={} host={} ip={} method={} uri={} status={} tls={}\n",
+            "ts={} host={} ip={} method={} uri={} status={} tls={} client_cert={}\n",
             crate::auth::now_unix(),
             host,
             ip,
             method,
             crate::reqlog::redact_path(&uri),
             status,
-            self.tls
+            self.tls,
+            ctx.client_cert_subject.as_deref().unwrap_or("-")
         );
         write_access_log(&self.data_dir, &line);
 
@@ -2816,6 +3133,8 @@ impl ProxyHttp for ManagerProxy {
                 .map(|(name, value)| (name.as_str().len(), value.len())),
         );
         crate::reqlog::record_traffic(request_bytes, response_bytes as u64);
+        // Prometheus request counters (phase 4, metrics.rs).
+        crate::metrics::record_request(&host, status);
         self.reqlog.log(crate::reqlog::RequestLog {
             created_at: crate::auth::now_unix(),
             method,
@@ -2855,6 +3174,10 @@ pub struct DynamicCertStore {
     pub snapshot: SharedSnapshot,
     pub data_dir: PathBuf,
     cache: Mutex<HashMap<i64, CachedCert>>,
+    /// Client-certificate CA chains (phase 4), keyed by
+    /// certificate id with the .crt mtime they were loaded from.
+    /// Only the certificate file is read for a CA — never its key.
+    ca_cache: Mutex<HashMap<i64, (Option<std::time::SystemTime>, Vec<X509>)>>,
 }
 
 impl DynamicCertStore {
@@ -2863,6 +3186,110 @@ impl DynamicCertStore {
             snapshot,
             data_dir,
             cache: Mutex::new(HashMap::new()),
+            ca_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Load the CA chain of a stored Certificate record from
+    /// certs/<id>.crt (cached by mtime like the server certs).
+    fn load_ca(&self, id: i64) -> Option<Vec<X509>> {
+        let crt_path = self.data_dir.join(format!("certs/{id}.crt"));
+        let crt_mtime = std::fs::metadata(&crt_path).and_then(|m| m.modified()).ok();
+        if crt_mtime.is_none() {
+            self.ca_cache.lock().unwrap().remove(&id);
+            return None;
+        }
+        {
+            let cache = self.ca_cache.lock().unwrap();
+            if let Some((mtime, chain)) = cache.get(&id) {
+                if *mtime == crt_mtime {
+                    return Some(chain.clone());
+                }
+            }
+        }
+        let crt = std::fs::read(&crt_path).ok()?;
+        let chain = X509::stack_from_pem(&crt).ok()?;
+        if chain.is_empty() {
+            return None;
+        }
+        self.ca_cache
+            .lock()
+            .unwrap()
+            .insert(id, (crt_mtime, chain.clone()));
+        Some(chain)
+    }
+
+    /// Downstream client-certificate verification (phase 4),
+    /// applied per connection inside the certificate callback —
+    /// which BoringSSL runs after the ClientHello (SNI known) and
+    /// before the server flight, so the verify mode and CA store
+    /// set here govern this connection's CertificateRequest.
+    /// Only SNI names whose proxy host has the toggle on request
+    /// a client certificate; every other host is untouched.
+    /// Fail closed: toggle on but CA missing/unloadable still
+    /// demands a certificate, verified against an empty store,
+    /// so no client can pass until the operator fixes the CA.
+    fn apply_client_cert_verify(&self, ssl: &mut SslRef, name: &str) {
+        let host = {
+            let snap = self.snapshot.read().unwrap();
+            snap.proxy_host_for(name).cloned()
+        };
+        let Some(host) = host.filter(|h| h.client_cert_verify_enabled) else {
+            return;
+        };
+        use pingora::tls::ssl::SslVerifyMode;
+        ssl.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+        let ca_chain = host.client_cert_ca_id.and_then(|id| self.load_ca(id));
+        match (&ca_chain, host.client_cert_ca_id) {
+            (Some(_), _) => {}
+            (None, Some(id)) => log::error!(
+                "proxy host {} ({name}): client-cert CA {id} failed to load;                  refusing all client certificates",
+                host.id
+            ),
+            (None, None) => log::error!(
+                "proxy host {} ({name}): client-cert verification on but no CA selected;                  refusing all client certificates",
+                host.id
+            ),
+        }
+        // Trust store for this connection only.
+        match pingora::tls::x509::store::X509StoreBuilder::new() {
+            Ok(mut builder) => {
+                if let Some(chain) = &ca_chain {
+                    for ca in chain {
+                        if let Err(e) = builder.add_cert(ca) {
+                            log::error!(
+                                "proxy host {} ({name}): CA store add_cert failed: {e}",
+                                host.id
+                            );
+                        }
+                    }
+                }
+                let store = builder.build();
+                if let Err(e) = ext::ssl_set_verify_cert_store(ssl, &store) {
+                    log::error!(
+                        "proxy host {} ({name}): set verify cert store failed: {e}",
+                        host.id
+                    );
+                }
+            }
+            Err(e) => log::error!(
+                "proxy host {} ({name}): X509StoreBuilder failed: {e}",
+                host.id
+            ),
+        }
+        // Advertise the accepted CA names so browsers/clients know
+        // which certificate to present.
+        if let Some(ca_id) = host.client_cert_ca_id {
+            if ca_chain.is_some() {
+                let crt_path = self.data_dir.join(format!("certs/{ca_id}.crt"));
+                match boring::x509::X509Name::load_client_ca_file(&crt_path) {
+                    Ok(list) => ssl.set_client_ca_list(list),
+                    Err(e) => log::warn!(
+                        "proxy host {} ({name}): client CA list load failed: {e}",
+                        host.id
+                    ),
+                }
+            }
         }
     }
 
@@ -2918,10 +3345,12 @@ impl TlsAccept for DynamicCertStore {
         };
         let Some(cert_id) = cert_id else {
             log::warn!("no certificate configured for SNI {name:?}");
+            self.apply_client_cert_verify(ssl, &name);
             return;
         };
         let Some((chain, key)) = self.load(cert_id) else {
             log::error!("certificate {cert_id} for SNI {name:?} failed to load");
+            self.apply_client_cert_verify(ssl, &name);
             return;
         };
         let (leaf, rest) = chain.split_first().expect("chain checked non-empty");
@@ -2939,17 +3368,51 @@ impl TlsAccept for DynamicCertStore {
                 return;
             }
         }
+        self.apply_client_cert_verify(ssl, &name);
     }
 
     async fn handshake_complete_callback(
         &self,
         ssl: &SslRef,
     ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
-        ssl.servername(pingora::tls::ssl::NameType::HOST_NAME)
-            .map(|name| {
-                std::sync::Arc::new(SniHost(name.to_string()))
-                    as std::sync::Arc<dyn std::any::Any + Send + Sync>
-            })
+        // Capture SNI plus the client-certificate outcome (phase
+        // 4). "Verified" requires a presented certificate AND a
+        // clean verify result; with no CertificateRequest sent,
+        // verify_result is trivially Ok but no certificate exists,
+        // which must not count as verified.
+        let peer = ssl.peer_certificate();
+        let verified = peer.is_some() && ssl.verify_result().is_ok();
+        let subject = peer.as_ref().map(|cert| {
+            cert.subject_name()
+                .entries()
+                .map(|entry| {
+                    let field = entry
+                        .object()
+                        .nid()
+                        .short_name()
+                        .unwrap_or("?")
+                        .to_string();
+                    let value = String::from_utf8_lossy(entry.data().as_slice())
+                        .chars()
+                        .map(|c| if c.is_control() || c.is_whitespace() { '_' } else { c })
+                        .collect::<String>();
+                    format!("{field}={value}")
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        if verified {
+            if let Some(subject) = &subject {
+                log::info!("client certificate verified: {subject}");
+            }
+        }
+        Some(std::sync::Arc::new(TlsInfo {
+            sni: ssl
+                .servername(pingora::tls::ssl::NameType::HOST_NAME)
+                .map(str::to_string),
+            client_cert_subject: subject,
+            client_cert_verified: verified,
+        }) as std::sync::Arc<dyn std::any::Any + Send + Sync>)
     }
 }
 
@@ -2999,6 +3462,10 @@ mod tests {
             upstream_idle_timeout_secs: 0,
             upstream_tcp_keepalive_secs: 0,
             upstream_pool_size: 0,
+            upstream_mtls_enabled: false,
+            upstream_client_cert_id: None,
+            client_cert_verify_enabled: false,
+            client_cert_ca_id: None,
             enabled: true,
             created_at: 0,
             updated_at: 0,
@@ -3067,6 +3534,7 @@ mod tests {
             rr: AtomicU64::new(0),
             members: Mutex::new(HashMap::new()),
             swrr_lock: Mutex::new(()),
+            ketama: Mutex::new(None),
         });
         (members, states, lb)
     }
@@ -3150,6 +3618,90 @@ mod tests {
             seen.insert(pick_index("ip_hash", &members, &states, &lb, Some(ip), now));
         }
         assert!(seen.len() > 1, "ip_hash must spread clients: {seen:?}");
+    }
+
+    #[test]
+    fn ketama_distribution_is_even_and_stable() {
+        let (members, states, lb) = pool(&[1, 1, 1, 1]);
+        let now = Instant::now();
+        let mut counts = [0usize; 4];
+        for n in 0..4000u32 {
+            let ip = IpAddr::from([
+                198,
+                51,
+                (n >> 8) as u8,
+                (n & 0xff) as u8,
+            ]);
+            let pick = pick_index("ketama", &members, &states, &lb, Some(ip), now);
+            counts[pick] += 1;
+            // Same client always lands on the same member.
+            assert_eq!(
+                pick_index("ketama", &members, &states, &lb, Some(ip), now),
+                pick
+            );
+        }
+        // 4000 clients over 4 equal members: expect ~1000 each;
+        // ketama's 160 points/member keeps this well inside +-25%.
+        for (i, c) in counts.iter().enumerate() {
+            assert!(
+                (750..=1250).contains(c),
+                "member {i} got {c}/4000 clients: {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ketama_remaps_minimally_when_member_removed() {
+        let (members, states, lb) = pool(&[1, 1, 1, 1]);
+        let now = Instant::now();
+        let clients: Vec<IpAddr> = (0..4000u32)
+            .map(|n| IpAddr::from([203, 0, (n >> 8) as u8, (n & 0xff) as u8]))
+            .collect();
+        let before: Vec<usize> = clients
+            .iter()
+            .map(|ip| pick_index("ketama", &members, &states, &lb, Some(*ip), now))
+            .collect();
+        // Member 3 leaves the pool entirely (config edit): the
+        // remaining pool is a fresh 3-member set, as build_candidates
+        // would present it after the edit.
+        let (members3, states3, lb3) = pool(&[1, 1, 1]);
+        let after: Vec<usize> = clients
+            .iter()
+            .map(|ip| pick_index("ketama", &members3, &states3, &lb3, Some(*ip), now))
+            .collect();
+        let mut moved = 0usize;
+        let mut moved_from_survivors = 0usize;
+        for (b, a) in before.iter().zip(after.iter()) {
+            if b != a {
+                moved += 1;
+                if *b != 3 {
+                    moved_from_survivors += 1;
+                }
+            }
+        }
+        // Only the removed member's clients (~25%) may move; a
+        // client of a surviving member must never remap. (ip_hash
+        // would move ~75% here.)
+        assert_eq!(
+            moved_from_survivors, 0,
+            "surviving members' clients remapped: {moved} moved total"
+        );
+        assert!(
+            moved < clients.len() / 2,
+            "removal moved {moved}/{} clients, expected ~25%",
+            clients.len()
+        );
+        // Weighted ketama: a weight-3 member takes roughly triple
+        // the share of a weight-1 member.
+        let (wmembers, wstates, wlb) = pool(&[3, 1]);
+        let mut wcounts = [0usize; 2];
+        for ip in &clients {
+            wcounts[pick_index("ketama", &wmembers, &wstates, &wlb, Some(*ip), now)] += 1;
+        }
+        assert!(
+            wcounts[0] > wcounts[1] * 2,
+            "weighted ketama share wrong: {wcounts:?}"
+        );
     }
 
     #[test]

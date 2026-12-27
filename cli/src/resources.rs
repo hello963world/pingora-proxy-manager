@@ -543,7 +543,7 @@ fn proxy_args() -> Vec<Arg> {
         Arg::new("lb-algorithm")
             .long("lb-algorithm")
             .value_name("ALGO")
-            .value_parser(["round_robin", "least_connections", "weighted", "ip_hash"])
+            .value_parser(["round_robin", "least_connections", "weighted", "ip_hash", "ketama"])
             .help("Load-balancing algorithm"),
     );
     args.push(a_append(
@@ -565,6 +565,23 @@ fn proxy_args() -> Vec<Arg> {
     args.push(a_u16(
         "health-expected-status", "health-expected-status", "CODE",
         "Expected probe status (0 = any below 500)",
+    ));
+    args.extend(a_bool_pair(
+        "upstream-mtls", "upstream-mtls", "no-upstream-mtls", "no-upstream-mtls",
+        "Upstream mTLS: present a client certificate to the https origin (default off)",
+    ));
+    args.push(a_i64(
+        "upstream-client-cert-id", "upstream-client-cert-id", "ID",
+        "Client certificate id for upstream mTLS",
+    ));
+    args.extend(a_bool_pair(
+        "client-cert-verify", "client-cert-verify",
+        "no-client-cert-verify", "no-client-cert-verify",
+        "Require a CA-signed client certificate from TLS clients (default off)",
+    ));
+    args.push(a_i64(
+        "client-cert-ca-id", "client-cert-ca-id", "ID",
+        "CA certificate id for client certificate verification",
     ));
     args.push(
         Arg::new("ddos-rate")
@@ -681,6 +698,10 @@ fn proxy_apply(m: &ArgMatches, obj: &mut Value) -> Result<()> {
             obj["health_check"]["expected_status"] = json!(v);
         }
     }
+    set_bool(m, obj, "upstream-mtls", "no-upstream-mtls", "upstream_mtls_enabled");
+    set_i64(m, obj, "upstream-client-cert-id", "upstream_client_cert_id");
+    set_bool(m, obj, "client-cert-verify", "no-client-cert-verify", "client_cert_verify_enabled");
+    set_i64(m, obj, "client-cert-ca-id", "client_cert_ca_id");
     if let Some(v) = m.get_one::<u64>("ddos-rate") {
         obj["ddos_rate_per_minute"] = json!(v);
     }
@@ -702,6 +723,8 @@ const PROXY_SPEC: Spec = Spec {
         "ddos_protection", "ddos_rate_per_minute", "bot_protection",
         "compression_enabled", "cache_headers_enabled",
         "exploit_block_strict", "branding_enabled",
+        "upstream_mtls_enabled", "upstream_client_cert_id",
+        "client_cert_verify_enabled", "client_cert_ca_id",
         "branding_title_from", "branding_title_to",
         "pending_certificate_id", "pending_ssl_forced",
         "enabled", "created_at", "updated_at",

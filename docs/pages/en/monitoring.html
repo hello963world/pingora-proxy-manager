@@ -44,5 +44,8 @@
 <h2>Live Mode</h2>
 <p>The "Live" toggle pins the charts to a moving time window on the short ranges (1 and 5 minutes): the time axis advances every second — a ticking seconds clock is shown next to the toggle — and fresh data is added every 10 seconds, in step with the server sampler, so the lines genuinely scroll even when values are constant. Live is disabled on the 1-hour and 1-week ranges, where scrolling has no meaning; switching to a long range turns it off. When the tab is hidden, refreshing stops and resumes with one immediate refresh when the tab returns.</p>
 
+<h2>Prometheus Metrics</h2>
+<p>The Prometheus metrics card summarizes the counters behind <code dir="ltr">GET /api/metrics</code> — requests, hosts, cache hits/misses and uptime — and opens the raw scrape output. The endpoint serves Prometheus text exposition (build info, uptime, host/certificate counts, HTTP-cache counters global and per host, cache entries/bytes, requests by host and status class) and requires an admin bearer token like every API call, so a Prometheus scrape job must send the token in an <code dir="ltr">Authorization</code> header.</p>
+
 <h2>Example</h2>
 <p>To check the effect of a change on resources: turn on "Live" with the 5-minute range, apply the change (for example, enable a new host), and watch the container CPU and network charts for a few minutes. To root-cause a slowdown in the past, select the 1-week range and look on the server memory chart for a steady upward trend.</p>

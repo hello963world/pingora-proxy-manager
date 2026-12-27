@@ -152,7 +152,8 @@ pub struct ProxyHost {
     /// before Wave G load unchanged.
     #[serde(default)]
     pub upstreams: Vec<Upstream>,
-    /// "round_robin" | "least_connections" | "weighted" | "ip_hash".
+    /// "round_robin" | "least_connections" | "weighted" | "ip_hash"
+    /// | "ketama" (consistent hashing on the client IP, phase 4).
     #[serde(default = "default_lb_algorithm")]
     pub lb_algorithm: String,
     #[serde(default)]
@@ -225,6 +226,27 @@ pub struct ProxyHost {
     pub upstream_tcp_keepalive_secs: u32,
     #[serde(default)]
     pub upstream_pool_size: u32,
+    /// Upstream mTLS (phase 4): present the selected certificate
+    /// as the client certificate on TLS connections to the origin
+    /// (`HttpPeer::client_cert_key`). The certificate is an
+    /// existing Certificate record; its files live at
+    /// certs/<id>.crt|.key like every other certificate. Default
+    /// off; a load failure fails the connection, never falls back
+    /// to no client certificate.
+    #[serde(default)]
+    pub upstream_mtls_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_client_cert_id: Option<i64>,
+    /// Downstream client-certificate verification (phase 4): on
+    /// TLS connections whose SNI matches this host, request a
+    /// client certificate and require it to chain to the selected
+    /// CA certificate (certs/<id>.crt; only the certificate file
+    /// is read, never its key). Hosts without the toggle never
+    /// request a client certificate. Default off.
+    #[serde(default)]
+    pub client_cert_verify_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert_ca_id: Option<i64>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -541,6 +563,11 @@ mod tests {
         assert_eq!(h.health_check.expected_status, 200);
         assert!(h.geo_rules.is_empty());
         assert!(h.error_pages);
+        // Phase 4 identity fields default off/absent on legacy docs.
+        assert!(!h.upstream_mtls_enabled);
+        assert_eq!(h.upstream_client_cert_id, None);
+        assert!(!h.client_cert_verify_enabled);
+        assert_eq!(h.client_cert_ca_id, None);
 
         // Partial new fields: upstream weight and health-check
         // subfields default individually.
@@ -607,6 +634,10 @@ mod tests {
             upstream_idle_timeout_secs: 0,
             upstream_tcp_keepalive_secs: 0,
             upstream_pool_size: 0,
+            upstream_mtls_enabled: false,
+            upstream_client_cert_id: None,
+            client_cert_verify_enabled: false,
+            client_cert_ca_id: None,
             enabled: true,
             created_at: 0,
             updated_at: 0,

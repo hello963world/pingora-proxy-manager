@@ -28,6 +28,7 @@ mod errpage;
 #[cfg(test)]
 mod fixtures;
 mod geoip;
+mod metrics;
 mod httpcache;
 mod model;
 mod outbound;
@@ -68,6 +69,7 @@ fn listen_port(addr: &str, default: u16) -> u16 {
 
 fn main() {
     env_logger::init();
+    metrics::init();
     let data_dir = PathBuf::from(env_or("PPM_DATA_DIR", "/data"));
     let admin_addr = env_or("PPM_ADMIN_ADDR", "0.0.0.0:81");
     let http_addr = env_or("PPM_HTTP_ADDR", "0.0.0.0:80");

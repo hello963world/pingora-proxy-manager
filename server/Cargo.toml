@@ -1,6 +1,6 @@
 [package]
 name = "pingora-proxy-manager"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 
 [dependencies]
@@ -10,6 +10,15 @@ pingora = { version = "0.9", features = ["proxy", "boringssl", "cache"] }
 # CacheLock. Already in the tree via pingora's cache feature;
 # declared directly so httpcache.rs can use it.
 pingora-cache = "0.9"
+# Ketama consistent hashing (phase 4 LB strategy, see proxy.rs).
+# Already in the tree via pingora-load-balancing; declared directly
+# so proxy.rs can build the continuum. No new crates enter the lock.
+pingora-ketama = "0.9"
+# BoringSSL bindings (phase 4 downstream client-cert verification:
+# SslVerifyMode + the client CA list stack type, which
+# pingora::tls does not re-export). Already in the tree via
+# pingora-boringssl at the same version; no new crates enter the lock.
+boring = "5"
 async-trait = "0.1"
 http = "1"
 log = "0.4"

@@ -560,7 +560,7 @@ pub(crate) fn prepare(
     // stored 0 would deserialize as Some(0) — e.g. a proxy host with
     // certificate_id 0 was treated as certificated and force-redirected to
     // HTTPS on port 80 (found live on the test server, 2026-12-11).
-    for key in ["certificate_id", "access_list_id"] {
+    for key in ["certificate_id", "access_list_id", "upstream_client_cert_id", "client_cert_ca_id"] {
         match doc.get(key).and_then(|v| v.as_i64()) {
             Some(0) => doc[key] = Value::Null,
             Some(n) if n < 0 => return Err(format!("{key}: must not be negative")),
@@ -619,11 +619,34 @@ pub(crate) fn prepare(
                     return Err(e);
                 }
             }
-            if !["round_robin", "least_connections", "weighted", "ip_hash"]
+            if !["round_robin", "least_connections", "weighted", "ip_hash", "ketama"]
                 .contains(&h.lb_algorithm.as_str())
             {
                 return Err(
-                    "lb_algorithm: must be round_robin/least_connections/weighted/ip_hash".into(),
+                    "lb_algorithm: must be round_robin/least_connections/weighted/ip_hash/ketama"
+                        .into(),
+                );
+            }
+            // Phase 4 identity toggles: each enabled toggle must
+            // name its certificate, so a stored host can never be
+            // "on but unconfigured" through the API (the data
+            // plane still fails closed if one slips through).
+            if h.upstream_mtls_enabled {
+                if h.upstream_client_cert_id.is_none() {
+                    return Err(
+                        "upstream_client_cert_id: required when upstream mTLS is enabled".into(),
+                    );
+                }
+                if h.forward_scheme != "https" {
+                    return Err(
+                        "upstream_mtls_enabled: requires forward_scheme https".into(),
+                    );
+                }
+            }
+            if h.client_cert_verify_enabled && h.client_cert_ca_id.is_none() {
+                return Err(
+                    "client_cert_ca_id: required when client certificate verification is enabled"
+                        .into(),
                 );
             }
             h.health_check.interval_seconds = h.health_check.interval_seconds.clamp(5, 600);
@@ -873,6 +896,14 @@ pub(crate) fn validate_entity_refs(st: &AppState, kind: Kind, doc: &Value) -> Re
         if let Some(id) = doc["access_list_id"].as_i64() {
             if st.store.get(Kind::AccessLists, id)?.is_none() {
                 return Err(format!("access_list_id: access list #{id} does not exist"));
+            }
+        }
+        // Phase 4 identity references name Certificate records too.
+        for field in ["upstream_client_cert_id", "client_cert_ca_id"] {
+            if let Some(id) = doc[field].as_i64() {
+                if st.store.get(Kind::Certificates, id)?.is_none() {
+                    return Err(format!("{field}: certificate #{id} does not exist"));
+                }
             }
         }
     }
@@ -1296,6 +1327,40 @@ pub(crate) fn write_cert_pair_atomic(
     }
 }
 
+/// Publish a CA certificate uploaded without its key (phase 4):
+/// the .crt is replaced atomically and any previous .key is
+/// removed, so a stale key can never pair with the new CA cert.
+pub(crate) fn write_ca_cert_atomic(
+    data_dir: &std::path::Path,
+    id: i64,
+    cert_pem: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    let dir = data_dir.join("certs");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let suffix = crate::store::unique_tmp_suffix();
+    let tmp_crt = dir.join(format!("{id}.crt.tmp-{suffix}"));
+    let write = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp_crt).map_err(|e| e.to_string())?;
+        f.write_all(cert_pem.as_bytes())
+            .map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_crt, std::fs::Permissions::from_mode(0o644));
+        }
+        std::fs::rename(&tmp_crt, dir.join(format!("{id}.crt"))).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(dir.join(format!("{id}.key")));
+        crate::store::sync_dir(&dir);
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp_crt);
+    }
+    write
+}
+
 /// Validate a custom PEM pair from a request body. `Ok(None)` = no
 /// PEMs supplied and existing files may be kept (update path);
 /// an error when PEMs are required but missing/invalid/mismatched.
@@ -1304,46 +1369,71 @@ fn validate_custom_pem(
     st: &AppState,
     id: Option<i64>,
     body: &Value,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(String, Option<String>)>, String> {
     let cert_pem = body["cert_pem"].as_str().unwrap_or("");
     let key_pem = body["key_pem"].as_str().unwrap_or("");
     if cert_pem.is_empty() && key_pem.is_empty() {
         if let Some(id) = id {
-            if st.store.data_dir.join(format!("certs/{id}.crt")).exists()
-                && st.store.data_dir.join(format!("certs/{id}.key")).exists()
-            {
+            // Keep existing files: a pair, or a CA certificate
+            // stored without a key (phase 4).
+            if st.store.data_dir.join(format!("certs/{id}.crt")).exists() {
                 return Ok(None);
             }
         }
         return Err("custom certificate requires cert_pem and key_pem".into());
     }
-    if cert_pem.is_empty() || key_pem.is_empty() {
+    if cert_pem.is_empty() {
         return Err("custom certificate requires both cert_pem and key_pem".into());
     }
     // Full inspection: parse, validity window is reported but an
     // expired upload is still stored (the operator may be staging
     // it; readiness gates attachment/Force SSL). Chain signatures,
     // purpose and key match must hold.
-    let report = inspect_certificate(cert_pem, Some(key_pem))
-        .map_err(|e| format!("cert_pem/key_pem: {e}"))?;
-    if report["checks"]["key_match"].as_bool() != Some(true) {
-        return Err("key_pem: private key does not match cert_pem".into());
-    }
+    let report = inspect_certificate(
+        cert_pem,
+        if key_pem.is_empty() { None } else { Some(key_pem) },
+    )
+    .map_err(|e| format!("cert_pem/key_pem: {e}"))?;
     if report["checks"]["chain_signatures"].as_bool() != Some(true) {
         return Err("cert_pem: certificate chain signatures do not verify".into());
     }
-    if report["checks"]["server_purpose"].as_bool() != Some(true) {
+    // Phase 4: a CA certificate (basic-constraints CA:TRUE) may be
+    // uploaded without its private key — downstream client-cert
+    // verification needs only the CA certificate, and the CA key
+    // must never have to be handed to the panel. Every other
+    // certificate still requires its matching key.
+    let is_ca = report["checks"]["is_ca"].as_bool() == Some(true);
+    if key_pem.is_empty() {
+        if !is_ca {
+            return Err("custom certificate requires both cert_pem and key_pem".into());
+        }
+        return Ok(Some((cert_pem.to_string(), None)));
+    }
+    if report["checks"]["key_match"].as_bool() != Some(true) {
+        return Err("key_pem: private key does not match cert_pem".into());
+    }
+    // Server certificates, client certificates (upstream mTLS,
+    // phase 4) and CA certificates may all be stored; readiness()
+    // alone decides what may terminate TLS as a server cert, so a
+    // clientAuth-only leaf can never be attached as one.
+    if report["checks"]["server_purpose"].as_bool() != Some(true)
+        && report["checks"]["client_purpose"].as_bool() != Some(true)
+        && !is_ca
+    {
         return Err(
-            "cert_pem: leaf extended-key-usage does not allow server authentication".into(),
+            "cert_pem: leaf extended-key-usage allows neither server nor client authentication"
+                .into(),
         );
     }
-    Ok(Some((cert_pem.to_string(), key_pem.to_string())))
+    Ok(Some((cert_pem.to_string(), Some(key_pem.to_string()))))
 }
 
 /// Side-effect plan for a certificate create/update, validated
 /// BEFORE the record is mutated so a refusal leaves state untouched.
 pub(crate) struct CertWritePlan {
-    pem_pair: Option<(String, String)>,
+    /// (cert_pem, key_pem); key is None only for a CA certificate
+    /// uploaded without its private key (phase 4).
+    pem_pair: Option<(String, Option<String>)>,
     queue_issuance: bool,
     /// Valid-but-due certificate whose renewal could not be queued
     /// (no ACME contact): the write succeeds, this explains why no
@@ -1447,7 +1537,12 @@ pub(crate) fn apply_certificate_write(
     detail: &str,
 ) -> Result<Option<(i64, bool)>, String> {
     if let Some((cert_pem, key_pem)) = &plan.pem_pair {
-        write_cert_pair_atomic(&st.store.data_dir, id, cert_pem, key_pem)?;
+        match key_pem {
+            Some(key_pem) => {
+                write_cert_pair_atomic(&st.store.data_dir, id, cert_pem, key_pem)?
+            }
+            None => write_ca_cert_atomic(&st.store.data_dir, id, cert_pem)?,
+        }
     }
     if plan.queue_issuance {
         let queued = st.store.acme_enqueue_unique(id, "renew", detail)?;
@@ -5506,6 +5601,10 @@ pub(crate) mod security_checks {
                 upstream_idle_timeout_secs: 0,
                 upstream_tcp_keepalive_secs: 0,
                 upstream_pool_size: 0,
+                upstream_mtls_enabled: false,
+                upstream_client_cert_id: None,
+                client_cert_verify_enabled: false,
+                client_cert_ca_id: None,
                 enabled: true,
                 created_at: 0,
                 updated_at: 0,
@@ -6158,6 +6257,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/perf/runs", get(crate::perf::perf_runs_h))
         .route("/api/cache/clear", post(crate::perf::cache_clear_h))
         .route("/api/cache/stats", get(crate::perf::http_cache_stats_h))
+        .route("/api/metrics", get(crate::metrics::metrics_h))
+        .route("/api/metrics/summary", get(crate::metrics::metrics_summary_h))
         .route("/api/cache/purge", post(crate::perf::http_cache_purge_h))
         .route(
             "/api/cache/purge-url",
@@ -8592,6 +8693,66 @@ mod tests {
             .map(|i| json!({"host": format!("8.8.4.{i}"), "port": 8080}))
             .collect::<Vec<_>>());
         assert!(prepare(Kind::ProxyHosts, bad_doc, None, false).is_err());
+    }
+
+    #[test]
+    fn prepare_validates_phase4_identity_fields() {
+        let base = json!({
+            "domain_names": ["mtls.example.com"],
+            "forward_scheme": "https",
+            "forward_host": "8.8.8.8",
+            "forward_port": 8443,
+            "certificate_id": null,
+            "access_list_id": null,
+            "enabled": true
+        });
+        // ketama is a valid LB algorithm now.
+        let mut doc = base.clone();
+        doc["lb_algorithm"] = json!("ketama");
+        assert!(prepare(Kind::ProxyHosts, doc, None, false).is_ok());
+
+        // Upstream mTLS on + client cert + https: valid, round-trips.
+        let mut doc = base.clone();
+        doc["upstream_mtls_enabled"] = json!(true);
+        doc["upstream_client_cert_id"] = json!(5);
+        let out = prepare(Kind::ProxyHosts, doc, None, false).expect("valid mTLS host");
+        assert_eq!(out["upstream_mtls_enabled"], true);
+        assert_eq!(out["upstream_client_cert_id"], 5);
+
+        // mTLS on without a client certificate: refused.
+        let mut doc = base.clone();
+        doc["upstream_mtls_enabled"] = json!(true);
+        assert!(prepare(Kind::ProxyHosts, doc, None, false).is_err());
+
+        // mTLS on a plaintext upstream: refused.
+        let mut doc = base.clone();
+        doc["forward_scheme"] = json!("http");
+        doc["upstream_mtls_enabled"] = json!(true);
+        doc["upstream_client_cert_id"] = json!(5);
+        assert!(prepare(Kind::ProxyHosts, doc, None, false).is_err());
+
+        // Client-cert verification on + CA: valid; without CA: refused.
+        let mut doc = base.clone();
+        doc["client_cert_verify_enabled"] = json!(true);
+        doc["client_cert_ca_id"] = json!(7);
+        let out = prepare(Kind::ProxyHosts, doc, None, false).expect("valid verify host");
+        assert_eq!(out["client_cert_ca_id"], 7);
+        let mut doc = base.clone();
+        doc["client_cert_verify_enabled"] = json!(true);
+        assert!(prepare(Kind::ProxyHosts, doc, None, false).is_err());
+
+        // 0 means "no reference" for the new ids too, and a
+        // negative id is refused (same normalization as
+        // certificate_id).
+        let mut doc = base.clone();
+        doc["upstream_client_cert_id"] = json!(0);
+        doc["client_cert_ca_id"] = json!(0);
+        let out = prepare(Kind::ProxyHosts, doc, None, false).expect("zero ids normalize");
+        assert!(out["upstream_client_cert_id"].is_null());
+        assert!(out["client_cert_ca_id"].is_null());
+        let mut doc = base;
+        doc["client_cert_ca_id"] = json!(-1);
+        assert!(prepare(Kind::ProxyHosts, doc, None, false).is_err());
     }
 
     #[test]

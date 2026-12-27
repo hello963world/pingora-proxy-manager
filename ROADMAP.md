@@ -9,7 +9,7 @@ repo already builds against it, so no upgrade was needed).
 | Pingora capability | PPM state |
 |---|---|
 | HTTP/1.1 + HTTP/2 proxy, TLS termination (BoringSSL), per-SNI certs | Done (data plane, dynamic cert store) |
-| Load balancing (round-robin/weighted/least-conn/IP-hash, health checks) | Done (own pool on Pingora peers) |
+| Load balancing (round-robin/weighted/least-conn/IP-hash/ketama, health checks) | Done (own pool on Pingora peers; ketama in 0.1.6) |
 | Native HTTP cache (`pingora-cache`: HttpCache, MemCache, simple_lru eviction, CacheLock, stale windows, revalidation) | **Done in 0.1.3** (per-host opt-in + Cache page) |
 | Cache predictor (`predictor::Predictor`) | **Done in 0.1.4** (bypass counted global + per-host) |
 | File-backed cache storage (custom `Storage` impl; upstream MemCache is in-memory) | **Done in 0.1.4** (`PPM_HTTP_CACHE_DIR`, restart persistence) |
@@ -17,11 +17,11 @@ repo already builds against it, so no upgrade was needed).
 | Upstream connection pooling / keepalive tuning | **Done in 0.1.5** (per-host timeouts/keepalive; pool size = max h2 streams per pooled connection — Pingora's keepalive pool size is server-global, not per-peer) |
 | HTTP/2 upstream, gRPC proxying | **Done in 0.1.5** (per-host toggles, ALPN h2 / h2c, gRPC trailers, cache+compression bypass) |
 | TCP/UDP proxy (`pingora` L4) | **Done in 0.1.5** (TCP + UDP streams, per-client UDP sessions) |
-| Prometheus metrics (`pingora-prometheus`) | Not exposed — phase 4 |
+| Prometheus metrics (`pingora-prometheus`) | **Done in 0.1.6** (admin-gated `GET /api/metrics`, hand-rendered exposition — no registry crate, see README) |
 | Rate limiting primitives | Own implementation done |
-| Ketama consistent hashing (`pingora-ketama`) | Not used (IP-hash instead) — phase 4 |
-| mTLS upstream / client-cert verification | Not exposed — phase 4 |
-| Subrequests / background revalidation spawning | Not used — phase 2 (with predictor) |
+| Ketama consistent hashing (`pingora-ketama`) | **Done in 0.1.6** (`lb_algorithm: "ketama"`, client-IP key, per-host cached ring) |
+| mTLS upstream / client-cert verification | **Done in 0.1.6** (per-host upstream client cert via `HttpPeer::client_cert_key`; per-SNI downstream verify in the certificate callback + fail-closed request gate) |
+| Subrequests / background revalidation spawning | Not used — deliberate: the predictor (0.1.4) covers the uncacheable-key case and stale windows are served by Pingora's CacheMeta; no background revalidation spawning |
 
 ## Phases
 
@@ -63,10 +63,24 @@ Acceptance met: h2 upstream proof against a local fixture
 peer options (unit tests); UDP echo fixture passes with two
 simultaneous clients and no reply crossover.
 
-### Phase 4 — Observability & identity
-Prometheus `/metrics` (admin-gated), ketama LB strategy,
-upstream mTLS (client cert per host), downstream client-cert
-verification toggle.
-Acceptance: metrics scrape shows cache/host counters; ketama
-distribution test; mTLS fixture handshake succeeds/fails as
-configured.
+### Phase 4 — 0.1.6 Observability & identity (done)
+Prometheus `/api/metrics` (admin-gated, hand-rendered exposition;
+`/api/metrics/summary` for the Monitoring card), ketama LB
+strategy (`pingora-ketama`, client-IP key, weights capped at 100,
+ring cached per host, points derived from member host:port),
+upstream mTLS (client cert per host via
+`HttpPeer::client_cert_key`, mtime-cached, fail-closed on load
+error or plaintext candidate), downstream client-cert
+verification per host (per-SNI `SSL_VERIFY_PEER |
+FAIL_IF_NO_PEER_CERT` + per-connection CA store in the
+certificate callback, client CA list advertised, fail-closed
+gate in `request_filter` for plain HTTP / resumed sessions,
+verified subject in the access log). CA certificates upload
+without a private key; clientAuth-only certificates store for
+mTLS but can never attach as server certificates.
+Acceptance met: metrics scrape shows cache/host/request counters
+and rejects tokenless calls; ketama distribution + minimal-remap
+unit tests; mTLS fixture (origin requiring a client cert: 200
+with the toggle on, handshake failure without; downstream verify
+host: no cert and rogue-CA cert rejected, CA-signed cert 200,
+other host unaffected).
