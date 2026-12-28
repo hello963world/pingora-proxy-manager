@@ -225,3 +225,15 @@ alternative is implemented instead.
     audit log itself is never cleared), metrics/cache/geoip/bot/
     ddos/perf/backup/ops tools — writes stay confirmation-gated
     and audited.
+
+### 0.2.1 — owner fixes (done)
+Container-memory history persists the host-share percent when the
+container has no cgroup limit (Monitoring series no longer empty);
+`PPM_OWNER_EMAIL` reconciles the panel owner at boot (sole owner +
+admin guaranteed; admins cannot delete/demote/disable the owner);
+notification bell icon bolder; panel auto-refreshes and clears its
+client caches when the server version changes; README rewritten
+features-only with icons. Acceptance: cargo test + frontend build
+green, performance fixture re-run, visual check, release images
+amd64+arm64, GitHub release, deploy to all panels with live
+version/owner/container-memory evidence.

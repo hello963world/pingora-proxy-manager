@@ -11,6 +11,12 @@
 //!   PPM_HTTPS_ADDR  TLS listen address (default 0.0.0.0:443)
 //!   PPM_ACME_EMAIL / PPM_ACME_STAGING / PPM_ACME_DIRECTORY
 //!                   Let's Encrypt account + directory (see acme.rs)
+//!   PPM_OWNER_EMAIL pin panel ownership to the user with this email:
+//!                   at store open that user becomes the sole owner
+//!                   (admins cannot delete/demote/disable the owner)
+//!                   and is guaranteed the admin role. Unset, blank,
+//!                   or no such user: the first-created account
+//!                   remains owner (see store::reconcile_owner_email).
 
 mod access;
 mod advanced;
@@ -229,7 +235,10 @@ fn main() {
                         load1: info.host.load[0],
                         cont_cpu: info.container.cpu_percent,
                         cont_rss: info.container.mem_rss_bytes as i64,
-                        cont_mem_pct: info.container.mem_percent,
+                        // % of cgroup limit, else % of host RAM —
+                        // mem_percent alone is None without a limit
+                        // and left the Monitoring series empty.
+                        cont_mem_pct: info.container.persisted_mem_percent(),
                         net_in_bps,
                         net_out_bps,
                     })

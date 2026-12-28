@@ -2500,9 +2500,21 @@ pub(crate) mod sysstat {
         pub mem_percent: Option<f64>,
         /// cgroup memory.current (whole panel stack), fallback RSS.
         pub mem_current_bytes: u64,
-        /// Stack usage as % of host RAM (shown when no limit).
+        /// Stack usage as % of host RAM (shown and persisted when
+        /// there is no limit).
         pub mem_host_percent: Option<f64>,
         pub uptime_seconds: u64,
+    }
+
+    impl ContainerStats {
+        /// The container-memory % persisted into `system_samples`
+        /// for the Monitoring history: % of the cgroup limit when
+        /// one exists, otherwise % of host RAM. Persisting only
+        /// `mem_percent` left the series permanently empty on
+        /// limit-less containers (the common deployment).
+        pub fn persisted_mem_percent(&self) -> Option<f64> {
+            self.mem_percent.or(self.mem_host_percent)
+        }
     }
 
     /// One full resource sample — the `GET /api/system` payload; the
@@ -2832,6 +2844,36 @@ pub(crate) mod sysstat {
             assert_eq!(parse_cgroup_limit("536870912\n"), Some(536870912));
             assert_eq!(parse_cgroup_limit("9223372036854771712\n"), None);
             assert_eq!(parse_cgroup_limit("not-a-number"), None);
+        }
+
+        #[test]
+        fn persisted_mem_percent_falls_back_to_host_share_without_limit() {
+            let base = ContainerStats {
+                cpu_percent: 0.0,
+                mem_rss_bytes: 0,
+                mem_limit_bytes: None,
+                mem_percent: None,
+                mem_current_bytes: 0,
+                mem_host_percent: None,
+                uptime_seconds: 0,
+            };
+            // No cgroup limit: the Monitoring series gets the
+            // host-RAM share instead of a permanent NULL.
+            let no_limit = ContainerStats {
+                mem_host_percent: Some(12.5),
+                ..base
+            };
+            assert_eq!(no_limit.persisted_mem_percent(), Some(12.5));
+            // With a limit, the limit percentage wins.
+            let limited = ContainerStats {
+                mem_limit_bytes: Some(536_870_912),
+                mem_percent: Some(80.0),
+                mem_host_percent: Some(12.5),
+                ..base
+            };
+            assert_eq!(limited.persisted_mem_percent(), Some(80.0));
+            // Neither known: stays None.
+            assert_eq!(base.persisted_mem_percent(), None);
         }
     }
 }

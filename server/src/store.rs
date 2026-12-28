@@ -237,8 +237,10 @@ pub struct SystemSample {
     pub cont_cpu: f64,
     /// Container RSS in bytes.
     pub cont_rss: i64,
-    /// Container memory as % of its cgroup limit; None when the
-    /// container has no memory limit.
+    /// Container memory as % of its cgroup limit, or as % of host
+    /// RAM when the container has no memory limit (see
+    /// `ContainerStats::persisted_mem_percent` in api.rs); None only
+    /// when neither figure is known.
     pub cont_mem_pct: Option<f64>,
     /// Proxy traffic over the sample interval, bytes/sec inbound
     /// (client -> proxy) and outbound (proxy -> client); see
@@ -1099,6 +1101,66 @@ pub fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
+/// `PPM_OWNER_EMAIL` reconcile (run at store open, after the
+/// first-account owner backfill): when `email` names an existing
+/// user, that user becomes the sole owner (`is_owner = 1` for them,
+/// `0` for everyone else) and the `admin` role is guaranteed for
+/// them (appended to their roles when missing, other roles kept).
+/// Returns the owner's id. When no user has that email (or the
+/// value is blank), nothing changes and `Ok(None)` is returned, so
+/// the backfilled owner stands. This is how an operator pins
+/// ownership to a specific account regardless of creation order;
+/// admins can never delete/demote/disable the owner (api.rs/ai.rs
+/// guards), so the pinned account stays protected.
+fn reconcile_owner_email(
+    conn: &mut Connection,
+    email: &str,
+) -> Result<Option<i64>, String> {
+    let email = normalize_email(email);
+    if email.is_empty() {
+        return Ok(None);
+    }
+    let found = conn.query_row(
+        "SELECT id, roles, is_owner FROM users WHERE lower(email) = ?1 \
+         ORDER BY id LIMIT 1",
+        params![email],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+    );
+    let (id, roles_s, is_owner) = match found {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut roles: Vec<String> = serde_json::from_str(&roles_s).unwrap_or_default();
+    let has_admin = roles.iter().any(|r| r == "admin");
+    let owner_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM users WHERE is_owner = 1", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    if is_owner != 0 && owner_count == 1 && has_admin {
+        return Ok(Some(id)); // already the sole owner-admin: no writes
+    }
+    if !has_admin {
+        roles.push("admin".to_string());
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE users SET is_owner = CASE WHEN id = ?1 THEN 1 ELSE 0 END",
+        params![id],
+    )
+    .map_err(|e| e.to_string())?;
+    if !has_admin {
+        tx.execute(
+            "UPDATE users SET roles = ?1, updated_at = ?2 WHERE id = ?3",
+            params![serde_json::to_string(&roles).unwrap(), now_unix(), id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(id))
+}
+
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Store, String> {
         std::fs::create_dir_all(data_dir.join("certs")).map_err(|e| e.to_string())?;
@@ -1165,8 +1227,24 @@ impl Store {
             [],
         )
         .map_err(|e| e.to_string())?;
+        // PPM_OWNER_EMAIL pins ownership to a named account (see
+        // reconcile_owner_email); unset/blank/unknown email leaves
+        // the backfilled owner untouched.
+        if let Ok(owner_email) = std::env::var("PPM_OWNER_EMAIL") {
+            match reconcile_owner_email(&mut conn, &owner_email)? {
+                Some(id) => log::info!("PPM_OWNER_EMAIL: owner is user #{id}"),
+                None if !normalize_email(&owner_email).is_empty() => {
+                    log::warn!(
+                        "PPM_OWNER_EMAIL: no user with that email; owner unchanged"
+                    );
+                }
+                None => {}
+            }
+        }
         // Container memory % joined system_samples after the table
-        // shipped; NULL when the container has no memory limit.
+        // shipped; % of the cgroup limit, or % of host RAM when the
+        // container has no memory limit (NULL only when neither is
+        // known).
         ensure_column(&conn, "request_logs", "request_id",
             "ALTER TABLE request_logs ADD COLUMN request_id TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&conn, "request_logs", "upstream_ms",
@@ -3975,6 +4053,78 @@ mod tests {
         let rows = store.system_samples_query(0, 0).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].ts, base + 70);
+    }
+
+    #[test]
+    fn owner_email_reconcile_moves_ownership_and_guarantees_admin() {
+        let (store, dir) = temp_store("owner-reconcile");
+        let first_id = store
+            .create_first_user("first@x.com", "F", "hash", &["admin".to_string()])
+            .unwrap()
+            .unwrap();
+        let boss_id = store
+            .create_user("boss@x.com", "B", "hash", &["user".to_string()])
+            .unwrap();
+        let third_id = store.create_user("third@x.com", "T", "hash", &[]).unwrap();
+        assert!(store.user_by_id(first_id).unwrap().unwrap().is_owner);
+
+        // Case/whitespace-insensitive match moves sole ownership to
+        // boss and appends admin, keeping the existing role.
+        let got = {
+            let mut conn = store.conn.lock().unwrap();
+            reconcile_owner_email(&mut conn, "  BOSS@x.com ").unwrap()
+        };
+        assert_eq!(got, Some(boss_id));
+        let boss = store.user_by_id(boss_id).unwrap().unwrap();
+        assert!(boss.is_owner);
+        assert_eq!(boss.roles, vec!["user".to_string(), "admin".to_string()]);
+        assert!(!store.user_by_id(first_id).unwrap().unwrap().is_owner);
+        assert!(!store.user_by_id(third_id).unwrap().unwrap().is_owner);
+
+        // Idempotent: reconciling the same owner again changes nothing.
+        let got = {
+            let mut conn = store.conn.lock().unwrap();
+            reconcile_owner_email(&mut conn, "boss@x.com").unwrap()
+        };
+        assert_eq!(got, Some(boss_id));
+        assert!(store.user_by_id(boss_id).unwrap().unwrap().is_owner);
+
+        // Moving to a role-less user guarantees exactly admin.
+        let got = {
+            let mut conn = store.conn.lock().unwrap();
+            reconcile_owner_email(&mut conn, "third@x.com").unwrap()
+        };
+        assert_eq!(got, Some(third_id));
+        let third = store.user_by_id(third_id).unwrap().unwrap();
+        assert!(third.is_owner);
+        assert_eq!(third.roles, vec!["admin".to_string()]);
+        assert!(!store.user_by_id(boss_id).unwrap().unwrap().is_owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_email_reconcile_unknown_or_blank_is_noop() {
+        let (store, dir) = temp_store("owner-reconcile-noop");
+        let first_id = store
+            .create_first_user("first@x.com", "F", "hash", &["admin".to_string()])
+            .unwrap()
+            .unwrap();
+        let second_id = store
+            .create_user("second@x.com", "S", "hash", &["user".to_string()])
+            .unwrap();
+        for email in ["ghost@x.com", "", "   "] {
+            let got = {
+                let mut conn = store.conn.lock().unwrap();
+                reconcile_owner_email(&mut conn, email).unwrap()
+            };
+            assert_eq!(got, None, "{email:?} must not match");
+            // Backfilled/first-account owner stands, roles untouched.
+            assert!(store.user_by_id(first_id).unwrap().unwrap().is_owner);
+            let second = store.user_by_id(second_id).unwrap().unwrap();
+            assert!(!second.is_owner);
+            assert_eq!(second.roles, vec!["user".to_string()]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

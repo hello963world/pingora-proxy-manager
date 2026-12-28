@@ -22,6 +22,7 @@ import { CfIcon } from "./CfIcon";
 import type { AuditLogEntry, Certificate, DeadHost, ProxyHost, RedirectionHost, Stream } from "../api/types";
 import { useLocale } from "../context/LocaleContext";
 import { useToast } from "../context/ToastContext";
+import { clearPanelClientCaches } from "../lib/panel-version";
 import { sfx } from "../lib/sfx";
 
 /* Same 36px square box as the rest of the header control family
@@ -807,7 +808,7 @@ export function NotificationsBell() {
 					/>
 				}
 			>
-				<CfIcon name="bell-ringing" size={20} className="opacity-100" />
+				<CfIcon name="bell-ringing" size={22} className="opacity-100" />
 				{unreadCount > 0 && (
 					<span className="absolute -end-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-foreground">
 						{unreadCount}
@@ -961,22 +962,10 @@ function ClearCacheButton() {
 				}
 				throw new Error(detail || `HTTP ${res.status}`);
 			}
-			try {
-				localStorage.removeItem("ppm-notif-read");
-				localStorage.removeItem("ppm-notif-dismissed");
-				localStorage.removeItem("ppm-cf-zone");
-			} catch {
-				/* storage unavailable */
-			}
-			if ("caches" in window) {
-				try {
-					const names = await caches.keys();
-					await Promise.all(names.map((n) => caches.delete(n)));
-				} catch {
-					/* Cache Storage unavailable */
-				}
-			}
-			window.dispatchEvent(new Event("ppm:cache-cleared"));
+			/* Safe-state keys + Cache Storage + "ppm:cache-cleared"
+			   event — shared with the automatic version-change refresh
+			   in lib/panel-version.ts. */
+			await clearPanelClientCaches();
 			/* The endpoint's Clear-Site-Data header wiped the browser
 			   HTTP cache; reload so all assets refetch fresh, and let
 			   the mount effect above show the success toast (with its
