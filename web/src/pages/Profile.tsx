@@ -55,7 +55,7 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
 	return (
 		<Button
 			type="button"
-			className="shrink-0"
+			className="shrink-0 max-md:min-h-9"
 			aria-label={label ?? t("copy")}
 			onClick={async () => {
 				if (await copyText(text)) setCopied(true);
@@ -81,21 +81,21 @@ function SummaryCard({ user }: { user: User }) {
 	return (
 		<Card>
 			<CardPanel className="p-[18px]">
-				<div className="flex items-center gap-[18px]">
+				<div className="flex items-center gap-3 sm:gap-[18px]">
 					<Avatar className="size-[54px] shrink-0">
 						<AvatarFallback className="bg-[image:var(--brand-gradient)] text-[20px] font-bold text-primary-foreground">
 							{(user.name ?? "—").trim().charAt(0).toUpperCase()}
 						</AvatarFallback>
 					</Avatar>
 					<div className="flex min-w-0 flex-col gap-[3px]">
-						<div className="truncate text-[17px] font-semibold">{user.name}</div>
-						<div className="truncate text-[13px] text-muted-foreground" dir="ltr">
+						<div className="break-words text-[17px] font-semibold leading-6">{user.name}</div>
+						<div className="break-all text-[13px] leading-5 text-muted-foreground" dir="ltr">
 							{user.email}
 						</div>
 					</div>
 				</div>
 				<div className="mt-[18px] flex flex-wrap items-center gap-x-[18px] gap-y-[9px] border-t pt-[18px]">
-					<div className="flex items-center gap-2">
+					<div className="flex flex-wrap items-center gap-2">
 						<span className="flex items-center gap-1.5 text-[12px] text-muted-foreground"><IconShield size={14} stroke={1.5} className="shrink-0 text-icon" />{t("roles")}</span>
 						<span className="inline-flex flex-wrap gap-1.5">
 							{roles.map((role) => (
@@ -106,7 +106,7 @@ function SummaryCard({ user }: { user: User }) {
 						</span>
 					</div>
 					{memberSince && (
-						<div className="ms-auto flex items-baseline gap-2">
+						<div className="flex flex-wrap items-baseline gap-2 sm:ms-auto">
 							<span className="flex items-center gap-1.5 text-[12px] text-muted-foreground"><IconCalendar size={14} stroke={1.5} className="shrink-0 text-icon" />{t("memberSince")}</span>
 							<span className="text-[13px] font-medium tabular-nums">{memberSince}</span>
 						</div>
@@ -156,7 +156,7 @@ function PersonalInfoFrame({ user, onSaved }: { user: User; onSaved: (u: User) =
 				<FrameDescription>{t("personalInfoDesc")}</FrameDescription>
 			</FrameHeader>
 			<form onSubmit={submit} noValidate>
-				<FramePanel className="flex flex-col gap-[18px]">
+				<FramePanel className="flex min-w-0 flex-col gap-3 md:gap-[18px]">
 					{serverError && (
 						<Alert>
 							{t("serverError")}: {serverError}
@@ -179,7 +179,7 @@ function PersonalInfoFrame({ user, onSaved }: { user: User; onSaved: (u: User) =
 						{errors.email && <FieldError match>{errors.email}</FieldError>}
 					</Field>
 				</FramePanel>
-				<FrameFooter className="flex justify-end">
+				<FrameFooter className="flex justify-end max-sm:[&>button]:w-full [&>button]:max-md:min-h-9">
 					<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
 						{submitting ? t("loading") : t("save")}
 					</Button>
@@ -236,7 +236,7 @@ function ChangePasswordFrame() {
 				</FrameTitle>
 			</FrameHeader>
 			<form onSubmit={submit} noValidate>
-				<FramePanel className="flex flex-col gap-[18px]">
+				<FramePanel className="flex min-w-0 flex-col gap-3 md:gap-[18px]">
 					{serverError && (
 						<Alert>
 							{t("serverError")}: {serverError}
@@ -279,7 +279,7 @@ function ChangePasswordFrame() {
 						{errors.confirm && <FieldError match>{errors.confirm}</FieldError>}
 					</Field>
 				</FramePanel>
-				<FrameFooter className="flex justify-end">
+				<FrameFooter className="flex justify-end max-sm:[&>button]:w-full [&>button]:max-md:min-h-9">
 					<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
 						{submitting ? t("loading") : t("changePassword")}
 					</Button>
@@ -295,18 +295,18 @@ function RecoveryCodesDialog({ codes, onClose }: { codes: string[]; onClose: () 
 	const { t } = useLocale();
 	return (
 		<Modal title={t("recoveryTitle")} description={t("recoveryDesc")} onClose={onClose}>
-			<DialogPanel className="flex flex-col gap-[18px]">
-				<div className="grid grid-cols-2 gap-2" dir="ltr">
+			<DialogPanel className="flex min-w-0 flex-col gap-3 md:gap-[18px]">
+				<div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2" dir="ltr">
 					{codes.map((code) => (
 						<div
 							key={code}
-							className="rounded-lg bg-muted px-3 py-[9px] text-center font-mono text-[13px] tabular-nums"
+							className="break-all rounded-lg bg-muted px-3 py-[9px] text-center font-mono text-[13px] tabular-nums"
 						>
 							{code}
 						</div>
 					))}
 				</div>
-				<div className="flex justify-start" dir="ltr">
+				<div className="flex justify-start max-sm:[&>button]:w-full" dir="ltr">
 					<CopyButton text={codes.join("\n")} />
 				</div>
 			</DialogPanel>
@@ -371,7 +371,7 @@ function Setup2faDialog({
 	return (
 		<Modal title={t("setup2faTitle")} onClose={onClose}>
 			<form onSubmit={submit} noValidate className="flex min-h-0 flex-col">
-				<DialogPanel className="flex flex-col gap-[18px]">
+				<DialogPanel className="flex min-w-0 flex-col gap-3 md:gap-[18px]">
 					{loadError ? (
 						<Alert>
 							{t("serverError")}: {loadError}
@@ -388,14 +388,14 @@ function Setup2faDialog({
 							<div>
 								<p className="text-[13.5px]">{t("setup2faStep1")}</p>
 								<div className="mt-[9px] flex justify-center">
-									<div className="size-[192px] shrink-0 rounded-xl bg-white p-[9px]">
+									<div className="size-[min(192px,100%)] shrink-0 rounded-xl bg-white p-[9px]">
 										<img src={qrSvgDataUri(setup.qr_svg)} alt="" className="block h-full w-full" />
 									</div>
 								</div>
 							</div>
 							<div>
 								<p className="text-[13.5px]">{t("setup2faStep2")}</p>
-								<div className="mt-[9px] flex items-center gap-2">
+								<div className="mt-[9px] flex flex-col gap-2 sm:flex-row sm:items-center max-sm:[&>button]:w-full">
 									<Input
 										readOnly
 										dir="ltr"
@@ -488,7 +488,7 @@ function CodePromptDialog({
 	return (
 		<Modal title={title} description={description} onClose={onClose}>
 			<form onSubmit={submit} noValidate className="flex min-h-0 flex-col">
-				<DialogPanel className="flex flex-col gap-[18px]">
+				<DialogPanel className="flex min-w-0 flex-col gap-3 md:gap-[18px]">
 					{serverError && (
 						<Alert>
 							{t("serverError")}: {serverError}
@@ -551,14 +551,14 @@ function TwoFactorFrame({ enabled, onChanged }: { enabled: boolean; onChanged: (
 			</FrameHeader>
 			<FramePanel>
 				{enabled ? (
-					<div className="flex flex-wrap items-center gap-2">
+					<div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center [&>button]:max-md:min-h-9 max-sm:[&>button]:w-full">
 						<Button onClick={() => setRegenOpen(true)}>{t("recoveryRegen")}</Button>
 						<Button variant="danger" onClick={() => setDisableOpen(true)}>
 							{t("disable2fa")}
 						</Button>
 					</div>
 				) : (
-					<div className="flex flex-wrap items-center gap-2">
+					<div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center [&>button]:max-md:min-h-9 max-sm:[&>button]:w-full">
 						<Button variant="primary" onClick={() => setSetupOpen(true)}>
 							{t("enable2fa")}
 						</Button>
@@ -652,19 +652,19 @@ export function ProfilePage() {
 		<div className="ppm-page">
 			<PageHeader title={t("profile")} icon={<IconUserCircle size={20} />} />
 			<div className="ppm-page-body">
-				<div className="grid w-full grid-cols-1 items-start gap-[18px] xl:grid-cols-2">
-					<div className="flex flex-col gap-[18px]">
+				<div className="grid w-full grid-cols-1 items-start gap-3 md:gap-[18px] xl:grid-cols-2">
+					<div className="flex min-w-0 flex-col gap-3 md:gap-[18px]">
 						<SummaryCard user={me} />
 						<PersonalInfoFrame user={me} onSaved={setMe} />
 					</div>
-					<section className="flex flex-col gap-[18px]">
+					<section className="flex min-w-0 flex-col gap-3 md:gap-[18px]">
 						<div className="flex items-center gap-3">
 							<span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-muted text-foreground">
 								<IconShieldCheck size={20} />
 							</span>
 							<div className="flex min-w-0 flex-col gap-0.5">
-								<h2 className="text-xl font-semibold tracking-tight">{t("security")}</h2>
-								<p className="text-sm text-muted-foreground">{t("securityDesc")}</p>
+								<h2 className="break-words text-xl font-semibold tracking-tight">{t("security")}</h2>
+								<p className="break-words text-sm leading-5 text-muted-foreground">{t("securityDesc")}</p>
 							</div>
 						</div>
 						<ChangePasswordFrame />

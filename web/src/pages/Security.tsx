@@ -97,19 +97,19 @@ function SummaryCard({ status, count, total }: { status: SecurityCheckStatus; co
 	const meta = STATUS_META[status];
 	const nf = new Intl.NumberFormat(localeMeta(lang)?.intl);
 	return (
-		<Card>
-			<CardPanel className="flex items-start justify-between gap-3 p-[18px]">
+		<Card className="h-full min-w-0">
+			<CardPanel className="flex h-full items-start justify-between gap-3 p-[18px]">
 				<div className="flex min-w-0 flex-col gap-[3px]">
 					<div className="ppm-stat-label flex items-center gap-1.5">
 						<span className={`shrink-0 ${meta.textClass}`}>{meta.icon}</span>
-						<span>{t(meta.label)}</span>
+						<span className="min-w-0 break-words">{t(meta.label)}</span>
 					</div>
 					<div className="ppm-stat-value tabular-nums">{nf.format(count)}</div>
 					<div className="ppm-stat-sub tabular-nums">
 						{nf.format(total)} {t("securityChecks")}
 					</div>
 				</div>
-				<div className={`flex size-9 shrink-0 items-center justify-center rounded-[9px] ${meta.tileClass}`}>
+				<div className={`flex size-9 shrink-0 items-center justify-center rounded-[9px] max-sm:hidden ${meta.tileClass}`}>
 					{meta.icon}
 				</div>
 			</CardPanel>
@@ -130,7 +130,7 @@ function CheckCard({ check }: { check: SecurityCheck }) {
 				</div>
 				<div className="flex min-w-0 flex-1 flex-col gap-[6px]">
 					<div className="flex min-w-0 flex-wrap items-center gap-2">
-						<h2 className="min-w-0 flex-1 text-[15px] font-semibold leading-6">{title}</h2>
+						<h2 className="min-w-0 flex-1 break-words text-[15px] font-semibold leading-6">{title}</h2>
 						<span
 							className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${meta.pillClass}`}
 						>
@@ -257,6 +257,7 @@ export function SecurityPage() {
 					<Button
 						variant="primary"
 						size="sm"
+						className="max-md:min-h-9"
 						disabled={state === "loading" || refreshing}
 						onClick={() => void load()}
 					>
@@ -296,7 +297,8 @@ export function SecurityPage() {
 								<SummaryCard key={status} status={status} count={counts[status]} total={checks.length} />
 							))}
 						</div>
-						<div className="flex flex-wrap items-center justify-between gap-3">
+						<div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+							<div className="max-md:w-full max-md:[&_[data-slot=segmented-control]]:w-full max-md:[&_[data-slot=segmented-control-item]]:min-h-9 max-md:[&_[data-slot=segmented-control-item]]:min-w-0 max-md:[&_[data-slot=segmented-control-item]]:shrink max-md:[&_[data-slot=segmented-control-item]]:flex-1 max-md:[&_[data-slot=segmented-control-item]]:px-1 max-md:[&_[data-slot=segmented-control-item]]:text-center max-md:[&_[data-slot=segmented-control-item]]:leading-[1.3] max-md:[&_[data-slot=segmented-control-item]]:whitespace-normal">
 							<Segmented<Filter>
 								value={filter}
 								onChange={setFilter}
@@ -306,8 +308,9 @@ export function SecurityPage() {
 									{ value: "problems", label: t("securityProblems") },
 								]}
 							/>
+							</div>
 							{generatedAt && (
-								<span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+								<span className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
 									<IconRefresh size={14} stroke={1.5} className="shrink-0 text-icon" />
 									{t("securityLastRun")}: <span className="tabular-nums">{generatedAt}</span>
 								</span>

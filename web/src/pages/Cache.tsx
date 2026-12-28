@@ -50,19 +50,19 @@ function StatTile({
 	sub?: string;
 }) {
 	return (
-		<Card>
-			<CardPanel className="flex min-h-[104px] items-start justify-between gap-3 p-[18px]">
+		<Card className="h-full min-w-0">
+			<CardPanel className="flex h-full min-h-[104px] items-start justify-between gap-3 p-[18px]">
 				<div className="flex min-w-0 flex-col gap-[3px]">
 					<div className="ppm-stat-label flex items-center gap-1.5">
 						<span className="shrink-0 text-icon">{icon}</span>
-						<span>{label}</span>
+						<span className="min-w-0 break-words">{label}</span>
 					</div>
 					<div dir="ltr" className="ppm-stat-value truncate text-start tabular-nums">
 						{value}
 					</div>
-					{sub && <div className="ppm-stat-sub tabular-nums">{sub}</div>}
+					{sub && <div className="ppm-stat-sub break-words tabular-nums">{sub}</div>}
 				</div>
-				<div className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-icon-tile text-icon">
+				<div className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-icon-tile text-icon max-sm:hidden">
 					{icon}
 				</div>
 			</CardPanel>
@@ -84,12 +84,12 @@ function FrameHeading({ icon, title, description }: { icon: ReactNode; title: st
 
 function DetailRow({ icon, label, value }: { icon: ReactNode; label: string; value: string }) {
 	return (
-		<div className="flex items-center justify-between gap-3 text-sm">
+		<div className="flex flex-col gap-[3px] text-sm sm:flex-row sm:items-center sm:justify-between sm:gap-3">
 			<span className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
 				<span className="shrink-0 text-icon">{icon}</span>
-				<span className="truncate">{label}</span>
+				<span className="min-w-0 break-words">{label}</span>
 			</span>
-			<span dir="ltr" className="min-w-0 truncate text-start font-medium tabular-nums">
+			<span dir="ltr" title={value} className="min-w-0 break-all text-start font-medium tabular-nums sm:truncate">
 				{value}
 			</span>
 		</div>
@@ -99,7 +99,7 @@ function DetailRow({ icon, label, value }: { icon: ReactNode; label: string; val
 function CacheSkeleton() {
 	return (
 		<>
-			<div className="grid gap-[18px] sm:grid-cols-2 xl:grid-cols-3" aria-hidden="true">
+			<div className="grid grid-cols-2 items-stretch gap-3 md:gap-[18px] xl:grid-cols-3" aria-hidden="true">
 				{[0, 1, 2, 3, 4, 5].map((tile) => (
 					<Skeleton key={tile} className="h-[104px] w-full" />
 				))}
@@ -424,14 +424,15 @@ export function CachePage() {
 				description={t("cacheDesc")}
 				icon={<IconDatabase size={20} stroke={1.5} />}
 				actions={
-					<div className="flex items-center gap-2">
-						<Button size="sm" disabled={loading || refreshing} onClick={() => void loadStats()}>
+					<div className="flex flex-wrap items-center gap-2 max-md:w-full">
+						<Button size="sm" className="max-md:min-h-9 max-md:flex-1" disabled={loading || refreshing} onClick={() => void loadStats()}>
 							<IconRefresh size={15} stroke={1.5} className={refreshing ? "animate-spin" : undefined} />
 							{t("cacheRefresh")}
 						</Button>
 						<Button
 							variant="outline-danger"
 							size="sm"
+							className="max-md:min-h-9 max-md:flex-1"
 							disabled={loading || !stats || purgingAll}
 							onClick={() => setConfirmPurgeAll(true)}
 						>
@@ -448,7 +449,7 @@ export function CachePage() {
 					<ErrorState onRetry={() => void loadInitial()} />
 				) : stats ? (
 					<>
-						<div className="grid gap-[18px] sm:grid-cols-2 xl:grid-cols-3">
+						<div className="grid grid-cols-2 items-stretch gap-3 md:gap-[18px] xl:grid-cols-3">
 							<StatTile
 								icon={<IconDatabase size={18} stroke={1.5} />}
 								label={t("cacheEntries")}
@@ -667,7 +668,7 @@ export function CachePage() {
 											{t("cachePurgePattern")}
 										</span>
 									</FieldLabel>
-									<div className="flex items-center gap-2">
+									<div className="flex flex-col gap-2 sm:flex-row sm:items-center">
 										<Input
 											id="cache-purge-pattern"
 											dir="ltr"
@@ -700,7 +701,7 @@ export function CachePage() {
 											{t("cachePurgeTag")}
 										</span>
 									</FieldLabel>
-									<div className="flex items-center gap-2">
+									<div className="flex flex-col gap-2 sm:flex-row sm:items-center">
 										<Input
 											id="cache-purge-tag"
 											dir="ltr"
@@ -763,12 +764,12 @@ export function CachePage() {
 												const saving = savingHostId === host.host_id;
 												return (
 													<TableRow key={host.host_id}>
-														<TableCell>
-															<span dir="ltr" className="block max-w-[360px] truncate font-medium">
+														<TableCell data-label={t("cacheHost")} className="min-w-0">
+															<span dir="ltr" title={host.domains.join(", ") || `#${host.host_id}`} className="block max-w-full truncate font-medium md:max-w-[360px]">
 																{host.domains.join(", ") || `#${host.host_id}`}
 															</span>
 														</TableCell>
-														<TableCell>
+														<TableCell data-label={t("cacheEnabled")}>
 															<Switch
 																checked={pendingEnabled[host.host_id] ?? host.enabled}
 																disabled={saving}
@@ -776,14 +777,14 @@ export function CachePage() {
 																onChange={(enabled) => void toggleHost(host, enabled)}
 															/>
 														</TableCell>
-														<TableCell>
-															<div className="flex items-center gap-2">
+														<TableCell data-label={t("cacheTtl")}>
+															<div className="flex w-full items-center gap-2">
 																<Input
 																	dir="ltr"
 																	type="number"
 																	min={0}
 																	step={1}
-																	className="w-[110px] tabular-nums"
+																	className="w-full min-w-0 flex-1 tabular-nums md:w-[110px] md:flex-none"
 																	aria-label={`${t("cacheTtl")}: ${host.domains.join(", ") || `#${host.host_id}`}`}
 																	value={ttlValue}
 																	disabled={saving}
@@ -800,6 +801,7 @@ export function CachePage() {
 																		variant="primary"
 																		size="sm"
 																		iconOnly
+																className="max-md:min-h-9 max-md:min-w-9"
 																		title={t("save")}
 																		disabled={saving}
 																		loading={saving}
@@ -811,15 +813,15 @@ export function CachePage() {
 																)}
 															</div>
 														</TableCell>
-														<TableCell className="tabular-nums">
+														<TableCell data-label={t("cacheEntries")} className="tabular-nums">
 									{nf.format(host.entries)}
 									<span className="block text-xs text-muted-foreground">{formatBytes(host.bytes)}</span>
 								</TableCell>
-														<TableCell className="tabular-nums">{nf.format(host.hits)}</TableCell>
-																			<TableCell className="tabular-nums">
+														<TableCell data-label={t("cacheHits")} className="tabular-nums">{nf.format(host.hits)}</TableCell>
+																			<TableCell data-label={t("cacheHitRatio")} className="tabular-nums">
 															{decimal.format(Math.min(Math.max(host.hit_ratio, 0), 1) * 100)}%
 														</TableCell>
-																			<TableCell>
+																			<TableCell data-label={t("cacheNegative")}>
 															<Switch
 																checked={host.negative_enabled}
 																disabled={saving}
@@ -827,7 +829,7 @@ export function CachePage() {
 																onChange={(enabled) => void toggleNegative(host, enabled)}
 															/>
 														</TableCell>
-														<TableCell>
+														<TableCell data-label={t("cacheBgRevalidate")}>
 															<Switch
 																checked={host.background_revalidate}
 																disabled={saving}
@@ -835,8 +837,9 @@ export function CachePage() {
 																onChange={(enabled) => void toggleBgRevalidate(host, enabled)}
 															/>
 														</TableCell>
-														<TableCell>
+														<TableCell data-label={t("cacheAdmission")}>
 															<SelectField
+																className="w-full"
 																value={host.admission || "always"}
 																onChange={(admission) => void setAdmission(host, admission)}
 																ariaLabel={`${t("cacheAdmission")}: ${host.domains.join(", ") || `#${host.host_id}`}`}
@@ -847,11 +850,12 @@ export function CachePage() {
 																]}
 															/>
 														</TableCell>
-														<TableCell>
+														<TableCell data-label={t("actions")}>
 															<Button
 																variant="outline-danger"
 																size="sm"
-																disabled={purgingHostId === host.host_id}
+																className="max-md:min-h-9"
+															disabled={purgingHostId === host.host_id}
 																loading={purgingHostId === host.host_id}
 																onClick={() => void purgeHost(host)}
 															>

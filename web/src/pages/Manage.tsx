@@ -39,9 +39,9 @@ function Pill({ tone, children }: { tone: PillTone; children: ReactNode }) {
 /** Two-line table cell: title on the first line, muted sub-line below. */
 function TwoLine({ title, sub }: { title: ReactNode; sub: ReactNode }) {
 	return (
-		<div>
-			<div className="font-medium">{title}</div>
-			<div className="mt-[3px] flex items-center gap-1.5 text-[12px] text-muted-foreground">{sub}</div>
+		<div className="min-w-0">
+			<div className="break-words font-medium leading-5">{title}</div>
+			<div className="mt-[3px] flex flex-wrap items-center gap-1.5 break-all text-[12px] leading-[1.4] text-muted-foreground">{sub}</div>
 		</div>
 	);
 }
@@ -129,7 +129,7 @@ export function CertificatesPage() {
 			label: "domains",
 			render: (r) => (
 				<TwoLine
-					title={<span dir="ltr">{r.domain_names.join(", ")}</span>}
+					title={<span dir="ltr" className="break-all">{r.domain_names.join(", ")}</span>}
 					sub={
 						<>
 							{r.provider === "letsencrypt" ? <CfIcon name="product-ssl" size={14} /> : <IconKey size={14} />}
@@ -154,16 +154,16 @@ export function CertificatesPage() {
 			canToggle={false}
 			extraActions={(row) => (
 				<>
-					<Button variant="ghost" iconOnly title={t("renew")} onClick={() => run("renew")(row)}>
+					<Button variant="ghost" iconOnly className="max-md:min-h-9 max-md:min-w-9" title={t("renew")} onClick={() => run("renew")(row)}>
 						<CfIcon name="clock-refresh" size={18} />
 					</Button>
-					<Button variant="ghost" iconOnly title={t("validate")} onClick={() => run("validate")(row)}>
+					<Button variant="ghost" iconOnly className="max-md:min-h-9 max-md:min-w-9" title={t("validate")} onClick={() => run("validate")(row)}>
 						<IconShieldCheck size={18} />
 					</Button>
-					<Button variant="ghost" iconOnly title={t("testHttp")} onClick={() => run("test-http")(row)}>
+					<Button variant="ghost" iconOnly className="max-md:min-h-9 max-md:min-w-9" title={t("testHttp")} onClick={() => run("test-http")(row)}>
 						<IconWorldWww size={18} />
 					</Button>
-					<Button variant="ghost" iconOnly title={t("download")} onClick={() => run("download")(row)}>
+					<Button variant="ghost" iconOnly className="max-md:min-h-9 max-md:min-w-9" title={t("download")} onClick={() => run("download")(row)}>
 						<IconDownload size={18} />
 					</Button>
 				</>
@@ -266,7 +266,7 @@ export function UsersPage() {
 			render: (r) => (
 				<TwoLine
 					title={r.name}
-					sub={<span dir="ltr">{r.email}</span>}
+					sub={<span dir="ltr" className="min-w-0 break-all">{r.email}</span>}
 				/>
 			),
 		},

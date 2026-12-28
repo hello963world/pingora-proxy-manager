@@ -6622,8 +6622,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/ai/conversations/{id}",
             get(crate::ai::conversation_get_h).delete(crate::ai::conversation_delete_h),
         )
-        .route("/api/ai/chat", post(crate::ai::chat_h))
-        .route("/api/ai/chat/stream", post(crate::ai::chat_stream_h))
+        .route("/api/ai/chat", post(crate::ai::chat_h).layer(DefaultBodyLimit::max(28 * 1024 * 1024)))
+        .route("/api/ai/chat/stream", post(crate::ai::chat_stream_h).layer(DefaultBodyLimit::max(28 * 1024 * 1024)))
         .route("/api/ai/chat/confirm", post(crate::ai::chat_confirm_h))
         .route("/api/settings", get(settings_get_h).put(settings_put_h))
         .route("/api/notifications", get(notifications_h))

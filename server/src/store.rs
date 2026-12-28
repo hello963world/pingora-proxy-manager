@@ -334,6 +334,11 @@ pub struct AiProviderRow {
     pub kind: String,
     pub base_url: String,
     pub model: String,
+    /// Optional fast vision model for image attachments (empty =
+    /// images go directly to the analysis/main model).
+    pub vision_model: String,
+    /// Optional strong analysis model (empty = `model` is used).
+    pub analysis_model: String,
     pub api_key: String,
     pub enabled: bool,
     pub is_default: bool,
@@ -449,6 +454,8 @@ CREATE TABLE IF NOT EXISTS ai_providers (
     kind TEXT NOT NULL DEFAULT 'openai',
     base_url TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
+    vision_model TEXT NOT NULL DEFAULT '',
+    analysis_model TEXT NOT NULL DEFAULT '',
     api_key TEXT NOT NULL DEFAULT '',
     api_key_hmac TEXT,
     enabled INTEGER NOT NULL DEFAULT 0,
@@ -1285,6 +1292,21 @@ impl Store {
             "ai_providers",
             "api_key_hmac",
             "ALTER TABLE ai_providers ADD COLUMN api_key_hmac TEXT",
+        )?;
+        // Dual-model assistant routing: optional vision/analysis
+        // models beside the main model; old rows read as empty,
+        // which preserves the previous single-model behaviour.
+        ensure_column(
+            &conn,
+            "ai_providers",
+            "vision_model",
+            "ALTER TABLE ai_providers ADD COLUMN vision_model TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column(
+            &conn,
+            "ai_providers",
+            "analysis_model",
+            "ALTER TABLE ai_providers ADD COLUMN analysis_model TEXT NOT NULL DEFAULT ''",
         )?;
         ensure_column(
             &conn,
@@ -2503,6 +2525,8 @@ impl Store {
         String,
         String,
         String,
+        String,
+        String,
         i64,
         i64,
         i64,
@@ -2523,6 +2547,8 @@ impl Store {
             row.get(9)?,
             row.get(10)?,
             row.get(11)?,
+            row.get(12)?,
+            row.get(13)?,
         ))
     }
 
@@ -2531,6 +2557,8 @@ impl Store {
         &self,
         raw: (
             i64,
+            String,
+            String,
             String,
             String,
             String,
@@ -2550,6 +2578,8 @@ impl Store {
             kind,
             base_url,
             model,
+            vision_model,
+            analysis_model,
             api_key,
             enabled,
             is_default,
@@ -2564,6 +2594,8 @@ impl Store {
             kind,
             base_url,
             model,
+            vision_model,
+            analysis_model,
             api_key: decrypt_secret(
                 &self.crypto,
                 CTX_PROVIDER_KEY,
@@ -2579,8 +2611,8 @@ impl Store {
         })
     }
 
-    const AI_PROVIDER_COLS: &'static str = "id, name, kind, base_url, model, api_key, \
-         enabled, is_default, builtin, created_at, updated_at, api_key_hmac";
+    const AI_PROVIDER_COLS: &'static str = "id, name, kind, base_url, model, vision_model, \
+         analysis_model, api_key, enabled, is_default, builtin, created_at, updated_at, api_key_hmac";
 
     /// Seed the builtin provider presets on first use (no builtin rows
     /// yet). Presets start keyless and disabled; the admin adds a key
@@ -2647,12 +2679,15 @@ impl Store {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ai_provider_insert(
         &self,
         name: &str,
         kind: &str,
         base_url: &str,
         model: &str,
+        vision_model: &str,
+        analysis_model: &str,
         api_key: &str,
         enabled: bool,
         builtin: bool,
@@ -2664,13 +2699,15 @@ impl Store {
         // under the store lock, so no reader sees the interim state.
         conn.execute(
             "INSERT INTO ai_providers
-             (name, kind, base_url, model, api_key, enabled, is_default, builtin, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, '', ?5, 0, ?6, ?7, ?7)",
+             (name, kind, base_url, model, vision_model, analysis_model, api_key, enabled, is_default, builtin, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7, 0, ?8, ?9, ?9)",
             params![
                 name,
                 kind,
                 base_url,
                 model,
+                vision_model,
+                analysis_model,
                 enabled as i64,
                 builtin as i64,
                 now
@@ -2706,13 +2743,15 @@ impl Store {
         let n = conn
             .execute(
                 "UPDATE ai_providers SET name = ?1, kind = ?2, base_url = ?3, model = ?4,
-                 api_key = ?5, api_key_hmac = ?6, enabled = ?7, is_default = ?8,
-                 updated_at = ?9 WHERE id = ?10",
+                 vision_model = ?5, analysis_model = ?6, api_key = ?7, api_key_hmac = ?8,
+                 enabled = ?9, is_default = ?10, updated_at = ?11 WHERE id = ?12",
                 params![
                     p.name,
                     p.kind,
                     p.base_url,
                     p.model,
+                    p.vision_model,
+                    p.analysis_model,
                     api_key_cipher,
                     api_key_tag,
                     p.enabled as i64,
@@ -4290,6 +4329,8 @@ mod tests {
                 "openai",
                 "http://127.0.0.1:9/v1",
                 "m",
+                "vision-fast",
+                "analysis-strong",
                 "sk-secret-key",
                 true,
                 false,
@@ -4342,10 +4383,10 @@ mod tests {
                 .as_deref(),
             Some("JBSWY3DPEHPK3PXP")
         );
-        assert_eq!(
-            store.ai_provider_get(provider_id).unwrap().unwrap().api_key,
-            "sk-secret-key"
-        );
+        let stored_provider = store.ai_provider_get(provider_id).unwrap().unwrap();
+        assert_eq!(stored_provider.api_key, "sk-secret-key");
+        assert_eq!(stored_provider.vision_model, "vision-fast");
+        assert_eq!(stored_provider.analysis_model, "analysis-strong");
         let settings = store.settings_get().unwrap();
         assert_eq!(settings["cf_api_token"], "cf-secret-token");
         assert!(settings.get("cf_api_token_hmac").is_none());

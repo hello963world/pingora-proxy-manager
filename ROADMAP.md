@@ -237,3 +237,22 @@ features-only with icons. Acceptance: cargo test + frontend build
 green, performance fixture re-run, visual check, release images
 amd64+arm64, GitHub release, deploy to all panels with live
 version/owner/container-memory evidence.
+
+### 0.2.2 — mobile panel, interface sounds, dual-model assistant (done)
+Whole panel redesigned for mobile (320-430px and small tablets):
+card layouts instead of squeezed tables, no horizontal scrolling,
+stacked settings/form rows, compact header, large touch targets,
+fa/en RTL verified by screenshots and DOM geometry (overflow 0).
+Gentle interface sounds for success/warning/error/confirm and
+incomplete forms, with on/off and volume settings, only after user
+interaction. Form errors scroll to and highlight the first problem
+field with a plain-language fix guide and a real example (fa/en);
+server field errors map back to their fields. Assistant: engineering
+advice with prioritized recommendations and ready-made reports, file
+attachments in chat (images/text, 4 x 5MB, server-side re-validation,
+history keeps metadata only), and two definable models per provider —
+a fast vision model producing structured findings for a stronger
+analysis model, with transparent fallback. Acceptance: cargo test
+343/343, frontend build green, fixture with mock provider proving
+vision->analysis routing, visual mobile check fa/en, release images
+amd64+arm64, GitHub release, deploy to all panels with live evidence.

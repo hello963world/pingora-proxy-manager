@@ -242,17 +242,17 @@ function PanelShell({
 	return (
 		<Card className={`h-full min-w-0 ${className}`}>
 			<CardHeader className="border-b px-[18px] py-3">
-				<div className="flex min-w-0 items-start justify-between gap-[12px]">
-					<div className="min-w-0">
+				<div className="flex min-w-0 flex-col gap-[6px] sm:flex-row sm:items-start sm:justify-between sm:gap-[12px]">
+					<div className="w-full min-w-0 sm:w-auto">
 						<CardTitle className="flex items-center gap-2 text-[14px]">
 							<span className="shrink-0 text-icon">{icon}</span>
-							<span className="truncate">{title}</span>
+							<span className="min-w-0 break-words">{title}</span>
 						</CardTitle>
 						{description ? (
-							<CardDescription className="mt-[3px] text-xs leading-5">{description}</CardDescription>
+							<CardDescription className="mt-[3px] break-words text-xs leading-5">{description}</CardDescription>
 						) : null}
 					</div>
-					{action ? <div className="shrink-0">{action}</div> : null}
+					{action ? <div className="shrink-0 max-sm:[&_button]:min-h-9 max-sm:[&_a]:min-h-9">{action}</div> : null}
 				</div>
 			</CardHeader>
 			{state === "loading" ? (
@@ -269,7 +269,7 @@ function PanelShell({
 function ViewAllLink({ to }: { to: string }) {
 	const { t } = useLocale();
 	return (
-		<Button variant="ghost" size="sm" render={<Link to={to} />}>
+		<Button variant="ghost" size="sm" className="max-md:min-h-9" render={<Link to={to} />}>
 			{t("dashViewAll")}
 		</Button>
 	);
@@ -316,7 +316,7 @@ function GaugeCard({
 				<div className="flex items-center justify-between gap-[12px]">
 					<div className="ppm-stat-label flex min-w-0 items-center gap-2">
 						<span className="shrink-0 text-icon">{icon}</span>
-						<span className="leading-5">{label}</span>
+						<span className="min-w-0 break-words leading-5">{label}</span>
 					</div>
 					<span
 						className="size-[9px] shrink-0 rounded-full"
@@ -412,10 +412,10 @@ function StatTile({
 					<div className="flex min-w-0 flex-1 flex-col gap-[3px]">
 						<div className="ppm-stat-label flex items-center gap-[6px]">
 							<span className="shrink-0 text-icon">{icon}</span>
-							<span className="leading-5">{label}</span>
+							<span className="min-w-0 break-words leading-5">{label}</span>
 						</div>
 						<div className={`ppm-stat-value tabular-nums ${valueClassName}`}>{value}</div>
-						<div className={`ppm-stat-sub line-clamp-2 leading-5 ${subClassName}`}>{sub}</div>
+						<div className={`ppm-stat-sub break-words leading-5 sm:line-clamp-2 ${subClassName}`}>{sub}</div>
 					</div>
 				</CardPanel>
 			</Card>
@@ -715,12 +715,12 @@ function SecurityPanel({ data, intl }: { data: SecurityChecks; intl: string }) {
 					) : null,
 				)}
 			</div>
-			<div className="mt-[12px] grid grid-cols-2 gap-[9px]">
+			<div className="mt-[12px] grid grid-cols-2 items-stretch gap-[9px]">
 				{statuses.map((status) => (
 					<div key={status} className="flex items-center justify-between gap-[9px] rounded-[9px] bg-muted/50 px-[9px] py-[6px]">
 						<span className={`flex min-w-0 items-center gap-[6px] text-xs ${SECURITY_META[status].textClass}`}>
 							{SECURITY_META[status].icon}
-							<span className="truncate">{t(SECURITY_META[status].label)}</span>
+							<span className="min-w-0 break-words">{t(SECURITY_META[status].label)}</span>
 						</span>
 						<strong className="text-sm tabular-nums">{formatNumber(counts[status], intl)}</strong>
 					</div>
@@ -745,7 +745,7 @@ function SecurityPanel({ data, intl }: { data: SecurityChecks; intl: string }) {
 							<li key={check.id}>
 								<Link to="/security" className="flex items-center gap-[9px] py-[9px] outline-none focus-visible:ring-2 focus-visible:ring-ring">
 									<span className={`shrink-0 ${meta.textClass}`}>{meta.icon}</span>
-									<span className="min-w-0 flex-1 truncate text-sm">{titleKey ? t(titleKey) : (check.title ?? check.id)}</span>
+									<span className="min-w-0 flex-1 break-words text-sm">{titleKey ? t(titleKey) : (check.title ?? check.id)}</span>
 									<span className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${meta.pillClass}`}>
 										{t(meta.label)}
 									</span>
@@ -830,13 +830,14 @@ function HostsPanel({
 						>
 							<IconWorld size={18} stroke={1.5} />
 						</span>
-						<div className="min-w-[150px] flex-1">
+						<div className="w-full min-w-0 flex-1 sm:w-auto sm:min-w-[150px]">
 							<div className="flex min-w-0 items-center gap-[6px]">
 								<a
 									href={`https://${linkDomain}`}
 									target="_blank"
 									rel="noopener noreferrer"
 									dir="ltr"
+									title={domain}
 									className="min-w-0 truncate text-sm font-semibold text-primary hover:underline"
 								>
 									{domain}
@@ -848,11 +849,11 @@ function HostsPanel({
 									</span>
 								) : null}
 							</div>
-							<div className="mt-[3px] truncate text-xs text-muted-foreground" dir="ltr">
+							<div className="mt-[3px] truncate text-xs text-muted-foreground" dir="ltr" title={`${host.forward_scheme}://${host.forward_host}:${host.forward_port}`}>
 								{host.forward_scheme}://{host.forward_host}:{host.forward_port}
 							</div>
 						</div>
-						<div className="ms-auto flex shrink-0 flex-wrap items-center justify-end gap-[6px]">
+						<div className="flex w-full flex-wrap items-center gap-[6px] sm:ms-auto sm:w-auto sm:shrink-0 sm:justify-end">
 							{upstreamCount > 1 ? (
 								<span className="inline-flex items-center gap-[3px] rounded-full bg-info-bg px-2 py-0.5 text-xs font-medium text-info-foreground">
 									<IconStack2 size={13} stroke={1.5} />
@@ -949,8 +950,8 @@ function ActivityPanel({ entries, intl }: { entries: AuditLogEntry[]; intl: stri
 						<IconHistory size={17} stroke={1.5} />
 					</span>
 					<div className="min-w-0 flex-1">
-						<div className="truncate text-sm font-medium">{auditLabel(entry, t)}</div>
-						<div className="mt-[2px] truncate text-xs text-muted-foreground">
+						<div className="break-words text-sm font-medium">{auditLabel(entry, t)}</div>
+						<div className="mt-[2px] break-words text-xs text-muted-foreground">
 							{resourceLabel(entry.resource, t)}
 							{entry.resource_id ? (
 								<>
@@ -978,16 +979,16 @@ function DdosPanel({ data, intl }: { data: DdosStatus; intl: string }) {
 
 	return (
 		<div className="flex flex-1 flex-col">
-			<div className="grid grid-cols-3 gap-[9px]">
-				<div className="rounded-[9px] bg-muted/50 px-[9px] py-[9px] text-center">
+			<div className="grid grid-cols-3 items-stretch gap-[9px]">
+				<div className="min-w-0 rounded-[9px] bg-muted/50 px-[9px] py-[9px] text-center">
 					<div className="text-lg font-semibold tabular-nums">{formatNumber(data.counters.rate_limited_1h, intl)}</div>
 					<div className="mt-[2px] text-[11px] leading-4 text-muted-foreground">{t("ddosRateLimited1h")}</div>
 				</div>
-				<div className="rounded-[9px] bg-muted/50 px-[9px] py-[9px] text-center">
+				<div className="min-w-0 rounded-[9px] bg-muted/50 px-[9px] py-[9px] text-center">
 					<div className="text-lg font-semibold tabular-nums">{formatNumber(data.active_bans.length, intl)}</div>
 					<div className="mt-[2px] text-[11px] leading-4 text-muted-foreground">{t("ddosActiveBans")}</div>
 				</div>
-				<div className="rounded-[9px] bg-muted/50 px-[9px] py-[9px] text-center">
+				<div className="min-w-0 rounded-[9px] bg-muted/50 px-[9px] py-[9px] text-center">
 					<div className="text-lg font-semibold tabular-nums">{formatNumber(whitelistCount, intl)}</div>
 					<div className="mt-[2px] text-[11px] leading-4 text-muted-foreground">{t("dashWhitelistCount")}</div>
 				</div>
@@ -1009,10 +1010,10 @@ function DdosPanel({ data, intl }: { data: DdosStatus; intl: string }) {
 								{event.kind === "banned" ? <IconBan size={16} stroke={1.5} /> : <IconShield size={16} stroke={1.5} />}
 							</span>
 							<div className="min-w-0 flex-1">
-								<div className="truncate text-sm font-medium" dir="ltr">
+								<div className="break-all text-sm font-medium" dir="ltr" title={event.ip}>
 									{event.ip}
 								</div>
-								<div className="truncate text-xs text-muted-foreground" dir="ltr">
+								<div className="break-all text-xs text-muted-foreground" dir="ltr" title={event.host}>
 									{event.host}
 								</div>
 							</div>
@@ -1066,7 +1067,7 @@ function QuickActionsPanel({ isAdmin }: { isAdmin: boolean }) {
 					}`}
 				>
 					<span className="flex size-9 items-center justify-center rounded-[9px] bg-icon-tile text-icon">{action.icon}</span>
-					<span className="leading-5">{action.label}</span>
+					<span className="min-w-0 break-words leading-5">{action.label}</span>
 				</Link>
 			))}
 		</div>
@@ -1076,7 +1077,7 @@ function QuickActionsPanel({ isAdmin }: { isAdmin: boolean }) {
 function DashboardSkeleton() {
 	return (
 		<>
-			<div className="grid gap-[18px] sm:grid-cols-2 xl:grid-cols-4" aria-hidden="true">
+			<div className="grid grid-cols-2 items-stretch gap-3 md:gap-[18px] xl:grid-cols-4" aria-hidden="true">
 				{[0, 1, 2, 3].map((index) => (
 					<Card key={index} className="h-full">
 						<CardPanel className="flex h-full flex-col items-center p-[18px]">
@@ -1087,7 +1088,7 @@ function DashboardSkeleton() {
 					</Card>
 				))}
 			</div>
-			<div className="grid gap-[18px] sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6" aria-hidden="true">
+			<div className="grid grid-cols-2 items-stretch gap-3 md:gap-[18px] lg:grid-cols-3 xl:grid-cols-6" aria-hidden="true">
 				{[0, 1, 2, 3, 4, 5].map((index) => (
 					<Card key={index} className="h-full">
 						<CardPanel className="flex h-full items-start justify-between gap-[12px] p-[18px]">
@@ -1348,7 +1349,7 @@ export function DashboardPage() {
 				description={t("dashDesc")}
 				icon={<IconDashboardIcon />}
 				actions={
-					<Button variant="outline" size="sm" disabled={initialLoading || refreshing} onClick={() => void loadDashboard(false)}>
+					<Button variant="outline" size="sm" className="max-md:min-h-9" disabled={initialLoading || refreshing} onClick={() => void loadDashboard(false)}>
 						<IconRefresh size={16} stroke={1.5} className={refreshing ? "animate-spin" : ""} />
 						{t("dashRefresh")}
 					</Button>
@@ -1387,7 +1388,7 @@ export function DashboardPage() {
 									<PanelError onRetry={() => void loadSystem()} />
 								</Card>
 							) : (
-								<div className="grid items-stretch gap-[18px] sm:grid-cols-2 xl:grid-cols-4">
+								<div className="grid grid-cols-2 items-stretch gap-3 md:gap-[18px] xl:grid-cols-4">
 									<GaugeCard
 										label={t("hostCpu")}
 										value={systemData.host.cpu_percent}
@@ -1445,7 +1446,7 @@ export function DashboardPage() {
 
 						<section
 							aria-label={t("dashboard")}
-							className={`grid items-stretch gap-[18px] sm:grid-cols-2 ${
+							className={`grid grid-cols-2 items-stretch gap-3 md:gap-[18px] ${
 								adminView ? "lg:grid-cols-3 xl:grid-cols-6" : "lg:grid-cols-2 xl:grid-cols-4"
 							}`}
 						>

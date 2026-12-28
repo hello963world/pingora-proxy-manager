@@ -1,7 +1,8 @@
 import { IconPlus, IconTrash } from "@tabler/icons-react";
-import { useId, useMemo, useState, type ReactNode } from "react";
+import { useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { DialogFooter, DialogPanel } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
+import { playSound } from "@/lib/sound";
 import { ApiError } from "../api/client";
 import { useLocale, type Dict } from "../context/LocaleContext";
 import { Alert, Button, Checkbox, Input, SelectField, Switch, Textarea } from "./primitives";
@@ -59,13 +60,38 @@ type Values = Record<string, unknown>;
  * this theme is the white meant for text ON a destructive surface —
  * error strings would render white-on-white in the light theme.
  */
-function FormError({ children }: { children: ReactNode }) {
+function FormError({
+	id,
+	hint,
+	hintId,
+	children,
+}: {
+	id?: string;
+	/** Plain-language fix guidance with a real example, under the error. */
+	hint?: string;
+	hintId?: string;
+	children: ReactNode;
+}) {
 	return (
-		<FieldError match className="text-destructive-text">
-			{children}
-		</FieldError>
+		<>
+			<FieldError match id={id} className="text-destructive-text">
+				{children}
+			</FieldError>
+			{hint && (
+				<p id={hintId} dir="auto" className="text-xs text-muted-foreground">
+					{hint}
+				</p>
+			)}
+		</>
 	);
 }
+
+/** Always-visible destructive ring on an invalid control (the coss
+    input only rings on focus); paired with aria-invalid. */
+const INVALID_RING = "border-destructive/60 ring-[3px] ring-destructive/20 dark:ring-destructive/30";
+/** Same highlight for composite controls (groups, sub-tables, custom
+    sections) where ringing one inner control would be wrong. */
+const INVALID_OUTLINE = "rounded-lg outline-2 outline-offset-2 outline-destructive/50";
 
 /** Required asterisk inside a coss FieldLabel (primary color, as before). */
 function RequiredMark() {
@@ -95,6 +121,7 @@ function FieldInput({
 	value,
 	onChange,
 	invalid,
+	hint,
 	values,
 	setValue,
 }: {
@@ -102,17 +129,29 @@ function FieldInput({
 	value: unknown;
 	onChange: (v: unknown) => void;
 	invalid?: string;
+	/** Fix guidance shown under the error (see hintFor). */
+	hint?: string;
 	values?: Values;
 	setValue?: (key: string, v: unknown) => void;
 }) {
 	const { t } = useLocale();
 	const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
 	const inputId = `field-${uid}-${field.key}`;
+	const errorId = `${inputId}-error`;
+	const hintId = `${inputId}-hint`;
+	const describedBy = invalid ? (hint ? `${errorId} ${hintId}` : errorId) : undefined;
+	const errorBlock = invalid ? (
+		<FormError id={errorId} hint={hint} hintId={hintId}>
+			{invalid}
+		</FormError>
+	) : null;
 	if (field.type === "custom") {
 		return (
 			<Field invalid={Boolean(invalid)}>
-				{field.render?.({ values: values ?? {}, set: setValue ?? (() => {}) })}
-				{invalid && <FormError>{invalid}</FormError>}
+				<div aria-invalid={invalid ? true : undefined} className={invalid ? INVALID_OUTLINE : undefined}>
+					{field.render?.({ values: values ?? {}, set: setValue ?? (() => {}) })}
+				</div>
+				{errorBlock}
 			</Field>
 		);
 	}
@@ -122,7 +161,10 @@ function FieldInput({
 		// the switch, so clicking the label still toggles it.
 		return (
 			<Field invalid={Boolean(invalid)}>
-				<div className="flex w-full items-center justify-between gap-3 py-1.5">
+				<div
+					aria-invalid={invalid ? true : undefined}
+					className={`flex w-full items-center justify-between gap-3 py-1.5 ${invalid ? INVALID_OUTLINE : ""}`}
+				>
 					<div className="min-w-0">
 						<FieldLabel htmlFor={inputId}>
 							{t(field.label)}
@@ -132,7 +174,7 @@ function FieldInput({
 					</div>
 					<Switch id={inputId} checked={Boolean(value)} onChange={onChange} ariaLabel={t(field.label)} />
 				</div>
-				{invalid && <FormError>{invalid}</FormError>}
+				{errorBlock}
 			</Field>
 		);
 	}
@@ -144,7 +186,12 @@ function FieldInput({
 					{t(field.label)}
 					{field.required && <RequiredMark />}
 				</FieldLabel>
-				<div className="flex flex-wrap items-center gap-x-4 gap-y-2" role="group" aria-label={t(field.label)}>
+				<div
+					className={`flex flex-wrap items-center gap-x-4 gap-y-2 ${invalid ? INVALID_OUTLINE : ""}`}
+					role="group"
+					aria-label={t(field.label)}
+					aria-invalid={invalid ? true : undefined}
+				>
 					{(field.options ?? []).map((o) => {
 						const v = String(o.value);
 						return (
@@ -160,7 +207,7 @@ function FieldInput({
 					})}
 				</div>
 				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
-				{invalid && <FormError>{invalid}</FormError>}
+				{errorBlock}
 			</Field>
 		);
 	}
@@ -173,13 +220,14 @@ function FieldInput({
 				</FieldLabel>
 				<SelectField
 					id={inputId}
+					className={invalid ? INVALID_RING : undefined}
 					value={String(value ?? "")}
 					onChange={onChange}
 					invalid={Boolean(invalid)}
 					options={(field.options ?? []).map((o) => ({ value: String(o.value), label: o.label }))}
 				/>
 				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
-				{invalid && <FormError>{invalid}</FormError>}
+				{errorBlock}
 			</Field>
 		);
 	}
@@ -196,6 +244,8 @@ function FieldInput({
 				</FieldLabel>
 				<Textarea
 					id={inputId}
+					className={invalid ? INVALID_RING : undefined}
+					aria-describedby={describedBy}
 					rows={3}
 					dir="ltr"
 					value={text}
@@ -204,7 +254,7 @@ function FieldInput({
 					onBlur={(e) => onChange(parseDomains(e.target.value))}
 				/>
 				<FieldDescription>{t("domainsHint")}</FieldDescription>
-				{invalid && <FormError>{invalid}</FormError>}
+				{errorBlock}
 			</Field>
 		);
 	}
@@ -215,9 +265,9 @@ function FieldInput({
 					{t(field.label)}
 					{field.required && <RequiredMark />}
 				</FieldLabel>
-				<Textarea id={inputId} rows={4} dir="ltr" value={String(value ?? "")} invalid={Boolean(invalid)} onChange={(e) => onChange(e.target.value)} />
+				<Textarea id={inputId} className={invalid ? INVALID_RING : undefined} aria-describedby={describedBy} rows={4} dir="ltr" value={String(value ?? "")} invalid={Boolean(invalid)} onChange={(e) => onChange(e.target.value)} />
 				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
-				{invalid && <FormError>{invalid}</FormError>}
+				{errorBlock}
 			</Field>
 		);
 	}
@@ -252,48 +302,55 @@ function FieldInput({
 					{t(field.label)}
 					{field.required && <RequiredMark />}
 				</FieldLabel>
-				<div className="flex w-full flex-col gap-3">
+				<div
+					aria-invalid={invalid ? true : undefined}
+					className={`flex w-full flex-col gap-3 ${invalid ? INVALID_OUTLINE : ""}`}
+				>
 					{rows.map((row, i) => (
 						<div key={i} className="rounded-xl border bg-muted p-3">
-							<div className="flex items-center gap-1.5">
-								{cols.map((c) =>
-									c.type === "select" ? (
-										<SelectField
-											key={c.key}
-											className="min-w-0 flex-1"
-											ariaLabel={t(c.label)}
-											value={String(row[c.key] ?? "")}
-											onChange={(v) => {
-												const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
-												onChange(next);
-											}}
-											options={(c.options ?? []).map((o) => ({ value: o, label: o }))}
-										/>
-									) : (
-										<Input
-											key={c.key}
-											className="min-w-0 flex-1"
-											dir="ltr"
-											type={c.type}
-											placeholder={t(c.label)}
-											aria-label={t(c.label)}
-											value={String(row[c.key] ?? "")}
-											onChange={(e) => {
-												const v = c.type === "number" ? (e.target.value === "" ? "" : Number(e.target.value)) : e.target.value;
-												const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
-												onChange(next);
-											}}
-										/>
-									),
-								)}
+							{/* Mobile: one column, every input labelled above it,
+							    full-width delete target. sm+: the original row. */}
+							<div className="grid grid-cols-1 gap-2.5 sm:flex sm:items-center sm:gap-1.5">
+								{cols.map((c) => (
+									<div key={c.key} className="flex min-w-0 flex-col gap-1 sm:flex-1">
+										<span className="text-xs font-medium text-muted-foreground sm:hidden">{t(c.label)}</span>
+										{c.type === "select" ? (
+											<SelectField
+												className="w-full min-w-0"
+												ariaLabel={t(c.label)}
+												value={String(row[c.key] ?? "")}
+												onChange={(v) => {
+													const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
+													onChange(next);
+												}}
+												options={(c.options ?? []).map((o) => ({ value: o, label: o }))}
+											/>
+										) : (
+											<Input
+												className="w-full min-w-0"
+												dir="ltr"
+												type={c.type}
+												placeholder={t(c.label)}
+												aria-label={t(c.label)}
+												value={String(row[c.key] ?? "")}
+												onChange={(e) => {
+													const v = c.type === "number" ? (e.target.value === "" ? "" : Number(e.target.value)) : e.target.value;
+													const next = rows.map((r, j) => (j === i ? { ...r, [c.key]: v } : r));
+													onChange(next);
+												}}
+											/>
+										)}
+									</div>
+								))}
 								<Button
 									variant="ghost-danger"
 									iconOnly
-									className="shrink-0"
+									className="shrink-0 max-sm:h-10 max-sm:min-h-10 max-sm:w-full"
 									aria-label={t("delete")}
 									onClick={() => onChange(rows.filter((_, j) => j !== i))}
 								>
 									<IconTrash size={18} />
+									<span className="sm:hidden">{t("delete")}</span>
 								</Button>
 							</div>
 						</div>
@@ -303,7 +360,7 @@ function FieldInput({
 					</Button>
 				</div>
 				{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
-				{invalid && <FormError>{invalid}</FormError>}
+				{errorBlock}
 			</Field>
 		);
 	}
@@ -315,6 +372,8 @@ function FieldInput({
 			</FieldLabel>
 			<Input
 				id={inputId}
+				className={invalid ? INVALID_RING : undefined}
+				aria-describedby={describedBy}
 				dir={field.ltr || field.type === "email" || field.type === "number" ? "ltr" : undefined}
 				type={field.type === "number" ? "number" : field.type}
 				value={value === null || value === undefined ? "" : String(value)}
@@ -324,29 +383,146 @@ function FieldInput({
 				}
 			/>
 			{field.help && <FieldDescription>{t(field.help)}</FieldDescription>}
-			{invalid && <FormError>{invalid}</FormError>}
+			{errorBlock}
 		</Field>
 	);
 }
 
-/**
- * Field-level errors from an API error body, when the API provides them
- * (`{ fields: { key: msg } }` or `{ errors: { key: msg } }`). The current
- * API returns a flat `{ error: msg }` only, so this normally yields {}
- * and the message stays at form level.
- */
-function apiFieldErrors(err: unknown): Record<string, string> {
-	if (!(err instanceof ApiError)) return {};
-	const body = err.body;
-	if (!body || typeof body !== "object") return {};
-	const rec = body as Record<string, unknown>;
-	const src = rec.fields ?? rec.errors;
-	if (!src || typeof src !== "object") return {};
-	const out: Record<string, string> = {};
-	for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
-		if (typeof v === "string" && v) out[k] = v;
+/** One field's error: the message plus plain-language fix guidance. */
+interface FieldErrorState {
+	message: string;
+	hint?: string;
+}
+
+type Translate = (k: keyof Dict) => string;
+
+function fill(template: string, vars: Record<string, string>): string {
+	return template.replace(/\{(\w+)\}/g, (m, k: string) => vars[k] ?? m);
+}
+
+/** A real example value for a field, for the required-field hint. */
+function exampleFor(field: FieldDef, t: Translate): string {
+	if (field.validate === "email" || field.type === "email") return "name@example.com";
+	if (field.validate === "port" || /port/.test(field.key)) return "8080";
+	if (field.validate === "password" || field.type === "password") return "Aa1!bcdefg";
+	if (field.type === "domains") return "example.com";
+	if (field.type === "locations") return "/api";
+	if (field.type === "authItems") return "user1";
+	if (field.type === "clients") return "192.168.1.0/24";
+	if (/host/.test(field.key)) return "host.example.com";
+	if (/url/.test(field.key)) return "https://example.com";
+	if (/path/.test(field.key)) return "/example";
+	if (/user/.test(field.key)) return "user1";
+	if (/address|_ip$/.test(field.key)) return "192.168.1.10";
+	if (field.type === "number") return "10";
+	return t("formExampleText");
+}
+
+type HintKind = "required" | "email" | "port" | "password" | "domains" | "fix";
+
+/** Fix guidance with a real example, per error kind and field type. */
+function hintFor(field: FieldDef, kind: HintKind, t: Translate): string {
+	const label = t(field.label);
+	switch (kind) {
+		case "email":
+			return t("formHintEmail");
+		case "port":
+			return t("formHintPort");
+		case "password":
+			return t("formHintPassword");
+		case "domains":
+			return t("formHintDomains");
+		case "required":
+			if (field.type === "select" || field.type === "multiselect")
+				return fill(t("formHintRequiredSelect"), { field: label });
+			if (SUBTABLE_TYPES.includes(field.type) || field.type === "domains")
+				return fill(t("formHintRequiredList"), { field: label, example: exampleFor(field, t) });
+			if (field.type === "checkbox" || field.type === "custom")
+				return fill(t("formHintFieldFix"), { field: label });
+			return fill(t("formHintRequired"), { field: label, example: exampleFor(field, t) });
+		default:
+			/* custom-section and server field errors: reuse the typed
+			   guidance when the field has a known format, else generic. */
+			if (field.validate === "email" || field.type === "email") return t("formHintEmail");
+			if (field.validate === "port") return t("formHintPort");
+			if (field.validate === "password" || field.type === "password") return t("formHintPassword");
+			if (field.type === "domains") return t("formHintDomains");
+			return fill(t("formHintFieldFix"), { field: label });
 	}
-	return out;
+}
+
+/**
+ * Map a server failure onto form fields where possible, so the same
+ * highlight + scroll/focus + hint treatment applies as for client
+ * validation. Recognized shapes:
+ *   - body `{ fields: { key: msg } }` / `{ errors: { key: msg } }`
+ *     (msg may be a string, a string array, or `{ message }`)
+ *   - body `{ errors: [{ field|key|path, message|error }, ...] }`
+ *   - message lines in `field: message` form (also inside body.error)
+ * Keys match a field key exactly, or by their last dotted segment
+ * (`data.forward_port` → `forward_port`). Anything unmapped stays as
+ * the general form-level error message.
+ */
+function parseServerErrors(
+	err: unknown,
+	fields: FieldDef[],
+	t: Translate,
+): { fieldErrors: Record<string, FieldErrorState>; general: string } {
+	const byKey = new Map(fields.map((f) => [f.key, f]));
+	const fieldErrors: Record<string, FieldErrorState> = {};
+	const generalParts: string[] = [];
+	const add = (rawKey: string, message: string) => {
+		const key = byKey.has(rawKey) ? rawKey : rawKey.split(".").pop() ?? rawKey;
+		const field = byKey.get(key);
+		if (field && message) fieldErrors[key] = { message, hint: hintFor(field, "fix", t) };
+		else if (message) generalParts.push(rawKey ? `${rawKey}: ${message}` : message);
+	};
+	const msgOf = (v: unknown): string => {
+		if (typeof v === "string") return v;
+		if (Array.isArray(v)) return v.map(msgOf).filter(Boolean).join("؛ ");
+		if (v && typeof v === "object") {
+			const rec = v as Record<string, unknown>;
+			return msgOf(rec.message ?? rec.error ?? "");
+		}
+		return "";
+	};
+	const addLine = (line: string): boolean => {
+		const m = /^\s*([A-Za-z][\w.-]*)\s*:\s*(.+)$/.exec(line);
+		if (!m) return false;
+		const key = byKey.has(m[1]) ? m[1] : m[1].split(".").pop() ?? m[1];
+		if (!byKey.has(key)) return false;
+		add(m[1], m[2].trim());
+		return true;
+	};
+
+	if (err instanceof ApiError && err.body && typeof err.body === "object") {
+		const rec = err.body as Record<string, unknown>;
+		const src = rec.fields ?? rec.errors;
+		if (Array.isArray(src)) {
+			for (const item of src) {
+				if (typeof item === "string") {
+					if (!addLine(item)) generalParts.push(item);
+				} else if (item && typeof item === "object") {
+					const r = item as Record<string, unknown>;
+					const k = r.field ?? r.key ?? r.path;
+					add(typeof k === "string" ? k : "", msgOf(r.message ?? r.error ?? ""));
+				}
+			}
+		} else if (src && typeof src === "object") {
+			for (const [k, v] of Object.entries(src as Record<string, unknown>)) add(k, msgOf(v));
+		}
+	}
+	if (!Object.keys(fieldErrors).length && !generalParts.length) {
+		const message = err instanceof Error && err.message ? err.message : "";
+		const lines = message.split("\n").map((l) => l.trim()).filter(Boolean);
+		if (!(lines.length && lines.every(addLine))) {
+			/* Not (fully) field-mapped: keep the original message whole. */
+			for (const k of Object.keys(fieldErrors)) delete fieldErrors[k];
+			generalParts.length = 0;
+			if (message) generalParts.push(message);
+		}
+	}
+	return { fieldErrors, general: generalParts.join("؛ ") };
 }
 
 const SUBTABLE_TYPES: FieldType[] = ["locations", "authItems", "clients"];
@@ -407,13 +583,49 @@ export function EntityForm({
 }) {
 	const { t } = useLocale();
 	const [values, setValues] = useState<Values>(initial);
-	const [errors, setErrors] = useState<Record<string, string>>({});
+	const [errors, setErrors] = useState<Record<string, FieldErrorState>>({});
 	const [serverError, setServerError] = useState("");
 	const [submitting, setSubmitting] = useState(false);
+	const formRef = useRef<HTMLFormElement>(null);
 	const dirty = useMemo(() => JSON.stringify(values) !== JSON.stringify(initial), [values, initial]);
+
+	/**
+	 * Smooth-scroll to a field and focus its first control. Runs after
+	 * the error state has painted (double rAF); scrollIntoView walks
+	 * every scrollable ancestor, so it works inside the dialog's
+	 * scrollable panel too. Focus uses preventScroll so it does not
+	 * cancel the smooth scroll.
+	 */
+	const revealField = (key: string) => {
+		requestAnimationFrame(() =>
+			requestAnimationFrame(() => {
+				const wrap = formRef.current?.querySelector<HTMLElement>(`[data-form-field="${CSS.escape(key)}"]`);
+				if (!wrap) return;
+				const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+				wrap.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "center", inline: "nearest" });
+				const target =
+					wrap.querySelector<HTMLElement>("input:not([disabled]), textarea:not([disabled])") ??
+					wrap.querySelector<HTMLElement>("button:not([disabled]), [tabindex]:not([tabindex='-1'])");
+				target?.focus({ preventScroll: true });
+			}),
+		);
+	};
+
+	const revealServerError = () => {
+		requestAnimationFrame(() =>
+			requestAnimationFrame(() => {
+				const el = formRef.current?.querySelector<HTMLElement>("[data-form-server-error]");
+				if (!el) return;
+				const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+				el.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "center", inline: "nearest" });
+				el.focus({ preventScroll: true });
+			}),
+		);
+	};
 
 	const submit = async (e: React.FormEvent) => {
 		e.preventDefault();
+		setServerError("");
 		/* Flush raw field state: domains may still be unparsed text
 		   (submit without blur) and a cleared number is "" (not 0). */
 		const normalized: Values = { ...values };
@@ -426,32 +638,68 @@ export function EntityForm({
 					row.forward_port === "" ? { ...row, forward_port: null } : row,
 				);
 		}
-		const errs: Record<string, string> = {};
+		const errs: Record<string, FieldErrorState> = {};
+		let hasRequired = false;
 		for (const f of fields) {
 			const v = normalized[f.key];
-			if (f.required && (v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0)))
-				errs[f.key] = t("validationRequired");
-			else if (f.validate === "email" && v && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v))) errs[f.key] = t("validationEmail");
-			else if (f.validate === "port" && v !== "" && v != null && (Number(v) < 1 || Number(v) > 65535))
-				errs[f.key] = t("validationPort");
-			else if (f.validate === "password" && v && String(v).length < 10) errs[f.key] = t("validationPassword");
+			if (
+				f.required &&
+				(v === undefined ||
+					v === null ||
+					(typeof v === "string" && v.trim() === "") ||
+					(Array.isArray(v) && v.length === 0))
+			) {
+				errs[f.key] = { message: t("validationRequired"), hint: hintFor(f, "required", t) };
+				hasRequired = true;
+			} else if (f.validate === "email" && v && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v).trim()))
+				errs[f.key] = { message: t("validationEmail"), hint: hintFor(f, "email", t) };
+			else if (
+				f.validate === "port" &&
+				v !== "" &&
+				v != null &&
+				(!Number.isInteger(Number(v)) || Number(v) < 1 || Number(v) > 65535)
+			)
+				errs[f.key] = { message: t("validationPort"), hint: hintFor(f, "port", t) };
+			else if (f.validate === "password" && v && String(v).length < 10)
+				errs[f.key] = { message: t("validationPassword"), hint: hintFor(f, "password", t) };
+			else if (
+				f.type === "domains" &&
+				Array.isArray(v) &&
+				(v as string[]).some((d) => /[\s/:]/.test(d) || d.startsWith(".") || d.endsWith(".") || d.includes(".."))
+			)
+				errs[f.key] = { message: t("validationDomains"), hint: hintFor(f, "domains", t) };
 			if (!errs[f.key] && f.validateValues) {
 				const msg = f.validateValues(normalized);
-				if (msg) errs[f.key] = msg;
+				if (msg) errs[f.key] = { message: msg, hint: hintFor(f, "fix", t) };
 			}
 		}
 		setErrors(errs);
-		if (Object.keys(errs).length) return;
+		if (Object.keys(errs).length) {
+			/* Missing required fields sound "incomplete"; malformed
+			   values sound "error". Either way, take the user straight
+			   to the first offending field. */
+			playSound(hasRequired ? "incomplete" : "error");
+			const first = fields.find((f) => errs[f.key]);
+			if (first) revealField(first.key);
+			return;
+		}
 		setSubmitting(true);
-		setServerError("");
 		try {
 			await onSubmit(normalized);
 		} catch (err) {
-			const fieldErrs = apiFieldErrors(err);
-			if (Object.keys(fieldErrs).length) {
-				setErrors((p) => ({ ...p, ...fieldErrs }));
-			} else {
-				setServerError(err instanceof ApiError ? err.message : t("serverError"));
+			const { fieldErrors, general } = parseServerErrors(err, fields, t);
+			playSound("error");
+			if (Object.keys(fieldErrors).length) {
+				setErrors((p) => ({ ...p, ...fieldErrors }));
+				const first = fields.find((f) => fieldErrors[f.key]);
+				if (first) revealField(first.key);
+			}
+			if (general) {
+				setServerError(general);
+				if (!Object.keys(fieldErrors).length) revealServerError();
+			} else if (!Object.keys(fieldErrors).length) {
+				setServerError(t("serverError"));
+				revealServerError();
 			}
 			setSubmitting(false);
 		}
@@ -460,32 +708,35 @@ export function EntityForm({
 	const wide = fields.some((f) => SUBTABLE_TYPES.includes(f.type) || f.type === "custom");
 	const blocks = layoutBlocks(fields);
 
+	const clearFieldError = (key: string) => {
+		setServerError("");
+		setErrors((p) => {
+			if (!(key in p)) return p;
+			const next = { ...p };
+			delete next[key];
+			return next;
+		});
+	};
+
 	const renderField = (f: FieldDef) => (
-		<FieldInput
-			key={f.key}
-			field={f}
-			value={values[f.key]}
-			invalid={errors[f.key]}
-			values={values}
-			setValue={(key, v) => {
-				setValues((p) => ({ ...p, [key]: v }));
-				setErrors((p) => {
-					if (!(f.key in p)) return p;
-					const next = { ...p };
-					delete next[f.key];
-					return next;
-				});
-			}}
-			onChange={(v) => {
-				setValues((p) => ({ ...p, [f.key]: v }));
-				setErrors((p) => {
-					if (!(f.key in p)) return p;
-					const next = { ...p };
-					delete next[f.key];
-					return next;
-				});
-			}}
-		/>
+		/* data-form-field is the scroll/focus anchor for revealField. */
+		<div key={f.key} data-form-field={f.key} className="min-w-0 scroll-my-6">
+			<FieldInput
+				field={f}
+				value={values[f.key]}
+				invalid={errors[f.key]?.message}
+				hint={errors[f.key]?.hint}
+				values={values}
+				setValue={(key, v) => {
+					setValues((p) => ({ ...p, [key]: v }));
+					clearFieldError(f.key);
+				}}
+				onChange={(v) => {
+					setValues((p) => ({ ...p, [f.key]: v }));
+					clearFieldError(f.key);
+				}}
+			/>
+		</div>
 	);
 
 	return (
@@ -505,28 +756,36 @@ export function EntityForm({
 			onClose={onClose}
 			dirty={dirty && !submitting}
 		>
-			<form onSubmit={submit} noValidate className="flex min-h-0 flex-col">
+			<form ref={formRef} onSubmit={submit} noValidate className="flex min-h-0 flex-col">
 				{/* Fields stack with an 18px rhythm inside the dialog panel;
 				    `row` groups share one flex row and `half` fields pair in
 				    a 2-column grid, so short fields stay compact. */}
 				<DialogPanel className="flex flex-col gap-[18px]">
 					{serverError && (
-						<Alert>
-							{t("serverError")}: {serverError}
-						</Alert>
+						<div data-form-server-error tabIndex={-1} className="scroll-my-6 outline-none">
+							<Alert>
+								<div dir="auto">
+									{t("serverError")}: {serverError}
+								</div>
+								<p className="mt-1 text-xs opacity-80">{t("formHintServer")}</p>
+							</Alert>
+						</div>
 					)}
 					{blocks.map((b, i) => {
 						if (b.kind === "row") {
+							/* Mobile: stacked full-width (no squeezing); sm+:
+							   the original flex row with per-field basis. */
 							return (
-								<div key={`row-${b.key}-${i}`} className="flex flex-wrap gap-3">
+								<div key={`row-${b.key}-${i}`} className="flex flex-col gap-3 sm:flex-row sm:flex-wrap">
 									{b.fields.map((f) => (
 										<div
 											key={f.key}
-											className="min-w-0"
+											className="w-full min-w-0 sm:w-auto sm:[flex:var(--ppm-row-flex)]"
 											style={
-												f.width
-													? { flex: `0 0 ${f.width}px`, maxWidth: "100%" }
-													: { flex: "1 1 0" }
+												{
+													"--ppm-row-flex": f.width ? `0 0 ${f.width}px` : "1 1 0",
+													maxWidth: "100%",
+												} as CSSProperties
 											}
 										>
 											{renderField(f)}
@@ -536,20 +795,18 @@ export function EntityForm({
 							);
 						}
 						if (b.kind === "half") {
+							/* One column on small phones; two from 480px up. */
 							return (
-								<div key={`half-${i}`} className="grid grid-cols-2 gap-[18px]">
-									{b.fields.map((f) => (
-										<div key={f.key} className="min-w-0">
-											{renderField(f)}
-										</div>
-									))}
+								<div key={`half-${i}`} className="grid grid-cols-1 gap-[18px] min-[480px]:grid-cols-2">
+									{b.fields.map((f) => renderField(f))}
 								</div>
 							);
 						}
 						return renderField(b.field);
 					})}
 				</DialogPanel>
-				<DialogFooter>
+				{/* Mobile: cancel/save side by side, equal width. */}
+				<DialogFooter className="max-sm:flex-row max-sm:[&>button]:min-w-0 max-sm:[&>button]:flex-1">
 					<Button onClick={onClose} disabled={submitting}>
 						{t("cancel")}
 					</Button>

@@ -22,13 +22,13 @@ const proxyRes = resource<ProxyHost>("proxy-hosts");
 
 function SummaryCard({ label, value, icon }: { label: string; value: number; icon: React.ReactNode }) {
 	return (
-		<Frame>
-			<FramePanel className="flex items-center gap-[12px]">
-				<span className="flex size-10 shrink-0 items-center justify-center rounded-[9px] bg-icon-tile text-icon">
+		<Frame className="h-full min-w-0">
+			<FramePanel className="flex h-full items-center gap-[12px]">
+				<span className="flex size-10 shrink-0 max-sm:hidden items-center justify-center rounded-[9px] bg-icon-tile text-icon">
 					{icon}
 				</span>
 				<span className="min-w-0">
-					<span className="block text-[12px] text-muted-foreground">{label}</span>
+					<span className="block break-words text-[12px] leading-[1.4] text-muted-foreground">{label}</span>
 					<span className="block text-[22px] font-semibold leading-tight tabular-nums" dir="ltr">
 						{value}
 					</span>
@@ -127,8 +127,8 @@ export function GeodnsPage() {
 			<PageHeader title={t("geoDns")} description={t("geoDnsDesc")} icon={<IconWorld size={20} />} />
 			<div className="ppm-page-body">
 				{state === "loading" ? (
-					<div className="space-y-[18px]">
-						<div className="grid grid-cols-1 gap-[18px] md:grid-cols-3">
+					<div className="space-y-3 md:space-y-[18px]">
+						<div className="grid grid-cols-2 items-stretch gap-3 [&>*:last-child]:col-span-2 md:grid-cols-3 md:gap-[18px] [&>*:last-child]:md:col-span-1">
 							{[0, 1, 2].map((item) => (
 								<Skeleton key={item} className="h-[86px] w-full" />
 							))}
@@ -138,8 +138,8 @@ export function GeodnsPage() {
 				) : state === "error" ? (
 					<ErrorState onRetry={() => void load()} />
 				) : (
-					<div className="space-y-[18px]">
-						<div className="grid grid-cols-1 gap-[18px] md:grid-cols-3">
+					<div className="space-y-3 md:space-y-[18px]">
+						<div className="grid grid-cols-2 items-stretch gap-3 [&>*:last-child]:col-span-2 md:grid-cols-3 md:gap-[18px] [&>*:last-child]:md:col-span-1">
 							<SummaryCard
 								label={t("geoDnsSummaryHosts")}
 								value={summary.hostsWithRules}
@@ -169,7 +169,7 @@ export function GeodnsPage() {
 									</FrameDescription>
 								</div>
 								{isAdmin && (
-									<Button size="sm" disabled={updating} onClick={() => void updateDatabase()}>
+									<Button size="sm" className="max-md:min-h-9 max-sm:w-full" disabled={updating} onClick={() => void updateDatabase()}>
 										<IconRefresh size={15} className={updating ? "animate-spin" : undefined} />
 										{t("geoDbUpdate")}
 									</Button>
@@ -191,12 +191,12 @@ export function GeodnsPage() {
 										</span>
 									)}
 									{geoStatus?.source && (
-										<span className="text-muted-foreground" dir="ltr">
+										<span className="min-w-0 break-all text-muted-foreground" dir="ltr">
 											{geoStatus.source}
 										</span>
 									)}
 									{geoStatus?.attribution && (
-										<span className="text-[12px] text-muted-foreground" dir="ltr">
+										<span className="min-w-0 break-all text-[12px] text-muted-foreground" dir="ltr">
 											{geoStatus.attribution}
 										</span>
 									)}
@@ -232,16 +232,16 @@ export function GeodnsPage() {
 											const rules = host.geo_rules ?? [];
 											return (
 												<TableRow key={host.id}>
-													<TableCell className="leading-normal whitespace-normal">
+													<TableCell data-label={t("domains")} className="min-w-0 leading-normal whitespace-normal">
 														<div className="space-y-1">
 															{(host.domain_names ?? []).map((domain) => (
-																<div key={domain} className="font-medium" dir="ltr">
+																<div key={domain} className="break-all font-medium" dir="ltr">
 																	{domain}
 																</div>
 															))}
 														</div>
 													</TableCell>
-													<TableCell className="min-w-[270px] leading-normal whitespace-normal">
+													<TableCell data-label={t("geoDnsRules")} className="min-w-0 leading-normal whitespace-normal md:min-w-[270px]">
 														{rules.length === 0 ? (
 															<span className="text-muted-foreground">{t("geoDnsNoRules")}</span>
 														) : (
@@ -257,13 +257,13 @@ export function GeodnsPage() {
 																				<span dir="ltr" className="font-mono font-semibold">
 																					{code}
 																				</span>
-																				<span>{countryName(code)}</span>
+																				<span className="break-words">{countryName(code)}</span>
 																			</span>
 																		))}
 																		<span aria-hidden="true" className="text-muted-foreground">
 																			←
 																		</span>
-																		<span dir="ltr" className="font-mono text-[12.5px]">
+																		<span dir="ltr" className="min-w-0 break-all font-mono text-[12.5px]">
 																			{rule.host}:{rule.port}
 																		</span>
 																	</div>
@@ -271,12 +271,12 @@ export function GeodnsPage() {
 															</div>
 														)}
 													</TableCell>
-													<TableCell className="leading-normal whitespace-nowrap">
-														<span dir="ltr" className="font-mono text-[12.5px]">
+													<TableCell data-label={t("geoDnsDefaultRoute")} className="min-w-0 leading-normal whitespace-nowrap">
+														<span dir="ltr" className="break-all font-mono text-[12.5px]">
 															{host.forward_scheme}://{host.forward_host}:{host.forward_port}
 														</span>
 													</TableCell>
-													<TableCell className="leading-normal whitespace-nowrap">
+													<TableCell data-label={t("status")} className="min-w-0 leading-normal whitespace-nowrap">
 														<span
 															className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11.5px] font-medium ${
 																host.enabled ? "bg-success-bg text-success-text" : "bg-muted text-muted-foreground"
@@ -286,9 +286,9 @@ export function GeodnsPage() {
 															{host.enabled ? t("enabled") : t("disabled")}
 														</span>
 													</TableCell>
-													<TableCell className="leading-normal whitespace-nowrap">
+													<TableCell data-label={t("actions")} className="min-w-0 leading-normal whitespace-nowrap">
 														{isAdmin && (
-															<Button size="sm" onClick={() => openHostEditor(host)}>
+															<Button size="sm" className="max-md:min-h-9" onClick={() => openHostEditor(host)}>
 																{rules.length === 0 ? <IconPlus size={15} /> : <IconEdit size={15} />}
 																{rules.length === 0 ? t("geoDnsAddRule") : t("geoDnsEditHost")}
 															</Button>

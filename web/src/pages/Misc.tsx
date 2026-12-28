@@ -72,6 +72,7 @@ import {
 import { EmptyState, ErrorState, PageHeader, Spinner } from "../components/ui";
 import { LOCALES, localeMeta, useLocale, type Lang } from "../context/LocaleContext";
 import { sfx } from "../lib/sfx";
+import { getSoundVolume, playSound, setSoundVolume } from "../lib/sound";
 import { useToast } from "../context/ToastContext";
 
 const auditRes = resource<AuditLogEntry>("audit-log");
@@ -111,7 +112,7 @@ function PaginationFooter({
 		onPage(Math.min(Math.max(1, p), totalPages));
 	};
 	return (
-		<FrameFooter className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
+		<FrameFooter className="flex flex-col items-center gap-3 px-3 py-2.5 sm:flex-row sm:flex-wrap sm:justify-between">
 			<span className="text-[13px] text-muted-foreground tabular-nums">{total}</span>
 			{totalPages > 1 && (
 				<Pagination className="mx-0 w-auto justify-end">
@@ -215,7 +216,7 @@ export function AuditLogPage() {
 				icon={<IconHistory size={20} />}
 				actions={
 					<Input
-						className="max-w-[270px]"
+						className="w-full sm:max-w-[270px]"
 						type="search"
 						placeholder={t("filter")}
 						value={filter}
@@ -244,19 +245,19 @@ export function AuditLogPage() {
 							<TableBody>
 								{paged.map((r) => (
 									<TableRow key={r.id}>
-										<TableCell className="leading-normal whitespace-normal">
-											<div className="font-medium">{r.user_name ?? `#${r.user_id}`}</div>
+										<TableCell data-label={t("user")} className="min-w-0 leading-normal whitespace-normal">
+											<div className="break-words font-medium">{r.user_name ?? `#${r.user_id}`}</div>
 											{r.user_name && (
 												<div className="mt-[3px] text-[12px] text-muted-foreground tabular-nums">#{r.user_id}</div>
 											)}
 										</TableCell>
-										<TableCell className="leading-normal whitespace-normal">
+										<TableCell data-label={t("action")} className="min-w-0 leading-normal whitespace-normal">
 											<ActionPill>
-												<span dir="ltr">{r.action}</span>
+												<span dir="ltr" className="break-all">{r.action}</span>
 											</ActionPill>
 										</TableCell>
-										<TableCell className="leading-normal whitespace-normal">
-											<div className="font-medium" dir="ltr">
+										<TableCell data-label={t("object")} className="min-w-0 leading-normal whitespace-normal">
+											<div className="break-all font-medium" dir="ltr">
 												{r.resource}
 											</div>
 											{r.resource_id != null && (
@@ -265,7 +266,7 @@ export function AuditLogPage() {
 												</div>
 											)}
 										</TableCell>
-										<TableCell className="leading-normal whitespace-normal">
+										<TableCell data-label={t("time")} className="min-w-0 leading-normal whitespace-normal">
 											<span className="text-muted-foreground tabular-nums" dir="ltr">
 												{new Date(r.created_at * 1000).toLocaleString()}
 											</span>
@@ -392,10 +393,10 @@ function StatChip({
 	icon?: ReactNode;
 }) {
 	return (
-		<div className="min-w-[96px] rounded-lg border border-border bg-card px-3 py-2">
-			<div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+		<div className="h-full min-w-0 rounded-lg border border-border bg-card px-3 py-2 sm:min-w-[96px]">
+			<div className="flex items-start gap-1.5 text-[11.5px] leading-[1.4] text-muted-foreground">
 				{icon}
-				{label}
+				<span className="min-w-0 break-words">{label}</span>
 			</div>
 			<div className={`mt-0.5 text-[16px] font-semibold tabular-nums ${tone ?? ""}`} dir="ltr">
 				{value}
@@ -487,7 +488,7 @@ function RequestLogMonitor() {
 	return (
 		<div>
 			{stats && (
-				<div className="mb-[18px] flex flex-wrap gap-3">
+				<div className="mb-[18px] grid grid-cols-2 items-stretch gap-3 [&>*:last-child]:col-span-2 sm:flex sm:flex-wrap [&>*:last-child]:sm:col-span-1">
 					<StatChip
 						label={t("requestsToday")}
 						value={stats.today}
@@ -529,8 +530,8 @@ function RequestLogMonitor() {
 					/>
 				</div>
 			)}
-			<div className="mb-[18px] flex flex-wrap items-center gap-3">
-				<div className="relative w-full max-w-[270px]">
+			<div className="mb-[18px] grid grid-cols-2 items-center gap-3 sm:flex sm:flex-wrap">
+				<div className="relative col-span-2 w-full sm:w-[270px]">
 					<IconSearch
 						size={16}
 						className="pointer-events-none absolute start-3 top-1/2 z-10 -translate-y-1/2 text-muted-foreground"
@@ -544,13 +545,13 @@ function RequestLogMonitor() {
 					/>
 				</div>
 				<Input
-					className="max-w-[180px] tabular-nums"
+					className="col-span-2 w-full tabular-nums sm:w-auto sm:max-w-[180px]"
 					dir="ltr"
 					placeholder="example.com"
 					value={hostInput}
 					onChange={(e) => setHostInput(e.target.value)}
 				/>
-				<div className="w-[168px] shrink-0">
+				<div className="w-full min-w-0 sm:w-[168px] sm:shrink-0">
 					<SelectField
 						value={query.status}
 					onChange={(v) => setQuery((prev) => ({ ...prev, page: 1, status: v }))}
@@ -566,7 +567,7 @@ function RequestLogMonitor() {
 					]}
 					/>
 				</div>
-				<div className="w-[144px] shrink-0">
+				<div className="w-full min-w-0 sm:w-[144px] sm:shrink-0">
 					<SelectField
 						value={query.method}
 						onChange={(v) => setQuery((prev) => ({ ...prev, page: 1, method: v }))}
@@ -579,7 +580,7 @@ function RequestLogMonitor() {
 						]}
 					/>
 				</div>
-				<span className="ms-auto whitespace-nowrap">
+				<span className="col-span-2 flex min-h-9 items-center sm:ms-auto sm:w-auto">
 					<Switch checked={live} onChange={setLive} label={t("live")} />
 				</span>
 			</div>
@@ -592,7 +593,7 @@ function RequestLogMonitor() {
 								<TableRow key={r}>
 									{["w-3/4", "w-1/3", "w-2/3", "w-full", "w-1/3", "w-1/2", "w-1/3", "w-2/3", "w-1/2"].map(
 										(w, i) => (
-											<TableCell key={i}>
+											<TableCell key={i} data-label={[t("time"), t("method"), t("domains"), t("path"), t("status"), t("latency"), "size", t("clientIp"), t("upstream")][i]}>
 												<Skeleton className={`h-4 ${w}`} />
 											</TableCell>
 										),
@@ -617,32 +618,32 @@ function RequestLogMonitor() {
 								{items.map((r) => (
 									<Fragment key={r.id}>
 										<TableRow className="cursor-pointer" onClick={() => setExpanded((cur) => (cur === r.id ? null : r.id))}>
-											<TableCell className="leading-normal whitespace-nowrap">
+											<TableCell data-label={t("time")} className="min-w-0 leading-normal whitespace-nowrap">
 												<span className="text-muted-foreground tabular-nums" dir="ltr">
 													{new Date(r.created_at * 1000).toLocaleString()}
 												</span>
 											</TableCell>
-											<TableCell className="leading-normal whitespace-nowrap">
+											<TableCell data-label={t("method")} className="min-w-0 leading-normal whitespace-nowrap">
 												<TonePill variant={methodVariant(r.method)}>
 													<span dir="ltr">{r.method}</span>
 												</TonePill>
 											</TableCell>
-											<TableCell className="leading-normal whitespace-nowrap">
-												<span dir="ltr">{r.host}</span>
+											<TableCell data-label={t("domains")} className="min-w-0 leading-normal whitespace-nowrap">
+												<span dir="ltr" className="break-all">{r.host}</span>
 											</TableCell>
-											<TableCell className="max-w-[270px] leading-normal whitespace-nowrap">
-												<span className="block truncate" dir="ltr">
+											<TableCell data-label={t("path")} className="min-w-0 leading-normal whitespace-nowrap md:max-w-[270px]">
+												<span className="block break-all md:truncate" dir="ltr" title={r.path}>
 													{r.path}
 												</span>
 											</TableCell>
-											<TableCell className="leading-normal whitespace-nowrap">
+											<TableCell data-label={t("status")} className="min-w-0 leading-normal whitespace-nowrap">
 												<TonePill variant={statusVariant(r.status)}>
 													<span className="tabular-nums" dir="ltr">
 														{r.status}
 													</span>
 												</TonePill>
 											</TableCell>
-											<TableCell className="leading-normal whitespace-nowrap">
+											<TableCell data-label={t("latency")} className="min-w-0 leading-normal whitespace-nowrap">
 												<span
 													className={`tabular-nums ${r.latency_ms > 1000 ? "font-medium text-warning" : ""}`}
 													dir="ltr"
@@ -650,24 +651,24 @@ function RequestLogMonitor() {
 													{Math.round(r.latency_ms)} ms
 												</span>
 											</TableCell>
-											<TableCell className="leading-normal whitespace-nowrap">
+											<TableCell data-label="size" className="min-w-0 leading-normal whitespace-nowrap">
 												<span className="tabular-nums" dir="ltr">
 													{formatBytes(r.response_bytes)}
 												</span>
 											</TableCell>
-											<TableCell className="leading-normal whitespace-nowrap">
+											<TableCell data-label={t("clientIp")} className="min-w-0 leading-normal whitespace-nowrap">
 												<span className="tabular-nums" dir="ltr">
 													{r.client_ip}
 												</span>
 											</TableCell>
-											<TableCell className="leading-normal whitespace-nowrap">
-												<span dir="ltr">{r.upstream}</span>
+											<TableCell data-label={t("upstream")} className="min-w-0 leading-normal whitespace-nowrap">
+												<span dir="ltr" className="break-all">{r.upstream}</span>
 											</TableCell>
 										</TableRow>
 										{expanded === r.id && (
 											<TableRow>
 												<TableCell colSpan={9} className="leading-normal whitespace-normal">
-													<dl className="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-x-6 gap-y-2 py-1">
+													<dl className="grid grid-cols-1 gap-x-6 gap-y-2 py-1 min-[560px]:grid-cols-[repeat(auto-fill,minmax(210px,1fr))]">
 														{(
 															[
 																["id", `#${r.id}`],
@@ -735,7 +736,8 @@ export function LogsPage() {
 		<div className="ppm-page">
 			<PageHeader title={t("logs")} description={t("descLogs")} icon={<IconFileText size={20} />} />
 			<div className="ppm-page-body">
-				<div className="mb-[18px] flex flex-wrap items-center justify-between gap-3">
+				<div className="mb-[18px] flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+					<div className="max-md:w-full max-md:[&_[data-slot=segmented-control]]:w-full max-md:[&_[data-slot=segmented-control-item]]:min-h-9 max-md:[&_[data-slot=segmented-control-item]]:min-w-0 max-md:[&_[data-slot=segmented-control-item]]:shrink max-md:[&_[data-slot=segmented-control-item]]:flex-1 max-md:[&_[data-slot=segmented-control-item]]:px-1 max-md:[&_[data-slot=segmented-control-item]]:text-center max-md:[&_[data-slot=segmented-control-item]]:leading-[1.3] max-md:[&_[data-slot=segmented-control-item]]:whitespace-normal">
 					<Segmented
 						value={tab}
 						onChange={setTab}
@@ -760,7 +762,8 @@ export function LogsPage() {
 							},
 						]}
 					/>
-					<Button type="button" variant="ghost-danger" loading={clearing} onClick={() => setConfirmClear(true)}>
+					</div>
+					<Button type="button" variant="ghost-danger" className="max-md:min-h-9 max-sm:w-full" loading={clearing} onClick={() => setConfirmClear(true)}>
 						<IconTrash size={16} stroke={1.5} />
 						{t("clearLogs")}
 					</Button>
@@ -831,7 +834,7 @@ function TextLogsView() {
 			<Frame>
 					<FrameHeader className="flex-row flex-wrap items-center gap-[9px] py-3">
 						<SelectField
-							className="min-w-[180px]"
+							className="w-full min-w-0 sm:w-auto sm:min-w-[180px]"
 							value={source}
 							onChange={setSource}
 							options={[
@@ -840,13 +843,13 @@ function TextLogsView() {
 							]}
 						/>
 						<Input
-							className="min-w-[180px]"
+							className="w-full min-w-0 sm:w-auto sm:min-w-[180px]"
 							type="search"
 							placeholder={t("search")}
 							value={query}
 							onChange={(e) => setQuery(e.target.value)}
 						/>
-						<span className="whitespace-nowrap">
+						<span className="flex min-h-9 items-center">
 							<Switch checked={auto} onChange={setAuto} label={t("autoRefresh")} />
 						</span>
 					</FrameHeader>
@@ -857,7 +860,7 @@ function TextLogsView() {
 							<EmptyState text={t("noLogs")} />
 						) : (
 							<div
-								className="max-h-[540px] overflow-auto bg-code p-[18px] font-mono text-[12.5px] leading-[1.8] text-code-foreground"
+								className="max-h-[540px] overflow-auto bg-code p-3 sm:p-[18px] font-mono text-[12.5px] leading-[1.8] text-code-foreground"
 								dir="ltr"
 							>
 								{shown.map((line, i) => (
@@ -876,12 +879,12 @@ function TextLogsView() {
 /** coss settings row: title + muted description at the start, control at the end. */
 function SettingRow({ title, desc, children }: { title: ReactNode; desc?: string; children: ReactNode }) {
 	return (
-		<div className="flex items-center justify-between gap-[18px] py-[12px]">
-			<div className="min-w-0">
-				<div className="text-[13.5px] font-medium">{title}</div>
+		<div className="flex flex-col gap-[9px] py-[12px] sm:flex-row sm:items-center sm:justify-between sm:gap-[18px]">
+			<div className="w-full min-w-0 sm:w-auto">
+				<div className="break-words text-[13.5px] font-medium [&_span]:min-w-0">{title}</div>
 				{desc && <div className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">{desc}</div>}
 			</div>
-			<div className="shrink-0">{children}</div>
+			<div className="w-full min-w-0 sm:w-auto sm:shrink-0 max-md:[&_[data-slot=segmented-control]]:w-full max-md:[&_[data-slot=segmented-control-item]]:min-h-9 max-md:[&_[data-slot=segmented-control-item]]:min-w-0 max-md:[&_[data-slot=segmented-control-item]]:shrink max-md:[&_[data-slot=segmented-control-item]]:flex-1 max-md:[&_[data-slot=segmented-control-item]]:px-1 max-md:[&_[data-slot=segmented-control-item]]:text-center max-md:[&_[data-slot=segmented-control-item]]:leading-[1.3] max-md:[&_[data-slot=segmented-control-item]]:whitespace-normal">{children}</div>
 		</div>
 	);
 }
@@ -1016,7 +1019,7 @@ function PanelDomainSection() {
 									}
 									desc={expiry ? `${t("expires")}: ${expiry}` : undefined}
 								>
-									<span dir="ltr" className="font-mono text-[13px]">
+									<span dir="ltr" className="break-all font-mono text-[13px]">
 										{pd.domain}
 									</span>
 								</SettingRow>
@@ -1028,10 +1031,10 @@ function PanelDomainSection() {
 							)}
 							<div className="py-[12px]">
 								<FieldLabel htmlFor="panel-domain-input">{t("panelDomain")}</FieldLabel>
-								<div className="flex items-center gap-2">
+								<div className="flex flex-col gap-2 sm:flex-row sm:items-center">
 									<Input
 										id="panel-domain-input"
-										className="flex-1 tabular-nums"
+										className="w-full min-w-0 flex-1 tabular-nums"
 										dir="ltr"
 										inputMode="url"
 										placeholder="ppm.example.com"
@@ -1039,7 +1042,7 @@ function PanelDomainSection() {
 										invalid={Boolean(fieldError)}
 										onChange={(e) => setDomain(e.target.value)}
 									/>
-									<Button variant="primary" loading={saving} disabled={saving} onClick={save}>
+									<Button variant="primary" className="max-md:min-h-9 max-sm:w-full" loading={saving} disabled={saving} onClick={save}>
 										{t("panelDomainSave")}
 									</Button>
 								</div>
@@ -1054,7 +1057,7 @@ function PanelDomainSection() {
 										</span>
 									}
 								>
-									<Button variant="outline-danger" size="sm" onClick={() => setConfirmRemove(true)}>
+									<Button variant="outline-danger" size="sm" className="max-md:min-h-9 max-sm:w-full" onClick={() => setConfirmRemove(true)}>
 										{t("panelDomainRemove")}
 									</Button>
 								</SettingRow>
@@ -1312,7 +1315,7 @@ function DdosSettingsSection({
 			desc={desc}
 		>
 			<Input
-				className="w-[132px] tabular-nums"
+				className="w-full sm:w-[132px] tabular-nums"
 				dir="ltr"
 				type="number"
 				min={1}
@@ -1411,7 +1414,7 @@ function DdosSettingsSection({
 							{whitelist.map((entry, index) => (
 								<div key={index} className="flex items-center gap-[9px]">
 									<Input
-										className="flex-1 tabular-nums"
+										className="min-w-0 flex-1 tabular-nums"
 										dir="ltr"
 										value={entry}
 										placeholder="203.0.113.10/32"
@@ -1430,6 +1433,7 @@ function DdosSettingsSection({
 										type="button"
 										variant="ghost-danger"
 										iconOnly
+									className="max-md:min-h-9 max-md:min-w-9"
 										title={t("ddosWhitelistRemove")}
 										aria-label={t("ddosWhitelistRemove")}
 										onClick={() =>
@@ -1446,6 +1450,7 @@ function DdosSettingsSection({
 							<Button
 								type="button"
 								size="sm"
+								className="max-md:min-h-9 max-sm:w-full"
 								onClick={() =>
 									setData((prev) => ({ ...prev, ddos_whitelist: [...whitelist, ""] }))
 								}
@@ -1463,7 +1468,7 @@ function DdosSettingsSection({
 							<IconBan size={16} stroke={1.5} className="shrink-0 text-icon" />
 							{t("ddosActiveBans")}
 						</div>
-						<Button type="button" size="sm" onClick={() => void loadStatus()}>
+						<Button type="button" size="sm" className="max-md:min-h-9" onClick={() => void loadStatus()}>
 							<IconRefresh size={15} stroke={1.5} className={statusState === "loading" ? "animate-spin" : undefined} />
 							{t("ddosRefresh")}
 						</Button>
@@ -1474,7 +1479,7 @@ function DdosSettingsSection({
 						<div className="py-[12px] text-[13px] text-muted-foreground">{t("ddosStatusUnavailable")}</div>
 					) : (
 						<div className="mt-[12px] space-y-[18px]">
-							<div className="grid grid-cols-1 gap-[9px] sm:grid-cols-2">
+							<div className="grid grid-cols-2 items-stretch gap-[9px]">
 								<div className="rounded-[9px] border border-border bg-card px-[12px] py-[9px]">
 									<div className="text-[11.5px] text-muted-foreground">{t("ddosRateLimited1h")}</div>
 									<div className="mt-[3px] text-[18px] font-semibold tabular-nums" dir="ltr">
@@ -1492,7 +1497,7 @@ function DdosSettingsSection({
 							{status.active_bans.length === 0 ? (
 								<p className="text-[13px] text-muted-foreground">{t("ddosNoActiveBans")}</p>
 							) : (
-								<div className="overflow-x-auto" data-lenis-prevent>
+								<div className="overflow-x-auto max-md:overflow-visible" data-lenis-prevent>
 									<Table className="table-fixed text-[12.5px]">
 										<colgroup>
 											<col className="w-[24%]" />
@@ -1511,14 +1516,15 @@ function DdosSettingsSection({
 										<TableBody>
 											{status.active_bans.map((ban) => (
 												<TableRow key={`${ban.ip}-${ban.until}`}>
-													<TableCell className="leading-normal whitespace-normal break-all tabular-nums" dir="ltr">{ban.ip}</TableCell>
-													<TableCell className="leading-normal whitespace-normal tabular-nums">{formatDdosTime(ban.until, lang)}</TableCell>
-													<TableCell className="leading-normal whitespace-normal break-words">{ban.reason}</TableCell>
-													<TableCell>
+													<TableCell data-label={t("clientIp")} className="min-w-0 leading-normal whitespace-normal break-all tabular-nums" dir="ltr">{ban.ip}</TableCell>
+													<TableCell data-label={t("ddosBanUntil")} className="min-w-0 leading-normal whitespace-normal tabular-nums">{formatDdosTime(ban.until, lang)}</TableCell>
+													<TableCell data-label={t("ddosBanReason")} className="min-w-0 leading-normal whitespace-normal break-words">{ban.reason}</TableCell>
+													<TableCell data-label={t("actions")}>
 														<Button
 															type="button"
 															size="sm"
-															disabled={unbanning === ban.ip}
+															className="max-md:min-h-9"
+														disabled={unbanning === ban.ip}
 															onClick={() => void unban(ban.ip)}
 														>
 															{unbanning === ban.ip ? t("loading") : t("ddosUnban")}
@@ -1539,7 +1545,7 @@ function DdosSettingsSection({
 								{status.events.length === 0 ? (
 									<p className="text-[13px] text-muted-foreground">{t("ddosNoEvents")}</p>
 								) : (
-									<div className="overflow-x-auto" data-lenis-prevent>
+									<div className="overflow-x-auto max-md:overflow-visible" data-lenis-prevent>
 										<Table>
 											<TableHeader>
 												<TableRow>
@@ -1553,11 +1559,11 @@ function DdosSettingsSection({
 											<TableBody>
 												{status.events.slice(0, 10).map((event, index) => (
 													<TableRow key={`${event.time}-${event.ip}-${event.host}-${index}`}>
-														<TableCell className="leading-normal whitespace-normal tabular-nums">{formatDdosTime(event.time, lang)}</TableCell>
-														<TableCell className="leading-normal whitespace-normal break-all tabular-nums" dir="ltr">{event.ip}</TableCell>
-														<TableCell className="leading-normal whitespace-normal break-all" dir="ltr">{event.host}</TableCell>
-														<TableCell className="leading-normal whitespace-normal break-all" dir="ltr">{event.kind}</TableCell>
-														<TableCell className="leading-normal whitespace-normal tabular-nums" dir="ltr">{event.count}</TableCell>
+														<TableCell data-label={t("time")} className="min-w-0 leading-normal whitespace-normal tabular-nums">{formatDdosTime(event.time, lang)}</TableCell>
+														<TableCell data-label={t("clientIp")} className="min-w-0 leading-normal whitespace-normal break-all tabular-nums" dir="ltr">{event.ip}</TableCell>
+														<TableCell data-label={t("domains")} className="min-w-0 leading-normal whitespace-normal break-all" dir="ltr">{event.host}</TableCell>
+														<TableCell data-label={t("ddosEventKind")} className="min-w-0 leading-normal whitespace-normal break-all" dir="ltr">{event.kind}</TableCell>
+														<TableCell data-label={t("ddosEventCount")} className="min-w-0 leading-normal whitespace-normal tabular-nums" dir="ltr">{event.count}</TableCell>
 													</TableRow>
 												))}
 											</TableBody>
@@ -1569,7 +1575,7 @@ function DdosSettingsSection({
 					)}
 				</div>
 			</FramePanel>
-			<FrameFooter className="flex justify-end">
+			<FrameFooter className="flex justify-end max-sm:[&>button]:w-full [&>button]:max-md:min-h-9">
 				<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
 					{submitting ? t("loading") : t("save")}
 				</Button>
@@ -1602,7 +1608,7 @@ function ConnSettingsSection({
 			desc={desc}
 		>
 			<Input
-				className="w-[132px] tabular-nums"
+				className="w-full sm:w-[132px] tabular-nums"
 				dir="ltr"
 				type="number"
 				min={0}
@@ -1759,10 +1765,10 @@ function StealthSettingsSection({
 				<div className="divide-y divide-border">
 					<div className="py-[12px]">
 						<FieldLabel htmlFor="panel-secret-path">{t("secretPath")}</FieldLabel>
-						<div className="flex items-center gap-[9px]">
+						<div className="flex flex-col gap-[9px] sm:flex-row sm:items-center">
 							<Input
 								id="panel-secret-path"
-								className="flex-1 tabular-nums"
+								className="min-w-0 flex-1 tabular-nums"
 								dir="ltr"
 								value={String(data.panel_secret_path ?? "")}
 								placeholder={t("secretPathPlaceholder")}
@@ -1772,6 +1778,7 @@ function StealthSettingsSection({
 							<Button
 								type="button"
 								size="sm"
+								className="max-md:min-h-9 max-sm:w-full"
 								onClick={() => setData((p) => ({ ...p, panel_secret_path: randomSecretPath() }))}
 							>
 								<IconDice size={15} stroke={1.5} />
@@ -1792,24 +1799,25 @@ function StealthSettingsSection({
 						desc={secretPath ? undefined : t("secretPathOff")}
 					>
 						{secretPath ? (
-							<span className="flex items-center gap-[9px]">
-								<span dir="ltr" className="max-w-[270px] truncate font-mono text-[12.5px]">
+							<span className="flex w-full flex-col gap-[9px] sm:w-auto sm:flex-row sm:items-center">
+								<span dir="ltr" title={panelUrl} className="min-w-0 break-all font-mono text-[12.5px] sm:max-w-[270px] sm:truncate">
 									{panelUrl}
 								</span>
-								<Button type="button" size="sm" title={t("copyPanelUrl")} aria-label={t("copyPanelUrl")} onClick={() => void copyUrl()}>
+								<Button type="button" size="sm" className="max-md:min-h-9 max-sm:w-full" title={t("copyPanelUrl")} aria-label={t("copyPanelUrl")} onClick={() => void copyUrl()}>
 									<IconCopy size={15} stroke={1.5} />
 									{t("copy")}
 								</Button>
 							</span>
 						) : (
-							<span dir="ltr" className="font-mono text-[12.5px] text-muted-foreground">
+							<span dir="ltr" className="break-all font-mono text-[12.5px] text-muted-foreground">
 								{window.location.origin}/
 							</span>
 						)}
 					</SettingRow>
 					<div className="py-[12px]">
 						<FieldLabel htmlFor="decoy-redirect-url">{t("decoyUrl")}</FieldLabel>
-						<div className="flex flex-wrap items-center gap-[9px]">
+						<div className="flex flex-col gap-[9px] sm:flex-row sm:flex-wrap sm:items-center">
+							<div className="max-md:w-full max-md:[&_[data-slot=segmented-control]]:w-full max-md:[&_[data-slot=segmented-control-item]]:min-h-9 max-md:[&_[data-slot=segmented-control-item]]:min-w-0 max-md:[&_[data-slot=segmented-control-item]]:shrink max-md:[&_[data-slot=segmented-control-item]]:flex-1 max-md:[&_[data-slot=segmented-control-item]]:px-1 max-md:[&_[data-slot=segmented-control-item]]:text-center max-md:[&_[data-slot=segmented-control-item]]:leading-[1.3] max-md:[&_[data-slot=segmented-control-item]]:whitespace-normal">
 							<Segmented
 								ariaLabel={t("decoyUrl")}
 								value={decoyChoice}
@@ -1822,9 +1830,10 @@ function StealthSettingsSection({
 									{ value: "custom", label: t("decoyCustom") },
 								]}
 							/>
+							</div>
 							<Input
 								id="decoy-redirect-url"
-								className="min-w-[216px] flex-1 tabular-nums"
+								className="w-full min-w-0 flex-1 tabular-nums sm:min-w-[216px]"
 								dir="ltr"
 								inputMode="url"
 								value={decoy}
@@ -1842,7 +1851,7 @@ function StealthSettingsSection({
 					</div>
 				</div>
 			</FramePanel>
-			<FrameFooter className="flex justify-end">
+			<FrameFooter className="flex justify-end max-sm:[&>button]:w-full [&>button]:max-md:min-h-9">
 				<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
 					{submitting ? t("loading") : t("save")}
 				</Button>
@@ -1945,7 +1954,7 @@ function BotSettingsSection({
 							{whitelist.map((entry, index) => (
 								<div key={index} className="flex items-center gap-[9px]">
 									<Input
-										className="flex-1 tabular-nums"
+										className="min-w-0 flex-1 tabular-nums"
 										dir="ltr"
 										value={entry}
 										placeholder="203.0.113.10/32"
@@ -1964,6 +1973,7 @@ function BotSettingsSection({
 										type="button"
 										variant="ghost-danger"
 										iconOnly
+									className="max-md:min-h-9 max-md:min-w-9"
 										title={t("ipWhitelistRemove")}
 										aria-label={t("ipWhitelistRemove")}
 										onClick={() =>
@@ -1980,6 +1990,7 @@ function BotSettingsSection({
 							<Button
 								type="button"
 								size="sm"
+								className="max-md:min-h-9 max-sm:w-full"
 								onClick={() => setData((prev) => ({ ...prev, ip_whitelist: [...whitelist, ""] }))}
 							>
 								<IconPlus size={15} stroke={1.5} />
@@ -1995,7 +2006,7 @@ function BotSettingsSection({
 							<IconActivity size={16} stroke={1.5} className="shrink-0 text-icon" />
 							{t("botStatus")}
 						</div>
-						<Button type="button" size="sm" onClick={() => void loadStatus()}>
+						<Button type="button" size="sm" className="max-md:min-h-9" onClick={() => void loadStatus()}>
 							<IconRefresh size={15} stroke={1.5} className={statusState === "loading" ? "animate-spin" : undefined} />
 							{t("ddosRefresh")}
 						</Button>
@@ -2006,7 +2017,7 @@ function BotSettingsSection({
 						<div className="py-[12px] text-[13px] text-muted-foreground">{t("botStatusUnavailable")}</div>
 					) : (
 						<div className="mt-[12px] space-y-[12px]">
-							<div className="grid grid-cols-1 gap-[9px] sm:grid-cols-3">
+							<div className="grid grid-cols-2 items-stretch gap-[9px] [&>*:last-child]:col-span-2 sm:grid-cols-3 [&>*:last-child]:sm:col-span-1">
 								{(
 									[
 										["botChallenged24h", status.counters?.challenged_24h ?? 0],
@@ -2049,7 +2060,7 @@ function BotSettingsSection({
 											: undefined
 									}
 								>
-									<span dir="ltr" className="font-mono text-[12.5px] tabular-nums">
+									<span dir="ltr" className="break-all font-mono text-[12.5px] tabular-nums">
 										Google {ranges?.google ?? 0} · Bing {ranges?.bing ?? 0} · Cloudflare{" "}
 										{ranges?.cloudflare ?? 0} ({rangesTotal})
 									</span>
@@ -2059,7 +2070,7 @@ function BotSettingsSection({
 					)}
 				</div>
 			</FramePanel>
-			<FrameFooter className="flex justify-end">
+			<FrameFooter className="flex justify-end max-sm:[&>button]:w-full [&>button]:max-md:min-h-9">
 				<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
 					{submitting ? t("loading") : t("save")}
 				</Button>
@@ -2088,25 +2099,25 @@ function ProxySettingsSection({ data, setData }: { data: SettingsData; setData: 
 				<div className="divide-y divide-border">
 					{sections.map((s) => (
 						<SettingRow key={s.idKey} title={s.label}>
-							<span className="flex items-center gap-3">
-								<SelectField className="w-[180px]" value={String(data[s.idKey] ?? "")} onChange={(v) => setData((p) => ({ ...p, [s.idKey]: v }))} options={[{ value: "", label: t("none") }, ...proxies.map((x) => ({ value: x.id, label: x.name || `${x.scheme}://${x.host}:${x.port}` }))]} />
+							<span className="flex w-full flex-col gap-3 sm:w-auto sm:flex-row sm:items-center">
+								<SelectField className="w-full sm:w-[180px]" value={String(data[s.idKey] ?? "")} onChange={(v) => setData((p) => ({ ...p, [s.idKey]: v }))} options={[{ value: "", label: t("none") }, ...proxies.map((x) => ({ value: x.id, label: x.name || `${x.scheme}://${x.host}:${x.port}` }))]} />
 								<Switch checked={Boolean(data[s.enabledKey])} onChange={(on) => setData((p) => ({ ...p, [s.enabledKey]: on }))} />
 							</span>
 						</SettingRow>
 					))}
 				</div>
 				{proxies.map((x, i) => (
-					<div key={x.id} className="mt-3 grid grid-cols-2 gap-2 rounded-[9px] border border-border p-3">
+					<div key={x.id} className="mt-3 grid grid-cols-1 gap-2 rounded-[9px] border border-border p-3 sm:grid-cols-2">
 						<Input placeholder={t("proxyName")} value={x.name} onChange={(e) => upd(i, { name: e.target.value })} />
-						<SelectField value={x.scheme} onChange={(v) => upd(i, { scheme: v })} options={["socks5", "socks5h", "http", "https"].map((v) => ({ value: v, label: v.toUpperCase() }))} />
+						<SelectField className="w-full" value={x.scheme} onChange={(v) => upd(i, { scheme: v })} options={["socks5", "socks5h", "http", "https"].map((v) => ({ value: v, label: v.toUpperCase() }))} />
 						<Input dir="ltr" placeholder={t("proxyHost")} value={x.host} onChange={(e) => upd(i, { host: e.target.value })} />
 						<Input dir="ltr" type="number" placeholder={t("proxyPort")} value={x.port || ""} onChange={(e) => upd(i, { port: Number(e.target.value) || 0 })} />
 						<Input dir="ltr" placeholder={t("proxyUsername")} value={x.username} onChange={(e) => upd(i, { username: e.target.value })} />
 						<Input dir="ltr" type="password" placeholder={x.has_password ? "••••••••" : t("proxyPassword")} value={x.password} onChange={(e) => upd(i, { password: e.target.value })} />
-						<Button type="button" variant="ghost-danger" onClick={() => setProxies(proxies.filter((_, j) => j !== i))}>{t("delete")}</Button>
+						<Button type="button" variant="ghost-danger" className="max-md:min-h-9" onClick={() => setProxies(proxies.filter((_, j) => j !== i))}>{t("delete")}</Button>
 					</div>
 				))}
-				<Button type="button" className="mt-3" onClick={() => setProxies([...proxies, { id: `proxy-${Date.now()}`, name: "", scheme: "socks5", host: "", port: 1080, username: "", password: "" }])}>{t("addProxy")}</Button>
+				<Button type="button" className="mt-3 max-md:min-h-9 max-sm:w-full" onClick={() => setProxies([...proxies, { id: `proxy-${Date.now()}`, name: "", scheme: "socks5", host: "", port: 1080, username: "", password: "" }])}>{t("addProxy")}</Button>
 			</FramePanel>
 		</Frame>
 	);
@@ -2162,19 +2173,19 @@ function OpsSettingsSection({ data, setData }: { data: SettingsData; setData: Re
 					))}
 					{OPS_NUMBERS.map(([key, lab]) => (
 						<SettingRow key={key} title={label(lab)}>
-							<Input className="w-[140px] tabular-nums" dir="ltr" type="number" min={0}
+							<Input className="w-full sm:w-[140px] tabular-nums" dir="ltr" type="number" min={0}
 								value={Number(data[key] ?? 0)}
 								onChange={(e) => setData((p) => ({ ...p, [key]: Math.max(0, Number(e.target.value) || 0) }))} />
 						</SettingRow>
 					))}
 					{OPS_TEXTS.map(([key, lab]) => (
 						<SettingRow key={key} title={label(lab)}>
-							<Input className="w-[240px]" dir="ltr" value={String(data[key] ?? "")}
+							<Input className="w-full sm:w-[240px]" dir="ltr" value={String(data[key] ?? "")}
 								onChange={(e) => setData((p) => ({ ...p, [key]: e.target.value }))} />
 						</SettingRow>
 					))}
 					<SettingRow title={t("sentryDsn")}>
-						<Input className="w-[240px]" dir="ltr" type="password" autoComplete="off"
+						<Input className="w-full sm:w-[240px]" dir="ltr" type="password" autoComplete="off"
 							placeholder={data.sentry_configured ? "••••••••" : ""}
 							value={String(data.sentry_dsn ?? "")}
 							onChange={(e) => setData((p) => ({ ...p, sentry_dsn: e.target.value }))} />
@@ -2219,7 +2230,7 @@ function BackupSection() {
 				<FrameDescription>{t("restartRequired")}</FrameDescription>
 			</FrameHeader>
 			<FramePanel>
-				<div className="flex flex-wrap gap-3">
+				<div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap max-sm:[&>button]:w-full [&>button]:max-md:min-h-9">
 					<Button type="button" onClick={() => void download()}>{t("downloadBackup")}</Button>
 					<Button type="button" variant="ghost" onClick={() => fileRef.current?.click()}>{t("restoreBackup")}</Button>
 					<input ref={fileRef} type="file" className="hidden"
@@ -2241,6 +2252,7 @@ export function SettingsPage() {
 		setSfxOn(on);
 		if (on) sfx.play("success");
 	};
+	const [sfxVolume, setSfxVolume] = useState<number>(() => getSoundVolume());
 	const [data, setData] = useState<SettingsData>({});
 	const [state, setState] = useState<"loading" | "error" | "ready">("loading");
 	const [serverError, setServerError] = useState("");
@@ -2341,7 +2353,7 @@ export function SettingsPage() {
 										desc={t("defaultHostDesc")}
 									>
 										<SelectField
-											className="w-[180px]"
+											className="w-full sm:w-[180px]"
 											value={data.default_host ?? "404"}
 											onChange={(v) => setData((p) => ({ ...p, default_host: v }))}
 											options={[
@@ -2361,7 +2373,7 @@ export function SettingsPage() {
 											}
 										>
 											<Input
-												className="w-[270px] tabular-nums"
+												className="w-full sm:w-[270px] tabular-nums"
 												dir="ltr"
 												value={data.default_redirect_url ?? ""}
 												onChange={(e) => setData((p) => ({ ...p, default_redirect_url: e.target.value }))}
@@ -2391,7 +2403,7 @@ export function SettingsPage() {
 										desc={t("languageDesc")}
 									>
 										<SelectField
-											className="w-[180px]"
+											className="w-full sm:w-[180px]"
 											value={lang}
 											onChange={(v) => setLang(v as Lang)}
 											options={LOCALES.map((l) => ({ value: l.code, label: l.nativeName }))}
@@ -2407,7 +2419,7 @@ export function SettingsPage() {
 										desc={t("acmeEmailDesc")}
 									>
 										<Input
-											className="w-[270px]"
+											className="w-full sm:w-[270px]"
 											dir="ltr"
 											type="email"
 											autoComplete="email"
@@ -2426,7 +2438,7 @@ export function SettingsPage() {
 										desc={t("requestLogRetentionDesc")}
 									>
 										<Input
-											className="w-[120px] tabular-nums"
+											className="w-full sm:w-[120px] tabular-nums"
 											dir="ltr"
 											type="number"
 											min={0}
@@ -2446,7 +2458,7 @@ export function SettingsPage() {
 										desc={t("auditLogRetentionDesc")}
 									>
 										<Input
-											className="w-[120px] tabular-nums"
+											className="w-full sm:w-[120px] tabular-nums"
 											dir="ltr"
 											type="number"
 											min={0}
@@ -2506,7 +2518,7 @@ export function SettingsPage() {
 										desc={t("sessionTimeoutDesc")}
 									>
 										<Input
-											className="w-[120px] tabular-nums"
+											className="w-full sm:w-[120px] tabular-nums"
 											dir="ltr"
 											type="number"
 											min={3}
@@ -2531,7 +2543,7 @@ export function SettingsPage() {
 										}
 									>
 										{me && !me.totp_enabled ? (
-											<Button type="button" size="sm" render={<Link to="/profile" />}>
+											<Button type="button" size="sm" className="max-md:min-h-9 max-sm:w-full" render={<Link to="/profile" />}>
 												{t("stepUpEnable2fa")}
 											</Button>
 										) : (
@@ -2543,7 +2555,7 @@ export function SettingsPage() {
 									</SettingRow>
 								</div>
 							</FramePanel>
-							<FrameFooter className="flex justify-end">
+							<FrameFooter className="flex justify-end max-sm:[&>button]:w-full [&>button]:max-md:min-h-9">
 								<Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
 									{submitting ? t("loading") : t("save")}
 								</Button>
@@ -2569,6 +2581,47 @@ export function SettingsPage() {
 								}
 							>
 								<Switch checked={sfxOn} onChange={toggleSfx} />
+							</SettingRow>
+							<SettingRow
+								title={
+									<span className="flex items-center gap-2">
+										<IconVolume size={18} stroke={1.5} className="shrink-0 text-icon" />
+										{t("soundVolume")}
+									</span>
+								}
+							>
+								<div className="flex w-full items-center gap-[9px] sm:w-[270px]">
+									<input
+										type="range"
+										min={0}
+										max={100}
+										step={5}
+										dir="ltr"
+										aria-label={t("soundVolume")}
+										className="min-h-9 min-w-0 flex-1 accent-[var(--primary)]"
+										value={sfxVolume}
+										disabled={!sfxOn}
+										onChange={(e) => {
+											const v = Number(e.target.value);
+											setSfxVolume(v);
+											setSoundVolume(v);
+										}}
+										onPointerUp={() => playSound("confirm")}
+										onKeyUp={() => playSound("confirm")}
+									/>
+									<span className="w-[42px] shrink-0 text-end text-[13px] tabular-nums" dir="ltr">
+										{sfxVolume}%
+									</span>
+									<Button
+										type="button"
+										size="sm"
+										className="max-md:min-h-9"
+										disabled={!sfxOn}
+										onClick={() => playSound("success")}
+									>
+										{t("soundPreview")}
+									</Button>
+								</div>
 							</SettingRow>
 						</FramePanel>
 					</Frame>

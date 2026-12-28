@@ -1,6 +1,9 @@
 import {
 	IconCheck,
+	IconFileText,
 	IconMessagePlus,
+	IconPaperclip,
+	IconPhoto,
 	IconRobot,
 	IconSettings,
 	IconSparkles,
@@ -21,12 +24,14 @@ import {
 import { Link, useNavigate } from "react-router-dom";
 import {
 	api,
+	type AiAttachmentMeta,
 	type AiChatReply,
 	type AiProgressEvent,
 	type AiPendingAction,
 	type AiProvider,
 } from "../api/client";
 import { localeMeta, useLocale } from "../context/LocaleContext";
+import type { Dict } from "../i18n/fa";
 import { useToast } from "../context/ToastContext";
 import { getComposerText, type ComposerValue } from "../lib/composer-document";
 import { useChatScroll } from "../hooks/use-chat-scroll";
@@ -233,6 +238,7 @@ export function AssistantChatMessage({
 	author,
 	createdAt,
 	timestampWithDate = false,
+	attachments,
 }: {
 	role: "user" | "assistant";
 	content: string;
@@ -241,6 +247,8 @@ export function AssistantChatMessage({
 	author?: string;
 	createdAt?: number | string;
 	timestampWithDate?: boolean;
+	/** Attachment metadata kept in history (name/type/size only). */
+	attachments?: AiAttachmentMeta[];
 }) {
 	const { lang } = useLocale();
 	const dir = localeMeta(lang)?.dir ?? "ltr";
@@ -258,9 +266,23 @@ export function AssistantChatMessage({
 				animateEntrance={animateEntrance}
 				footer={footer}
 			>
-				<span dir="auto" className="block text-start break-words">
-					{content}
-				</span>
+				{content && (
+					<span dir="auto" className="block text-start break-words">
+						{content}
+					</span>
+				)}
+				{attachments && attachments.length > 0 && (
+					<div className={content ? "mt-1.5" : undefined}>
+						<AssistantAttachmentChips
+							items={attachments.map((a, i) => ({
+								id: `${a.name}-${i}`,
+								name: a.name,
+								size: a.size,
+								kind: a.kind,
+							}))}
+						/>
+					</div>
+				)}
 			</ChatMessage>
 		);
 	return (
@@ -517,6 +539,309 @@ export function AssistantLoadingOlder() {
 	);
 }
 
+/* ---------- chat attachments (widget + assistant page) ---------- */
+
+/** Bounds mirrored on the server, which re-validates everything:
+    at most 4 files, each at most 5 MB, images png/jpeg/webp/gif,
+    text txt/md/log/json/csv/yaml/yml/conf/ini. */
+export const ASSISTANT_MAX_ATTACHMENTS = 4;
+export const ASSISTANT_MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+export const ASSISTANT_ATTACHMENT_ACCEPT =
+	".png,.jpg,.jpeg,.webp,.gif,.txt,.md,.log,.json,.csv,.yaml,.yml,.conf,.ini," +
+	"image/png,image/jpeg,image/webp,image/gif,text/plain,text/markdown," +
+	"application/json,text/csv,application/yaml";
+
+const ATTACHMENT_IMAGE_MEDIA: Record<string, string> = {
+	png: "image/png",
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	webp: "image/webp",
+	gif: "image/gif",
+};
+const ATTACHMENT_TEXT_MEDIA: Record<string, string> = {
+	txt: "text/plain",
+	log: "text/plain",
+	conf: "text/plain",
+	ini: "text/plain",
+	md: "text/markdown",
+	json: "application/json",
+	csv: "text/csv",
+	yaml: "application/yaml",
+	yml: "application/yaml",
+};
+
+export interface AssistantPendingAttachment {
+	id: string;
+	name: string;
+	media_type: string;
+	size: number;
+	kind: "image" | "text";
+	data_base64: string;
+	/** Object URL thumbnail for images (revoked on remove/send). */
+	previewUrl?: string;
+}
+
+export interface AssistantAttachmentChipItem {
+	id: string;
+	name: string;
+	size: number;
+	kind: string;
+	previewUrl?: string;
+}
+
+export type AssistantAttachmentErrorCode =
+	| "too_many"
+	| "too_large"
+	| "unsupported"
+	| "invalid";
+
+export interface AssistantAttachmentError {
+	code: AssistantAttachmentErrorCode;
+	name: string;
+}
+
+export function formatAssistantAttachmentSize(size: number): string {
+	if (size < 1024) return `${size} B`;
+	if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+	return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function assistantAttachmentErrorText(
+	t: (key: keyof Dict) => string,
+	error: AssistantAttachmentError,
+): string {
+	switch (error.code) {
+		case "too_many":
+			return t("assistantAttachmentTooMany");
+		case "too_large":
+			return t("assistantAttachmentTooLarge").replace("{name}", error.name);
+		case "unsupported":
+			return t("assistantAttachmentUnsupported").replace("{name}", error.name);
+		default:
+			return t("assistantAttachmentInvalid").replace("{name}", error.name);
+	}
+}
+
+/** Localize a server attachment refusal (`attachment_*` codes);
+    any other server message passes through unchanged. */
+export function assistantServerErrorText(
+	t: (key: keyof Dict) => string,
+	message: string,
+): string {
+	const name = message.match(/"([^"]+)"/)?.[1] ?? "";
+	if (message.startsWith("attachment_too_many"))
+		return assistantAttachmentErrorText(t, { code: "too_many", name });
+	if (message.startsWith("attachment_too_large"))
+		return assistantAttachmentErrorText(t, { code: "too_large", name });
+	if (message.startsWith("attachment_unsupported_type"))
+		return assistantAttachmentErrorText(t, { code: "unsupported", name });
+	if (message.startsWith("attachment_invalid"))
+		return assistantAttachmentErrorText(t, { code: "invalid", name });
+	return message;
+}
+
+/** Localized label for the dual-model routing stages streamed as
+    SSE progress (vision extraction, analysis, direct image, and
+    the transparent vision-failure fallback). */
+export function assistantStageLabel(
+	t: (key: keyof Dict) => string,
+	event: AiProgressEvent,
+): string | null {
+	const model = event.model ?? "";
+	switch (event.stage) {
+		case "vision":
+			return t("assistantStageVision").replace("{model}", model);
+		case "analysis":
+			return t("assistantStageAnalysis").replace("{model}", model);
+		case "direct_image":
+			return t("assistantStageDirectImage").replace("{model}", model);
+		case "vision_fallback":
+			return t("assistantStageVisionFallback").replace("{model}", model);
+		case "thinking":
+			return t("assistantStageThinking");
+		default:
+			return null;
+	}
+}
+
+let attachmentSeq = 0;
+
+/** Read and validate picked files client-side (the server checks
+    again). Rejected files come back as localized-error codes with
+    guidance; accepted ones carry base64 for the chat request. */
+export async function readAssistantAttachments(
+	files: FileList | File[],
+	currentCount: number,
+): Promise<{
+	added: AssistantPendingAttachment[];
+	errors: AssistantAttachmentError[];
+}> {
+	const added: AssistantPendingAttachment[] = [];
+	const errors: AssistantAttachmentError[] = [];
+	for (const file of Array.from(files)) {
+		if (currentCount + added.length >= ASSISTANT_MAX_ATTACHMENTS) {
+			errors.push({ code: "too_many", name: file.name });
+			break;
+		}
+		const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+		const imageMedia = ATTACHMENT_IMAGE_MEDIA[ext];
+		const textMedia = ATTACHMENT_TEXT_MEDIA[ext];
+		if (!imageMedia && !textMedia) {
+			errors.push({ code: "unsupported", name: file.name });
+			continue;
+		}
+		if (file.size === 0 || file.size > ASSISTANT_MAX_ATTACHMENT_BYTES) {
+			errors.push({
+				code: file.size === 0 ? "invalid" : "too_large",
+				name: file.name,
+			});
+			continue;
+		}
+		// A contradicting browser-reported type is refused here too;
+		// ""/octet-stream are common for allowed text extensions and
+		// the server's magic-byte/UTF-8 checks decide those.
+		const claimed = file.type.toLowerCase();
+		const canonical = imageMedia ?? textMedia;
+		const claimOk =
+			!claimed ||
+			claimed === canonical ||
+			claimed === "application/octet-stream" ||
+			(!imageMedia && claimed === "text/plain") ||
+			(ext === "csv" && claimed === "application/vnd.ms-excel") ||
+			((ext === "yaml" || ext === "yml") &&
+				["application/x-yaml", "text/yaml", "text/x-yaml"].includes(claimed));
+		if (!claimOk) {
+			errors.push({ code: "unsupported", name: file.name });
+			continue;
+		}
+		try {
+			const buffer = await file.arrayBuffer();
+			const bytes = new Uint8Array(buffer);
+			let binary = "";
+			const chunk = 0x8000;
+			for (let i = 0; i < bytes.length; i += chunk)
+				binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+			added.push({
+				id: `att${++attachmentSeq}`,
+				name: file.name,
+				media_type: canonical,
+				size: file.size,
+				kind: imageMedia ? "image" : "text",
+				data_base64: btoa(binary),
+				previewUrl: imageMedia ? URL.createObjectURL(file) : undefined,
+			});
+		} catch {
+			errors.push({ code: "invalid", name: file.name });
+		}
+	}
+	return { added, errors };
+}
+
+export function releaseAssistantAttachments(
+	attachments: AssistantPendingAttachment[],
+) {
+	for (const attachment of attachments)
+		if (attachment.previewUrl) URL.revokeObjectURL(attachment.previewUrl);
+}
+
+/** Attachment preview chips: thumbnail for images, name + size for
+    every file, and a remove button while composing. */
+export function AssistantAttachmentChips({
+	items,
+	onRemove,
+}: {
+	items: AssistantAttachmentChipItem[];
+	onRemove?: (id: string) => void;
+}) {
+	const { t } = useLocale();
+	if (items.length === 0) return null;
+	return (
+		<ul className="flex flex-wrap gap-1.5" aria-label={t("assistantAttach")}>
+			{items.map((item) => (
+				<li
+					key={item.id}
+					className="flex max-w-full items-center gap-1.5 rounded-[9px] border bg-card py-1 ps-1 pe-1.5 text-[12px] shadow-sm"
+				>
+					{item.previewUrl ? (
+						<img
+							src={item.previewUrl}
+							alt=""
+							className="size-7 shrink-0 rounded-md object-cover"
+						/>
+					) : (
+						<span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-icon-tile text-icon">
+							{item.kind === "image" ? (
+								<IconPhoto size={15} stroke={1.5} />
+							) : (
+								<IconFileText size={15} stroke={1.5} />
+							)}
+						</span>
+					)}
+					<span dir="ltr" className="min-w-0 truncate font-medium">
+						{item.name}
+					</span>
+					<span className="shrink-0 text-muted-foreground tabular-nums">
+						{formatAssistantAttachmentSize(item.size)}
+					</span>
+					{onRemove && (
+						<button
+							type="button"
+							aria-label={`${t("assistantRemoveAttachment")}: ${item.name}`}
+							title={t("assistantRemoveAttachment")}
+							className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-primary"
+							onClick={() => onRemove(item.id)}
+						>
+							<IconX size={13} stroke={1.5} />
+						</button>
+					)}
+				</li>
+			))}
+		</ul>
+	);
+}
+
+/** Coss attach button + hidden file picker (mobile and desktop:
+    the native picker offers camera/gallery/files where available). */
+export function AssistantAttachButton({
+	disabled,
+	onFiles,
+}: {
+	disabled?: boolean;
+	onFiles: (files: FileList) => void;
+}) {
+	const { t } = useLocale();
+	const inputRef = useRef<HTMLInputElement>(null);
+	return (
+		<>
+			<input
+				ref={inputRef}
+				type="file"
+				multiple
+				accept={ASSISTANT_ATTACHMENT_ACCEPT}
+				className="hidden"
+				aria-hidden="true"
+				tabIndex={-1}
+				onChange={(e) => {
+					if (e.target.files?.length) onFiles(e.target.files);
+					e.target.value = "";
+				}}
+			/>
+			<CossButton
+				type="button"
+				variant="ghost"
+				size="icon"
+				disabled={disabled}
+				aria-label={t("assistantAttach")}
+				title={`${t("assistantAttach")} — ${t("assistantAttachmentHint")}`}
+				className="rounded-full before:rounded-full"
+				onClick={() => inputRef.current?.click()}
+			>
+				<IconPaperclip aria-hidden="true" className="size-4" />
+			</CossButton>
+		</>
+	);
+}
+
 /** Nested Lenis instance for a chat scroll container, matching the
     panel's window smooth-scroll feel (lerp 0.1). The container is
     marked data-lenis-prevent so the window instance never double-
@@ -604,6 +929,7 @@ interface ChatMessage {
 	id?: number;
 	role: "user" | "assistant";
 	content: string;
+	attachments?: AiAttachmentMeta[];
 	createdAt?: number | string;
 	/** Shared timeline sequence with pending confirmation cards. */
 	seq: number;
@@ -632,6 +958,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	const [messages, setMessages] = useState<ChatMessage[]>([]);
 	const [pending, setPending] = useState<PendingState[]>([]);
 	const [composerValue, setComposerValue] = useState<ComposerValue>([]);
+	const [attachments, setAttachments] = useState<AssistantPendingAttachment[]>([]);
 	const [announced, setAnnounced] = useState(() => localStorage.getItem(ANNOUNCED_KEY) === "1");
 	const [hasOpened, setHasOpened] = useState(() => localStorage.getItem(OPENED_KEY) === "1");
 	const reduceMotion = useReducedMotion();
@@ -706,6 +1033,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 					id: m.id,
 					role: m.role as "user" | "assistant",
 					content: m.content,
+					attachments: m.attachments,
 					createdAt: m.created_at,
 					seq: i * 2,
 				})),
@@ -771,6 +1099,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 				id: m.id,
 				role: m.role as "user" | "assistant",
 				content: m.content,
+				attachments: m.attachments,
 				createdAt: m.created_at,
 				seq: base + i * 2,
 			}));
@@ -911,6 +1240,8 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 	};
 
 	const newChat = () => {
+		releaseAssistantAttachments(attachments);
+		setAttachments([]);
 		seqRef.current = 0;
 		setConversationId(null);
 		setLoadedConversation(null);
@@ -920,6 +1251,23 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 		setOldestId(null);
 		localStorage.removeItem(CONVERSATION_KEY);
 		inputRef.current?.focus();
+	};
+
+	const addAttachments = async (files: FileList) => {
+		const { added, errors } = await readAssistantAttachments(
+			files,
+			attachments.length,
+		);
+		if (added.length) setAttachments((prev) => [...prev, ...added]);
+		for (const error of errors)
+			toast.push("error", assistantAttachmentErrorText(t, error));
+	};
+
+	const removeAttachment = (id: string) => {
+		setAttachments((prev) => {
+			releaseAssistantAttachments(prev.filter((a) => a.id === id));
+			return prev.filter((a) => a.id !== id);
+		});
 	};
 
 	const applyReply = (reply: AiChatReply) => {
@@ -974,16 +1322,24 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 
 	const send = async () => {
 		const message = getComposerText(composerValue).trim();
-		if (!message || sending) return;
+		if ((!message && attachments.length === 0) || sending) return;
 		const draft = composerValue;
+		const draftAttachments = attachments;
 		const optimisticKey = nextKey();
 		setComposerValue([]);
+		setAttachments([]);
 		setMessages((prev) => [
 			...prev,
 			{
 				key: optimisticKey,
 				role: "user",
 				content: message,
+				attachments: draftAttachments.map((a) => ({
+					name: a.name,
+					media_type: a.media_type,
+					size: a.size,
+					kind: a.kind,
+				})),
 				createdAt: Math.floor(Date.now() / 1000),
 				seq: seqRef.current++,
 			},
@@ -1005,8 +1361,17 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 				let percent = prev?.percent ?? 2;
 				let label = prev?.label ?? t("assistantStageThinking");
 				if (event.type === "stage") {
-					percent = Math.max(percent, base + 5);
-					label = t("assistantStageThinking");
+					percent = Math.max(
+						percent,
+						event.stage === "vision"
+							? 8
+							: event.stage === "analysis" ||
+								  event.stage === "direct_image" ||
+								  event.stage === "vision_fallback"
+								? 15
+								: base + 5,
+					);
+					label = assistantStageLabel(t, event) ?? t("assistantStageThinking");
 				} else if (event.type === "provider_reply") {
 					percent = Math.max(percent, base + 45 / maxRounds + 5);
 					label = event.tool_calls?.length
@@ -1030,14 +1395,24 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 					conversation_id: conversationId ?? undefined,
 					provider_id: providerId ?? undefined,
 					message,
+					attachments: draftAttachments.length
+						? draftAttachments.map((a) => ({
+								name: a.name,
+								media_type: a.media_type,
+								size: a.size,
+								data_base64: a.data_base64,
+							}))
+						: undefined,
 				},
 				onProgress,
 				controller.signal,
 			);
 			setProgress((prev) => (prev ? { ...prev, percent: 100 } : prev));
+			releaseAssistantAttachments(draftAttachments);
 			applyReply(reply);
 		} catch (e) {
 			if (controller.signal.aborted) {
+				releaseAssistantAttachments(draftAttachments);
 				/* Stopped by the user: the message stays in the chat and a
 				   stopped note continues the timeline. */
 				setMessages((prev) => [
@@ -1055,7 +1430,13 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 				   back (unless the user already typed something new). */
 				setMessages((prev) => prev.filter((m) => m.key !== optimisticKey));
 				setComposerValue((prev) => (getComposerText(prev).trim() ? prev : draft));
-				toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
+				setAttachments((prev) => (prev.length ? prev : draftAttachments));
+				toast.push(
+					"error",
+					e instanceof Error && e.message
+						? assistantServerErrorText(t, e.message)
+						: t("assistantError"),
+				);
 			}
 		} finally {
 			if (abortRef.current === controller) abortRef.current = null;
@@ -1278,6 +1659,7 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 											key={item.message.key}
 											role={item.message.role}
 											content={item.message.content}
+											attachments={item.message.attachments}
 											author={t("assistant")}
 											grouped={
 												i > 0 &&
@@ -1301,13 +1683,24 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 						</div>
 					</ChatConversation>
 					<div dir={dir} className="shrink-0 px-3 pb-3">
+						{attachments.length > 0 && (
+							<div className="pb-2">
+								<AssistantAttachmentChips
+									items={attachments}
+									onRemove={removeAttachment}
+								/>
+							</div>
+						)}
 						<Composer
 							layout="adaptive"
 							submitOnEnter="always"
 							value={composerValue}
 							onValueChange={setComposerValue}
 							onSubmit={() => void send()}
-							submitDisabled={sending || !getComposerText(composerValue).trim()}
+							submitDisabled={
+								sending ||
+								(!getComposerText(composerValue).trim() && attachments.length === 0)
+							}
 							className="[--composer-max-rows:5]"
 						>
 							<ComposerInput
@@ -1318,6 +1711,12 @@ export function AssistantWidget({ isAdmin }: { isAdmin: boolean }) {
 								placeholder={t("assistantPlaceholder")}
 							/>
 							<ComposerActions>
+								<ComposerActionGroup align="start">
+									<AssistantAttachButton
+										disabled={sending}
+										onFiles={(files) => void addAttachments(files)}
+									/>
+								</ComposerActionGroup>
 								<ComposerActionGroup align="end">
 									{sending ? (
 										<CossButton

@@ -74,7 +74,7 @@ const controlBoxClass = "size-9 shrink-0 self-center rounded-[9px] p-0 sm:size-9
  * uses the family icon token (--icon orange, the text-icon class),
  * like the other header icons.
  */
-export function ThemeSwitch() {
+export function ThemeSwitch({ className }: { className?: string } = {}) {
 	const [theme, setTheme] = useState<Theme>(() =>
 		typeof document !== "undefined" && document.documentElement.dataset.theme === "dark" ? "dark" : "light",
 	);
@@ -95,7 +95,7 @@ export function ThemeSwitch() {
 			aria-label={dark ? "Light" : "Dark"}
 			title={dark ? "Light" : "Dark"}
 			onClick={toggle}
-			className={cn(buttonVariants({ variant: "outline" }), controlBoxClass, "text-icon")}
+			className={cn(buttonVariants({ variant: "outline" }), controlBoxClass, "text-icon", className)}
 		>
 			{dark ? (
 				<IconSun size={20} stroke={1.5} className="size-5 opacity-100" />
@@ -112,7 +112,7 @@ export function ThemeSwitch() {
  * path (fill, currentColor, 20px); its color follows the theme
  * buttons — muted at rest, foreground on hover.
  */
-export function GitHubButton() {
+export function GitHubButton({ className }: { className?: string } = {}) {
 	return (
 		<a
 			href="https://github.com/hello963world/pingora-proxy-manager"
@@ -124,6 +124,7 @@ export function GitHubButton() {
 				buttonVariants({ variant: "outline" }),
 				controlBoxClass,
 				"text-muted-foreground hover:text-foreground",
+				className,
 			)}
 		>
 			<svg
@@ -169,7 +170,7 @@ export function CountryFlag({ iso2, size = 16 }: { iso2: string; size?: 16 | 18 
  * compact flag picker: each item is only a flag, and the current
  * locale's item is marked by the icon-tile tint background.
  */
-export function LangSwitch() {
+export function LangSwitch({ className }: { className?: string } = {}) {
 	const { lang, setLang } = useLocale();
 	const current = localeMeta(lang);
 	return (
@@ -178,7 +179,7 @@ export function LangSwitch() {
 				render={
 					<button
 						type="button"
-						className={cn(buttonVariants({ variant: "outline" }), controlBoxClass)}
+						className={cn(buttonVariants({ variant: "outline" }), controlBoxClass, className)}
 						aria-label={current?.nativeName}
 						title={current?.nativeName}
 					/>

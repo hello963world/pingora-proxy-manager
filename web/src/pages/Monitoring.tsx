@@ -88,14 +88,14 @@ function StatTile({
 	icon: ReactNode;
 }) {
 	return (
-		<Card>
-			<CardPanel className="flex items-start justify-between gap-3 p-[18px]">
+		<Card className="h-full min-w-0">
+			<CardPanel className="flex h-full items-start justify-between gap-3 p-[18px]">
 				<div className="flex min-w-0 flex-col gap-[3px]">
-					<div className="ppm-stat-label">{label}</div>
+					<div className="ppm-stat-label break-words">{label}</div>
 					<div className="ppm-stat-value tabular-nums">{value}</div>
-					<div className="ppm-stat-sub">{sub}</div>
+					<div className="ppm-stat-sub break-words">{sub}</div>
 				</div>
-				<div className="ppm-state-icon shrink-0">{icon}</div>
+				<div className="ppm-state-icon shrink-0 max-sm:hidden">{icon}</div>
 			</CardPanel>
 		</Card>
 	);
@@ -766,7 +766,7 @@ export function MonitoringPage() {
 				title={t("monitoring")}
 				icon={<IconGauge size={20} />}
 				actions={
-					<div className="flex items-center gap-2">
+					<div className="flex flex-wrap items-center gap-2 max-md:w-full max-md:flex-col max-md:items-stretch">
 						{live && (
 							<span className="text-xs text-muted-foreground tabular-nums" dir="ltr">
 								{clockFmt.format(new Date(now * 1000))}
@@ -775,6 +775,7 @@ export function MonitoringPage() {
 						<Button
 							variant={live ? "primary" : "default"}
 							size="sm"
+							className="max-md:min-h-9 max-md:w-full"
 							aria-pressed={live}
 							aria-label={t("live")}
 							disabled={!liveAllowed}
@@ -791,6 +792,7 @@ export function MonitoringPage() {
 							</span>
 							{t("live")}
 						</Button>
+						<div className="min-w-0 flex-1 sm:flex-none max-md:w-full max-md:[&_[data-slot=segmented-control]]:w-full max-md:[&_[data-slot=segmented-control-item]]:min-h-9 max-md:[&_[data-slot=segmented-control-item]]:min-w-0 max-md:[&_[data-slot=segmented-control-item]]:shrink max-md:[&_[data-slot=segmented-control-item]]:flex-1 max-md:[&_[data-slot=segmented-control-item]]:px-1 max-md:[&_[data-slot=segmented-control-item]]:text-center max-md:[&_[data-slot=segmented-control-item]]:leading-[1.3] max-md:[&_[data-slot=segmented-control-item]]:whitespace-nowrap">
 						<Segmented
 							value={range}
 							onChange={setRange}
@@ -802,6 +804,7 @@ export function MonitoringPage() {
 								{ value: "10080", label: t("range1wShort") },
 							]}
 						/>
+						</div>
 					</div>
 				}
 			/>
@@ -978,19 +981,19 @@ export function MonitoringPage() {
 								<TableBody>
 									{cacheStats.hosts.map((host) => (
 										<TableRow key={host.host_id}>
-											<TableCell>
-												<span dir="ltr" className="block max-w-[360px] truncate font-medium">
+											<TableCell data-label={t("cacheHost")} className="min-w-0">
+												<span dir="ltr" title={host.domains.join(", ") || `#${host.host_id}`} className="block max-w-full truncate font-medium md:max-w-[360px]">
 													{host.domains.join(", ") || `#${host.host_id}`}
 												</span>
 											</TableCell>
-											<TableCell className="tabular-nums">{nf.format(host.entries)}</TableCell>
-											<TableCell className="tabular-nums">{nf.format(host.hits)}</TableCell>
-											<TableCell className="tabular-nums">{nf.format(host.misses)}</TableCell>
-											<TableCell className="tabular-nums">
+											<TableCell data-label={t("cacheEntries")} className="tabular-nums">{nf.format(host.entries)}</TableCell>
+											<TableCell data-label={t("cacheHits")} className="tabular-nums">{nf.format(host.hits)}</TableCell>
+											<TableCell data-label={t("cacheMisses")} className="tabular-nums">{nf.format(host.misses)}</TableCell>
+											<TableCell data-label={t("cacheHitRatio")} className="tabular-nums">
 												{decimal.format(Math.min(Math.max(host.hit_ratio, 0), 1) * 100)}%
 											</TableCell>
-											<TableCell className="tabular-nums">{nf.format(host.range_hits)}</TableCell>
-											<TableCell className="tabular-nums">
+											<TableCell data-label={t("cacheRangeHits")} className="tabular-nums">{nf.format(host.range_hits)}</TableCell>
+											<TableCell data-label={t("cachePredictor")} className="tabular-nums">
 												{nf.format(host.predictor_bypasses)}
 											</TableCell>
 										</TableRow>
@@ -1012,7 +1015,7 @@ export function MonitoringPage() {
 						{metrics === null ? (
 							<Skeleton className="h-[72px] w-full rounded-[9px]" />
 						) : (
-							<div className="flex flex-wrap items-center gap-x-8 gap-y-3">
+							<div className="grid grid-cols-2 items-stretch gap-x-[18px] gap-y-3 sm:flex sm:flex-wrap sm:items-center sm:gap-x-8">
 								{[
 									[t("metricsRequests"), nf.format(metrics.requests_total)],
 									[
@@ -1024,15 +1027,15 @@ export function MonitoringPage() {
 									[t("metricsUptime"), formatUptime(metrics.uptime_seconds, intl)],
 								].map(([label, value]) => (
 									<div key={label} className="flex min-w-0 flex-col gap-[3px]">
-										<div className="ppm-stat-label">{label}</div>
+										<div className="ppm-stat-label break-words">{label}</div>
 										<div className="ppm-stat-value tabular-nums">{value}</div>
 									</div>
 								))}
-								<div className="ms-auto flex items-center gap-3">
-									<span dir="ltr" className="font-mono text-[12px] text-muted-foreground">
+								<div className="col-span-2 flex flex-wrap items-center gap-3 sm:ms-auto">
+									<span dir="ltr" className="min-w-0 break-all font-mono text-[12px] text-muted-foreground">
 										GET {metrics.scrape_path}
 									</span>
-									<Button size="sm" disabled={metricsBusy} onClick={() => void viewScrape()}>
+									<Button size="sm" className="max-md:min-h-9 max-md:w-full" disabled={metricsBusy} onClick={() => void viewScrape()}>
 										{t("metricsViewScrape")}
 									</Button>
 								</div>

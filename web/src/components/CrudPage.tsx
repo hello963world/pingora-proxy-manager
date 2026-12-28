@@ -252,8 +252,8 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 			/>
 			<div className="ppm-page-body">
 				{searchText && (
-					<div className="mb-[18px] flex flex-wrap items-center gap-3">
-						<div className="relative w-full max-w-[300px]">
+					<div className="mb-[18px] flex flex-wrap items-center gap-3 max-[720px]:mb-0 max-[720px]:flex-col max-[720px]:items-stretch max-[720px]:gap-[9px]">
+						<div className="relative w-full max-w-[300px] max-[720px]:max-w-none">
 							<IconSearch
 								size={16}
 								className="pointer-events-none absolute start-3 top-1/2 z-10 -translate-y-1/2 text-icon"
@@ -267,30 +267,36 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 								onChange={(e) => setQuery(e.target.value)}
 							/>
 						</div>
-						<span className="ms-auto text-[13px] text-muted-foreground tabular-nums">
+						{/* Mobile: the count sits on its own line under the
+						    full-width search, aligned to the start edge —
+						    never orphaned at the far end. */}
+						<span className="ms-auto text-[13px] leading-[18px] text-muted-foreground tabular-nums max-[720px]:ms-0">
 							{state === "loading" ? <Skeleton className="h-4 w-9" /> : filtered.length}
 						</span>
 					</div>
 				)}
-				<Frame className="w-full">
+				<Frame className="ppm-crud-frame w-full">
 					{state === "loading" ? (
-						<Table variant="card">
+						/* Same ppm-crud-table + data-label anatomy as the data
+						   table, so the loading skeleton becomes the same
+						   mobile cards (app.css) instead of a wide table. */
+						<Table variant="card" className="ppm-crud-table">
 							<TableHeader>{headerRow}</TableHeader>
 							<TableBody>
 								{Array.from({ length: 6 }, (_, r) => (
 									<TableRow key={r}>
 										{columns.map((c, i) => (
-											<TableCell key={c.label}>
+											<TableCell key={c.label} data-label={t(c.label)}>
 												<Skeleton
 													className={`h-4 ${["w-3/4", "w-1/2", "w-2/3", "w-1/3"][i % 4]}`}
 												/>
 											</TableCell>
 										))}
-										<TableCell>
-											<span className="flex items-center gap-1.5">
-												<Skeleton className="size-6 rounded-md" />
-												<Skeleton className="size-6 rounded-md" />
-												<Skeleton className="size-6 rounded-md" />
+										<TableCell data-label={t("actions")} className="ppm-crud-actions-cell">
+											<span className="ppm-row-actions flex items-center gap-1">
+												<Skeleton className="size-6 rounded-md max-[720px]:h-10 max-[720px]:flex-1" />
+												<Skeleton className="size-6 rounded-md max-[720px]:h-10 max-[720px]:flex-1" />
+												<Skeleton className="size-6 rounded-md max-[720px]:h-10 max-[720px]:flex-1" />
 											</span>
 										</TableCell>
 									</TableRow>
@@ -310,7 +316,11 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 						</FramePanel>
 					) : (
 						<>
-							<Table variant="card">
+							{/* data-label carries the column label into the
+							    ≤720px card layout (app.css): first cell is the
+							    card title, every other cell shows its label,
+							    actions close the card. Desktop table unchanged. */}
+							<Table variant="card" className="ppm-crud-table">
 								<TableHeader>{headerRow}</TableHeader>
 								<TableBody>
 									{paged.map((row) => (
@@ -318,6 +328,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 											{columns.map((c, i) => (
 												<TableCell
 													key={c.label}
+													data-label={t(c.label)}
 													className={
 														i === 0
 															? "font-medium leading-normal whitespace-normal"
@@ -327,7 +338,7 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 													{c.render(row)}
 												</TableCell>
 											))}
-											<TableCell>
+											<TableCell data-label={t("actions")} className="ppm-crud-actions-cell">
 												<div className="ppm-row-actions flex items-center gap-1">
 													{isAdmin && extraActions?.(row, load)}
 													{isAdmin && canToggle && (canToggleRow?.(row) ?? true) && (
@@ -377,11 +388,13 @@ export function CrudPage<T extends { id: number; enabled?: boolean }>({
 									))}
 								</TableBody>
 							</Table>
-							<FrameFooter className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
-								<span className="text-[13px] text-muted-foreground tabular-nums">{filtered.length}</span>
+							<FrameFooter className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 max-[720px]:flex-col max-[720px]:items-center max-[720px]:gap-[9px] max-[720px]:px-0 max-[720px]:py-[12px]">
+								<span className="text-[13px] leading-[18px] text-muted-foreground tabular-nums">
+									{filtered.length}
+								</span>
 								{totalPages > 1 && (
-									<Pagination className="mx-0 w-auto justify-end">
-										<PaginationContent>
+									<Pagination className="mx-0 w-auto justify-end max-[720px]:w-full max-[720px]:justify-center">
+										<PaginationContent className="max-[720px]:flex-wrap max-[720px]:justify-center max-[720px]:gap-[6px]">
 											<PaginationItem>
 												<PaginationLink
 													href="#"

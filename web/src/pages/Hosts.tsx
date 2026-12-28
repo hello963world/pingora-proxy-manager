@@ -76,7 +76,7 @@ const HOSTNAME_SHAPE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{
  *  (IPs, identifiers) stay plain text. */
 function DomainLinks({ domains }: { domains: string[] }) {
 	return (
-		<span dir="ltr">
+		<span dir="ltr" className="break-all">
 			{domains.map((d, i) => {
 				const host = d.startsWith("*.") ? d.slice(2) : d;
 				const linkable = HOSTNAME_SHAPE.test(host.toLowerCase());
@@ -89,7 +89,7 @@ function DomainLinks({ domains }: { domains: string[] }) {
 								target="_blank"
 								rel="noopener noreferrer"
 								onClick={(e) => e.stopPropagation()}
-								className="group inline-flex items-center gap-1 text-primary hover:underline"
+								className="group inline-flex max-w-full items-center gap-1 break-all text-primary hover:underline"
 							>
 								{d}
 								<IconExternalLink size={12} stroke={1.5} className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
@@ -126,7 +126,7 @@ const COUNTRY_CODES =
 
 function RowLabel({ icon, children }: { icon: ReactNode; children: ReactNode }) {
 	return (
-		<span className="mb-1.5 flex items-center gap-1.5 whitespace-nowrap text-[12.5px] font-medium">
+		<span className="mb-1.5 flex items-start gap-1.5 break-words text-[12.5px] font-medium leading-[1.4]">
 			<span className="shrink-0 text-icon">{icon}</span>
 			{children}
 		</span>
@@ -176,16 +176,16 @@ function CountryPicker({
 					{selected.map((code) => (
 						<span
 							key={code}
-							className="inline-flex items-center gap-1 rounded-full bg-icon-tile px-2 py-0.5 text-[12px] font-medium"
+							className="inline-flex min-h-9 items-center gap-1 rounded-full bg-icon-tile px-2 py-0.5 text-[12px] font-medium"
 						>
 							<span dir="ltr" className="font-mono text-[11px]">
 								{code}
 							</span>
-							{nameOf(code)}
+							<span className="break-words">{nameOf(code)}</span>
 							<button
 								type="button"
 								aria-label={`${t("delete")} ${code}`}
-								className="shrink-0 text-icon hover:opacity-70"
+								className="-my-1 flex size-9 shrink-0 items-center justify-center text-icon hover:opacity-70"
 								onClick={() => toggle(code)}
 							>
 								<IconX size={13} stroke={2} />
@@ -224,7 +224,7 @@ function CountryPicker({
 									key={code}
 									type="button"
 									aria-pressed={active}
-									className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-start text-[13px] hover:bg-muted ${active ? "bg-icon-tile/60 font-medium" : ""}`}
+									className={`flex min-h-9 w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-start text-[13px] hover:bg-muted ${active ? "bg-icon-tile/60 font-medium" : ""}`}
 									onMouseDown={(e) => e.preventDefault()}
 									onClick={() => toggle(code)}
 								>
@@ -234,7 +234,7 @@ function CountryPicker({
 									<span dir="ltr" className="w-7 shrink-0 font-mono text-[11.5px] text-muted-foreground">
 										{code}
 									</span>
-									<span className="min-w-0 truncate">{name}</span>
+									<span className="min-w-0 break-words" title={name}>{name}</span>
 								</button>
 							);
 						})
@@ -314,7 +314,7 @@ function LbGeoSection({
 	const num = (v: string) => (v === "" ? 0 : Number(v));
 
 	return (
-		<div className="grid items-start gap-[18px] lg:grid-cols-2">
+		<div className="grid items-start gap-3 md:gap-[18px] lg:grid-cols-2">
 			{/* ---------- Load balancing ---------- */}
 			<Frame className="w-full">
 				<FrameHeader>
@@ -330,26 +330,26 @@ function LbGeoSection({
 							<p className="text-[13px] leading-relaxed text-muted-foreground">{t("lbEmpty")}</p>
 						)}
 						{upstreams.length > 0 && (
-							<div className="flex items-end gap-1.5" aria-hidden="true">
-								<span className="min-w-0 flex-1">
+							<div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto_auto] items-end gap-1.5 sm:flex" aria-hidden="true">
+								<span className="col-span-4 min-w-0 flex-1 sm:col-span-1">
 									<RowLabel icon={<IconServer size={16} stroke={1.5} />}>{t("hostShort")}</RowLabel>
 								</span>
-								<span className="w-[60px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none">
+								<span className="w-full min-w-0 sm:w-[60px] sm:shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none">
 									<RowLabel icon={<IconRoute size={16} stroke={1.5} />}>{t("portShort")}</RowLabel>
 								</span>
-								<span className="w-[50px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none">
+								<span className="w-full min-w-0 sm:w-[50px] sm:shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none">
 									<RowLabel icon={<IconWeight size={16} stroke={1.5} />}>{t("upstreamWeight")}</RowLabel>
 								</span>
-								<span className="w-[42px] shrink-0">
+								<span className="min-w-0 sm:w-[42px] sm:shrink-0">
 									<RowLabel icon={<IconArrowsExchange size={16} stroke={1.5} />}>{t("lbDrain")}</RowLabel>
 								</span>
 								<span className="w-9 shrink-0" />
 							</div>
 						)}
 						{upstreams.map((u, i) => (
-							<div key={i} className="flex items-center gap-1.5">
+							<div key={i} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto_auto] items-center gap-1.5 sm:flex">
 								<Input
-									className="min-w-0 flex-1"
+									className="col-span-4 w-full min-w-0 flex-1 sm:col-span-1 sm:w-auto"
 									dir="ltr"
 									placeholder={t("forwardHost")}
 									aria-label={`${t("forwardHost")} ${i + 1}`}
@@ -357,7 +357,7 @@ function LbGeoSection({
 									onChange={(e) => patchUpstream(i, { host: e.target.value })}
 								/>
 								<Input
-									className="w-[60px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+									className="w-full min-w-0 sm:w-[60px] sm:shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
 									dir="ltr"
 									type="number"
 									min={1}
@@ -368,7 +368,7 @@ function LbGeoSection({
 									onChange={(e) => patchUpstream(i, { port: num(e.target.value) })}
 								/>
 								<Input
-									className="w-[50px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+									className="w-full min-w-0 sm:w-[50px] sm:shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
 									dir="ltr"
 									type="number"
 									min={1}
@@ -377,13 +377,13 @@ function LbGeoSection({
 									value={u.weight || ""}
 									onChange={(e) => patchUpstream(i, { weight: num(e.target.value) })}
 								/>
-									<span className="shrink-0" title={t("lbDrainDesc")}>
+									<span className="shrink-0 max-md:min-h-9 max-md:min-w-9" title={t("lbDrainDesc")}>
 										<Switch checked={Boolean(u.drain)} onChange={(c) => patchUpstream(i, { drain: c })} />
 									</span>
 									<Button
 									variant="ghost-danger"
 									iconOnly
-									className="shrink-0"
+									className="shrink-0 max-md:min-h-9 max-md:min-w-9"
 									aria-label={t("delete")}
 									onClick={() => setUpstreams(upstreams.filter((_, j) => j !== i))}
 								>
@@ -392,7 +392,7 @@ function LbGeoSection({
 							</div>
 						))}
 						<Button
-							className="w-full border-dashed"
+							className="w-full border-dashed max-md:min-h-9"
 							onClick={() => setUpstreams([...upstreams, { host: "", port: 80, weight: 1 }])}
 						>
 							<IconPlus size={15} /> {t("addUpstream")}
@@ -408,7 +408,8 @@ function LbGeoSection({
 								<div>
 									<RowLabel icon={<IconArrowsShuffle size={16} stroke={1.5} />}>{t("lbAlgorithm")}</RowLabel>
 									<SelectField
-										value={algorithm}
+										className="w-full"
+									value={algorithm}
 										ariaLabel={t("lbAlgorithm")}
 										onChange={(v) => set("lb_algorithm", v)}
 										options={[
@@ -601,7 +602,7 @@ function LbGeoSection({
 											</span>
 										)}
 										{geoStatus.attribution && (
-											<span className="block text-[11.5px] text-muted-foreground">{geoStatus.attribution}</span>
+											<span className="block break-all text-[11.5px] text-muted-foreground">{geoStatus.attribution}</span>
 										)}
 									</>
 								) : (
@@ -609,7 +610,7 @@ function LbGeoSection({
 								)}
 								</span>
 							</span>
-							<Button size="sm" disabled={geoBusy} onClick={() => void updateGeoDb()}>
+							<Button size="sm" className="max-md:min-h-9" disabled={geoBusy} onClick={() => void updateGeoDb()}>
 								<IconRefresh size={15} className={geoBusy ? "animate-spin" : undefined} />
 								{t("geoDbUpdate")}
 							</Button>
@@ -623,9 +624,9 @@ function LbGeoSection({
 									selected={rule.countries}
 									onChange={(countries) => patchRule(i, { countries })}
 								/>
-								<div className="flex items-center gap-1.5">
+								<div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-1.5 sm:flex">
 									<Input
-										className="min-w-0 flex-1"
+										className="col-span-2 w-full min-w-0 flex-1 sm:col-span-1 sm:w-auto"
 										dir="ltr"
 										placeholder={t("forwardHost")}
 										aria-label={`${t("geoRouting")} ${t("forwardHost")} ${i + 1}`}
@@ -633,7 +634,7 @@ function LbGeoSection({
 										onChange={(e) => patchRule(i, { host: e.target.value })}
 									/>
 									<Input
-										className="w-[60px] shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
+										className="w-full min-w-0 sm:w-[60px] sm:shrink-0 [&_input]:[appearance:textfield] [&_input::-webkit-inner-spin-button]:appearance-none [&_input::-webkit-outer-spin-button]:appearance-none"
 										dir="ltr"
 										type="number"
 										min={1}
@@ -646,7 +647,7 @@ function LbGeoSection({
 									<Button
 										variant="ghost-danger"
 										iconOnly
-										className="shrink-0"
+										className="shrink-0 max-md:min-h-9 max-md:min-w-9"
 										aria-label={t("delete")}
 										onClick={() => set("geo_rules", geoRules.filter((_, j) => j !== i))}
 									>
@@ -656,7 +657,7 @@ function LbGeoSection({
 							</div>
 						))}
 						<Button
-							className="w-full border-dashed"
+							className="w-full border-dashed max-md:min-h-9"
 							onClick={() => set("geo_rules", [...geoRules, { countries: [], host: "", port: 80 }])}
 						>
 							<IconPlus size={15} /> {t("geoAddRule")}
@@ -1097,7 +1098,7 @@ export function ProxyHostsPage() {
 			label: "destination",
 			render: (r) => (
 				<span className="inline-flex flex-wrap items-center gap-2">
-					<span dir="ltr">{`${r.forward_scheme}://${r.forward_host}:${r.forward_port}`}</span>
+					<span dir="ltr" className="break-all">{`${r.forward_scheme}://${r.forward_host}:${r.forward_port}`}</span>
 					{(r.upstreams?.length ?? 0) > 1 && (
 						<span
 							dir="ltr"
@@ -1187,6 +1188,7 @@ export function ProxyHostsPage() {
 				<Button
 					variant="ghost"
 					iconOnly
+					className="max-md:min-h-9 max-md:min-w-9"
 					title={t("requestSsl")}
 					disabled={sslBusy !== null}
 					onClick={() => void requestSsl(row, reload)}
@@ -1459,7 +1461,7 @@ export function StreamsPage() {
 	];
 	const columns: Column<Stream>[] = [
 		{ label: "incomingPort", render: (r) => r.incoming_port },
-		{ label: "destination", render: (r) => <span dir="ltr">{`${r.forward_host}:${r.forward_port}`}</span> },
+		{ label: "destination", render: (r) => <span dir="ltr" className="break-all">{`${r.forward_host}:${r.forward_port}`}</span> },
 		{ label: "protocol", render: (r) => (r.protocol ? r.protocol.toUpperCase() : "TCP") },
 		{ label: "status", render: (r) => <Badge on={r.enabled} labelOn={t("enabled")} labelOff={t("disabled")} /> },
 	];

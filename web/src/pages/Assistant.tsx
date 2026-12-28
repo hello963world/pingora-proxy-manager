@@ -1,6 +1,8 @@
 import {
 	IconArchive,
 	IconBolt,
+	IconBrain,
+	IconEye,
 	IconCheck,
 	IconCpu,
 	IconKey,
@@ -31,14 +33,34 @@ import {
 	type AiProvider,
 } from "../api/client";
 import {
+	AssistantAttachButton,
+	AssistantAttachmentChips,
 	AssistantChatMessage,
 	AssistantLoadingOlder,
 	AssistantPendingGroupCard,
+	AssistantWorkingIndicator,
+	assistantAttachmentErrorText,
+	assistantServerErrorText,
+	assistantStageLabel,
 	groupPendingActions,
 	isVisibleAssistantMessage,
+	readAssistantAttachments,
+	releaseAssistantAttachments,
 	useAssistantSmoothScroll,
+	type AssistantPendingAttachment,
 	type AssistantPendingState,
+	type AssistantProgress,
 } from "../components/AssistantWidget";
+import { Button as CossButton } from "../components/ui/button";
+import {
+	Composer,
+	ComposerActionGroup,
+	ComposerActions,
+	ComposerInput,
+	ComposerSubmit,
+} from "../components/ui/composer";
+import { getComposerText, type ComposerValue } from "../lib/composer-document";
+import { ArrowUpIcon } from "lucide-react";
 import { ListPaginationFooter, useListPagination } from "../components/ListPagination";
 import { Button, ConfirmDialog, FieldLabel, Input, SelectField, Switch } from "../components/primitives";
 import { EmptyState, ErrorState, PageHeader } from "../components/ui";
@@ -88,6 +110,10 @@ export function AssistantPage() {
 	const [hasMore, setHasMore] = useState(false);
 	const [oldestId, setOldestId] = useState<number | null>(null);
 	const [loadingOlder, setLoadingOlder] = useState(false);
+	const [composerValue, setComposerValue] = useState<ComposerValue>([]);
+	const [attachments, setAttachments] = useState<AssistantPendingAttachment[]>([]);
+	const [sending, setSending] = useState(false);
+	const [progress, setProgress] = useState<AssistantProgress | null>(null);
 	const loadingOlderRef = useRef(false);
 	const openSeqRef = useRef(0);
 	const prependAnchorRef = useRef<{ height: number; top: number } | null>(null);
@@ -332,6 +358,96 @@ export function AssistantPage() {
 		}
 	};
 
+	const addAttachments = async (files: FileList) => {
+		const { added, errors } = await readAssistantAttachments(
+			files,
+			attachments.length,
+		);
+		if (added.length) setAttachments((prev) => [...prev, ...added]);
+		for (const error of errors)
+			toast.push("error", assistantAttachmentErrorText(t, error));
+	};
+
+	const removeAttachment = (id: string) => {
+		setAttachments((prev) => {
+			releaseAssistantAttachments(prev.filter((a) => a.id === id));
+			return prev.filter((a) => a.id !== id);
+		});
+	};
+
+	/* Chat directly on this page (new conversation, or continuing
+	   the selected archive one), with the same attachment limits
+	   and vision/analysis routing progress as the widget. */
+	const sendFromPage = async () => {
+		const message = getComposerText(composerValue).trim();
+		if ((!message && attachments.length === 0) || sending) return;
+		const draft = composerValue;
+		const draftAttachments = attachments;
+		setComposerValue([]);
+		setAttachments([]);
+		setSending(true);
+		setProgress({ percent: 2, label: t("assistantStageThinking"), tokens: 0 });
+		let tokens = 0;
+		try {
+			const reply = await api.aiChatStream(
+				{
+					conversation_id: transcript?.id,
+					message,
+					attachments: draftAttachments.length
+						? draftAttachments.map((a) => ({
+								name: a.name,
+								media_type: a.media_type,
+								size: a.size,
+								data_base64: a.data_base64,
+							}))
+						: undefined,
+				},
+				(event) => {
+					if (event.type === "provider_reply" && event.tokens)
+						tokens += event.tokens;
+					setProgress((prev) => {
+						let percent = prev?.percent ?? 2;
+						let label = prev?.label ?? t("assistantStageThinking");
+						if (event.type === "stage") {
+							percent = Math.max(percent, 10);
+							label = assistantStageLabel(t, event) ?? label;
+						} else if (event.type === "tool_start" && event.tool) {
+							percent = Math.max(percent, 60);
+							label = t("assistantStageTool").replace("{tool}", event.tool);
+						} else if (event.type === "provider_reply") {
+							percent = Math.max(percent, 45);
+						} else if (event.type === "pending") {
+							percent = 100;
+							label = t("assistantStagePending");
+						}
+						return { percent: Math.min(percent, 100), label, tokens };
+					});
+				},
+			);
+			releaseAssistantAttachments(draftAttachments);
+			if (
+				reply.navigate_to &&
+				reply.navigate_to.startsWith("/") &&
+				!reply.navigate_to.startsWith("//")
+			)
+				navigate(reply.navigate_to);
+			setConversations(await api.aiConversations().catch(() => conversations));
+			await openConversation(reply.conversation_id);
+		} catch (e) {
+			setComposerValue((prev) => (getComposerText(prev).trim() ? prev : draft));
+			setAttachments((prev) => (prev.length ? prev : draftAttachments));
+			toast.push(
+				"error",
+				e instanceof Error && e.message
+					? assistantServerErrorText(t, e.message)
+					: t("assistantError"),
+			);
+		} finally {
+			setSending(false);
+			setProgress(null);
+		}
+	};
+
 	const removeConversation = async () => {
 		if (!deleteTarget) return;
 		const id = deleteTarget.id;
@@ -520,6 +636,7 @@ export function AssistantPage() {
 																	key={item.message.id}
 																	role={item.message.role as "user" | "assistant"}
 																	content={item.message.content}
+																	attachments={item.message.attachments}
 																	author={t("assistant")}
 																	grouped={
 																		i > 0 &&
@@ -558,6 +675,90 @@ export function AssistantPage() {
 										</div>
 									</>
 									)}
+								{!transcriptLoading && (
+									<div dir={dir} className="mt-4">
+										{transcript && (
+											<div className="flex justify-end pb-1">
+												<Button
+													variant="ghost"
+													size="sm"
+													disabled={sending}
+													onClick={() => {
+														setSelectedId(null);
+														setTranscript(null);
+														setPending([]);
+														setHasMore(false);
+														setOldestId(null);
+													}}
+												>
+													<IconPlus size={15} stroke={1.5} />
+													{t("assistantNewChat")}
+												</Button>
+											</div>
+										)}
+										<AssistantWorkingIndicator
+											visible={sending}
+											progress={progress}
+										/>
+										{attachments.length > 0 && (
+											<div className="pt-2 pb-2">
+												<AssistantAttachmentChips
+													items={attachments}
+													onRemove={removeAttachment}
+												/>
+											</div>
+										)}
+										<Composer
+											layout="adaptive"
+											submitOnEnter="always"
+											value={composerValue}
+											onValueChange={setComposerValue}
+											onSubmit={() => void sendFromPage()}
+											submitDisabled={
+												sending ||
+												(!getComposerText(composerValue).trim() &&
+													attachments.length === 0)
+											}
+											className="mt-2 [--composer-max-rows:5]"
+										>
+											<ComposerInput
+												dir="auto"
+												className="text-start"
+												aria-label={t("assistantPlaceholder")}
+												placeholder={t("assistantPlaceholder")}
+											/>
+											<ComposerActions>
+												<ComposerActionGroup align="start">
+													<AssistantAttachButton
+														disabled={sending}
+														onFiles={(files) => void addAttachments(files)}
+													/>
+												</ComposerActionGroup>
+												<ComposerActionGroup align="end">
+													<ComposerSubmit
+														aria-label={t("assistantSend")}
+														render={
+															<CossButton
+																aria-label={t("assistantSend")}
+																title={t("assistantSend")}
+																className="rounded-full before:rounded-full"
+																size="icon"
+															>
+																<ArrowUpIcon
+																	aria-hidden="true"
+																	className="size-4"
+																/>
+															</CossButton>
+														}
+													/>
+												</ComposerActionGroup>
+											</ComposerActions>
+										</Composer>
+										<p className="mt-1.5 text-[12px] text-muted-foreground">
+											{t("assistantAttachmentHint")}
+										</p>
+									</div>
+								)}
 								</FramePanel>
 							</Frame>
 						</div>
@@ -617,11 +818,74 @@ function ProvidersSection({
 	);
 }
 
+/** Optional dual-model fields beside the main model: a fast vision
+    model for attached images and a strong analysis model. Empty
+    keeps the previous single-model behaviour. */
+function DualModelFields({
+	idPrefix,
+	visionModel,
+	onVisionModel,
+	analysisModel,
+	onAnalysisModel,
+}: {
+	idPrefix: string;
+	visionModel: string;
+	onVisionModel: (value: string) => void;
+	analysisModel: string;
+	onAnalysisModel: (value: string) => void;
+}) {
+	const { t } = useLocale();
+	return (
+		<div className="grid gap-3 sm:grid-cols-2">
+			<div>
+				<FieldLabel htmlFor={`${idPrefix}-vision-model`}>
+					<span className="flex items-center gap-1.5">
+						<IconEye size={14} stroke={1.5} className="text-icon" />
+						{t("assistantVisionModel")}
+					</span>
+				</FieldLabel>
+				<Input
+					id={`${idPrefix}-vision-model`}
+					dir="ltr"
+					className="text-left font-mono text-[12.5px]"
+					placeholder="deepseek-flash"
+					value={visionModel}
+					onChange={(e) => onVisionModel(e.target.value)}
+				/>
+				<p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">
+					{t("assistantVisionModelDesc")}
+				</p>
+			</div>
+			<div>
+				<FieldLabel htmlFor={`${idPrefix}-analysis-model`}>
+					<span className="flex items-center gap-1.5">
+						<IconBrain size={14} stroke={1.5} className="text-icon" />
+						{t("assistantAnalysisModel")}
+					</span>
+				</FieldLabel>
+				<Input
+					id={`${idPrefix}-analysis-model`}
+					dir="ltr"
+					className="text-left font-mono text-[12.5px]"
+					placeholder="deepseek-pro"
+					value={analysisModel}
+					onChange={(e) => onAnalysisModel(e.target.value)}
+				/>
+				<p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">
+					{t("assistantAnalysisModelDesc")}
+				</p>
+			</div>
+		</div>
+	);
+}
+
 function ProviderCard({ provider, onChanged }: { provider: AiProvider; onChanged: () => Promise<void> }) {
 	const { t } = useLocale();
 	const toast = useToast();
 	const [baseUrl, setBaseUrl] = useState(provider.base_url);
 	const [model, setModel] = useState(provider.model);
+	const [visionModel, setVisionModel] = useState(provider.vision_model ?? "");
+	const [analysisModel, setAnalysisModel] = useState(provider.analysis_model ?? "");
 	const [apiKey, setApiKey] = useState("");
 	const [busy, setBusy] = useState(false);
 	const [confirmDelete, setConfirmDelete] = useState(false);
@@ -629,7 +893,9 @@ function ProviderCard({ provider, onChanged }: { provider: AiProvider; onChanged
 	useEffect(() => {
 		setBaseUrl(provider.base_url);
 		setModel(provider.model);
-	}, [provider.base_url, provider.model]);
+		setVisionModel(provider.vision_model ?? "");
+		setAnalysisModel(provider.analysis_model ?? "");
+	}, [provider.base_url, provider.model, provider.vision_model, provider.analysis_model]);
 
 	const fail = (e: unknown) =>
 		toast.push("error", e instanceof Error && e.message ? e.message : t("assistantError"));
@@ -640,6 +906,8 @@ function ProviderCard({ provider, onChanged }: { provider: AiProvider; onChanged
 			await api.aiUpdateProvider(provider.id, {
 				base_url: baseUrl.trim(),
 				model: model.trim(),
+				vision_model: visionModel.trim(),
+				analysis_model: analysisModel.trim(),
 				...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
 			});
 			setApiKey("");
@@ -747,6 +1015,9 @@ function ProviderCard({ provider, onChanged }: { provider: AiProvider; onChanged
 							value={model}
 							onChange={(e) => setModel(e.target.value)}
 						/>
+						<p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">
+							{t("assistantModelDesc")}
+						</p>
 					</div>
 					<div>
 						<FieldLabel htmlFor={`ai-key-${provider.id}`}>
@@ -770,6 +1041,13 @@ function ProviderCard({ provider, onChanged }: { provider: AiProvider; onChanged
 						/>
 					</div>
 				</div>
+				<DualModelFields
+					idPrefix={`ai-${provider.id}`}
+					visionModel={visionModel}
+					onVisionModel={setVisionModel}
+					analysisModel={analysisModel}
+					onAnalysisModel={setAnalysisModel}
+				/>
 			</div>
 
 			<div className="mt-4 flex flex-wrap items-center gap-2">
@@ -822,6 +1100,8 @@ function AddProviderCard({ onChanged }: { onChanged: () => Promise<void> }) {
 	const [kind, setKind] = useState("openai");
 	const [baseUrl, setBaseUrl] = useState("");
 	const [model, setModel] = useState("");
+	const [visionModel, setVisionModel] = useState("");
+	const [analysisModel, setAnalysisModel] = useState("");
 	const [apiKey, setApiKey] = useState("");
 	const [busy, setBusy] = useState(false);
 	const valid = name.trim() && baseUrl.trim() && model.trim() && apiKey.trim();
@@ -835,11 +1115,15 @@ function AddProviderCard({ onChanged }: { onChanged: () => Promise<void> }) {
 				kind,
 				base_url: baseUrl.trim(),
 				model: model.trim(),
+				vision_model: visionModel.trim(),
+				analysis_model: analysisModel.trim(),
 				api_key: apiKey.trim(),
 			});
 			setName("");
 			setBaseUrl("");
 			setModel("");
+			setVisionModel("");
+			setAnalysisModel("");
 			setApiKey("");
 			toast.push("success", t("assistantSaved"));
 			await onChanged();
@@ -910,6 +1194,9 @@ function AddProviderCard({ onChanged }: { onChanged: () => Promise<void> }) {
 							value={model}
 							onChange={(e) => setModel(e.target.value)}
 						/>
+						<p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">
+							{t("assistantModelDesc")}
+						</p>
 					</div>
 					<div>
 						<FieldLabel htmlFor="ai-new-key">
@@ -930,6 +1217,13 @@ function AddProviderCard({ onChanged }: { onChanged: () => Promise<void> }) {
 						/>
 					</div>
 				</div>
+				<DualModelFields
+					idPrefix="ai-new"
+					visionModel={visionModel}
+					onVisionModel={setVisionModel}
+					analysisModel={analysisModel}
+					onAnalysisModel={setAnalysisModel}
+				/>
 			</div>
 			<div className="mt-4 flex justify-end">
 				<Button variant="primary" size="sm" disabled={busy || !valid} onClick={() => void create()}>

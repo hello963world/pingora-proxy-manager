@@ -50,19 +50,19 @@ function StatTile({
 	sub?: string;
 }) {
 	return (
-		<Card>
-			<CardPanel className="flex min-h-[104px] items-start justify-between gap-3 p-[18px]">
+		<Card className="h-full min-w-0">
+			<CardPanel className="flex h-full min-h-[104px] items-start justify-between gap-3 p-[18px]">
 				<div className="flex min-w-0 flex-col gap-[3px]">
 					<div className="ppm-stat-label flex items-center gap-1.5">
 						<span className="shrink-0 text-icon">{icon}</span>
-						<span>{label}</span>
+						<span className="min-w-0 break-words">{label}</span>
 					</div>
 					<div dir="ltr" className="ppm-stat-value truncate text-start tabular-nums">
 						{value}
 					</div>
-					{sub && <div className="ppm-stat-sub tabular-nums">{sub}</div>}
+					{sub && <div className="ppm-stat-sub break-words tabular-nums">{sub}</div>}
 				</div>
-				<div className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-icon-tile text-icon">
+				<div className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-icon-tile text-icon max-sm:hidden">
 					{icon}
 				</div>
 			</CardPanel>
@@ -310,6 +310,7 @@ export function PerformancePage() {
 												{t("perfTargetMode")}
 											</span>
 										</FieldLabel>
+										<div className="max-md:w-full max-md:[&_[data-slot=segmented-control]]:w-full max-md:[&_[data-slot=segmented-control-item]]:min-h-9 max-md:[&_[data-slot=segmented-control-item]]:min-w-0 max-md:[&_[data-slot=segmented-control-item]]:shrink max-md:[&_[data-slot=segmented-control-item]]:flex-1 max-md:[&_[data-slot=segmented-control-item]]:px-1 max-md:[&_[data-slot=segmented-control-item]]:text-center max-md:[&_[data-slot=segmented-control-item]]:leading-[1.3] max-md:[&_[data-slot=segmented-control-item]]:whitespace-normal">
 										<Segmented<TargetMode>
 											value={mode}
 											onChange={(next) => {
@@ -338,6 +339,7 @@ export function PerformancePage() {
 												},
 											]}
 										/>
+										</div>
 									</div>
 
 									{mode === "host" ? (
@@ -388,7 +390,7 @@ export function PerformancePage() {
 										</div>
 									)}
 
-									<div className="grid gap-[18px] sm:grid-cols-2">
+									<div className="grid grid-cols-2 items-stretch gap-3 md:gap-[18px]">
 										<div>
 											<FieldLabel htmlFor="perf-requests">
 												<span className="flex items-center gap-1.5">
@@ -475,11 +477,11 @@ export function PerformancePage() {
 										<EmptyState text={t("perfNoResult")} description={t("perfNoResultDesc")} />
 									) : (
 										<div className="flex flex-col gap-[18px]">
-											<div className="flex flex-wrap items-center justify-between gap-3">
+											<div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
 												<div className="flex min-w-0 items-center gap-2">
 													<IconTarget size={16} stroke={1.5} className="shrink-0 text-icon" />
 													<span className="text-sm text-muted-foreground">{t("perfTarget")}</span>
-													<span dir="ltr" className="min-w-0 truncate font-medium">
+													<span dir="ltr" title={result.target_label} className="min-w-0 break-all font-medium sm:truncate">
 														{result.target_label}
 													</span>
 												</div>
@@ -495,7 +497,7 @@ export function PerformancePage() {
 												</div>
 											</div>
 
-											<div className="grid gap-[18px] sm:grid-cols-2 2xl:grid-cols-4">
+											<div className="grid grid-cols-2 items-stretch gap-3 md:gap-[18px] 2xl:grid-cols-4">
 												<StatTile
 													icon={<IconGauge size={18} stroke={1.5} />}
 													label={t("perfLatencyAvg")}
@@ -549,7 +551,7 @@ export function PerformancePage() {
 													</h2>
 													<div dir="ltr" className="flex flex-col gap-[9px]">
 														{distribution.map((item, index) => (
-															<div key={item.label} className="grid grid-cols-[36px_minmax(0,1fr)_92px] items-center gap-2">
+															<div key={item.label} className="grid grid-cols-[30px_minmax(0,1fr)_76px] items-center gap-2 sm:grid-cols-[36px_minmax(0,1fr)_92px]">
 																<span className="text-xs font-medium text-muted-foreground">{item.label}</span>
 																<div className="h-[9px] overflow-hidden rounded-full bg-input">
 																	<div
@@ -560,7 +562,7 @@ export function PerformancePage() {
 																		}}
 																	/>
 																</div>
-																<span className="text-end text-xs tabular-nums">{formatMs(item.value)}</span>
+																<span className="break-all text-end text-xs tabular-nums">{formatMs(item.value)}</span>
 															</div>
 														))}
 													</div>
@@ -640,21 +642,21 @@ export function PerformancePage() {
 										<TableBody>
 											{history.map((run) => (
 												<TableRow key={run.id}>
-													<TableCell>
-														<span dir="ltr" className="block max-w-[360px] truncate font-medium">
+													<TableCell data-label={t("perfTarget")} className="min-w-0">
+														<span dir="ltr" title={run.target_label} className="block max-w-full truncate font-medium md:max-w-[360px]">
 															{run.target_label}
 														</span>
 													</TableCell>
-													<TableCell className="tabular-nums">{formatDate(run.created_at)}</TableCell>
-													<TableCell className="tabular-nums">{nf.format(run.requests)}</TableCell>
-													<TableCell className="tabular-nums">{nf.format(run.concurrency)}</TableCell>
-													<TableCell dir="ltr" className="text-start tabular-nums">
+													<TableCell data-label={t("perfTime")} className="tabular-nums">{formatDate(run.created_at)}</TableCell>
+													<TableCell data-label={t("perfRequests")} className="tabular-nums">{nf.format(run.requests)}</TableCell>
+													<TableCell data-label={t("perfConcurrency")} className="tabular-nums">{nf.format(run.concurrency)}</TableCell>
+													<TableCell data-label={t("perfLatencyAvg")} dir="ltr" className="text-start tabular-nums">
 														{formatMs(run.avg_ms)}
 													</TableCell>
-													<TableCell dir="ltr" className="text-start tabular-nums">
+													<TableCell data-label={t("perfLatencyP95")} dir="ltr" className="text-start tabular-nums">
 														{formatMs(run.p95_ms)}
 													</TableCell>
-													<TableCell className="tabular-nums">
+													<TableCell data-label={t("perfSuccess")} className="tabular-nums">
 														{nf.format(run.success)}
 														{run.failed > 0 && (
 															<span className="text-muted-foreground">

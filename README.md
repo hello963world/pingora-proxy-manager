@@ -84,11 +84,11 @@ self-hosted panel:
 | 🛡️ **DDoS & bot protection** | Pre-TLS connection filtering, per-IP and per-host rate limiting with burst allowance, connection caps, automatic bans and sound alerts, IP whitelist; optional datacenter-IP bot challenge (proof-of-work plus puzzle) with verified Google/Bing/Cloudflare bot allowlist; custom WAF rules |
 | 🧩 **Manipulation & auth** | Custom request/response headers, Host override, rewrite and strip-prefix, per-path redirects, CORS, fail-closed forward-auth, access lists (IP allow/deny + Basic Auth) |
 | ✅ **Checklists** | 10 guided checklists — security, performance, SSL, DNS health, availability, Cloudflare, new-domain onboarding, panel hygiene, backup, incident response — 66 items evaluated against live state, with one-click fixes |
-| 🤖 **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; **93 tools** covering the whole panel — including notifications — that read live state and propose changes that apply only after you confirm in chat; navigates the panel on request, archives every conversation, prompt-injection defenses fence tool data as untrusted |
+| 🤖 **AI assistant** | In-panel chat with 9 built-in providers (OpenAI, Anthropic, Gemini, NVIDIA NIM, OpenRouter, DeepSeek, Groq, xAI, Mistral) plus custom endpoints; **93 tools** covering the whole panel — including notifications — that read live state and propose changes that apply only after you confirm in chat; navigates the panel on request, archives every conversation, prompt-injection defenses fence tool data as untrusted; engineering advice with prioritized recommendations and ready-made reports; file attachments in chat (images and text, size/type limited and re-validated server-side); two definable models per provider — a fast vision model that turns images into structured findings and a stronger analysis model that reasons over them, with transparent fallback |
 | 📊 **Observability** | Dashboard with live resource gauges and traffic chart; monitoring (host/container CPU, memory, disk, network) with 1-minute to 1-week ranges; request-log monitor with filters, retention and a manual clear-logs button; admin-gated Prometheus metrics at `GET /api/metrics`; request IDs, timing headers and latency histograms; performance test page (latency percentiles, TTFB, history); audit log; notifications with sound; optional telemetry and Sentry |
 | 🔒 **Security** | 30 live security checks with remediation; TOTP two-factor authentication with recovery codes and OTP step-up for sensitive operations; AES-256-GCM encryption at rest with per-message HMAC integrity; CSP and security headers; SSRF guard on upstreams; optional secret panel path with decoy redirect; role-based users with a protected panel owner |
 | 💾 **Backup & restore** | Internal checksummed backup/restore with staged boot-time apply and a rollback copy; all state in one `/data` volume |
-| 🔌 **Interfaces** | Web panel (English/Persian, light/dark), `ppm` CLI, MCP server with **94 tools**, REST API |
+| 🔌 **Interfaces** | Web panel (English/Persian RTL, light/dark) fully optimized for mobile — card layouts instead of squeezed tables, no horizontal scrolling, large touch targets; gentle interface sounds for success, warning, error and incomplete forms with on/off and volume settings; form errors scroll to and highlight the first problem field with a plain-language fix guide and a real example; `ppm` CLI, MCP server with **94 tools**, REST API |
 
 <br>
 
@@ -173,7 +173,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(Prebuilt tarballs are the 0.2.1 release.)
+(Prebuilt tarballs are the 0.2.2 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -182,7 +182,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.2.1 .
+docker build -t pingora-proxy-manager:0.2.2 .
 docker compose up -d
 ```
 
@@ -205,12 +205,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.2.1 .
+docker build -t pingora-proxy-manager:0.2.2 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.2.1
+  pingora-proxy-manager:0.2.2
 ```
 
 ## ⌨️ CLI and MCP

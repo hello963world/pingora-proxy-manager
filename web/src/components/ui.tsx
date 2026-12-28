@@ -11,7 +11,9 @@ import { BadgePill, Button, ConfirmDialog, ModalDialog } from "./primitives";
  * (muted, rounded-xl, 20px icon), the page's single h1 (text-2xl,
  * semibold, tracking-tight) with a muted one-line description under
  * it, and the actions row at the end. Not sticky — the shell's top
- * bar (breadcrumb + switches) is the sticky element.
+ * bar (breadcrumb + switches) is the sticky element. At ≤720px the
+ * title/description wrap without truncation and the actions move to
+ * their own full-width row of equal-width controls.
  */
 export function PageHeader({
 	title,
@@ -25,21 +27,37 @@ export function PageHeader({
 	icon?: ReactNode;
 }) {
 	return (
-		<header className="flex flex-wrap items-center justify-between gap-4 px-6 pt-6 max-[900px]:px-[18px] min-[1280px]:px-9">
-			<div className="flex min-w-0 items-center gap-3">
+		<header className="ppm-page-header flex flex-wrap items-center justify-between gap-4 px-6 pt-6 max-[900px]:px-[18px] max-[720px]:flex-col max-[720px]:items-stretch max-[720px]:gap-[12px] max-[720px]:px-[12px] max-[720px]:pt-[18px] min-[1280px]:px-9">
+			<div className="flex min-w-0 items-center gap-3 max-[720px]:items-start max-[720px]:gap-[12px]">
 				{icon && (
 					<span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-icon-tile text-icon">
 						{icon}
 					</span>
 				)}
-				<div className="flex min-w-0 flex-col gap-0.5">
-					<h1 className="truncate text-2xl font-semibold tracking-tight" title={title}>
+				<div className="flex min-w-0 flex-col gap-0.5 max-[720px]:gap-[3px]">
+					{/* Mobile: title/description wrap in full, never truncate. */}
+					<h1
+						className="truncate text-2xl font-semibold tracking-tight max-[720px]:overflow-visible max-[720px]:whitespace-normal max-[720px]:break-words"
+						title={title}
+					>
 						{title}
 					</h1>
-					{description && <p className="truncate text-sm text-muted-foreground">{description}</p>}
+					{description && (
+						<p className="truncate text-sm text-muted-foreground max-[720px]:overflow-visible max-[720px]:leading-[1.65] max-[720px]:whitespace-normal max-[720px]:break-words">
+							{description}
+						</p>
+					)}
 				</div>
 			</div>
-			{actions && <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div>}
+			{/* Mobile: actions take their own full-width row; the equal
+			    widths / 36px targets are finished in app.css
+			    (.ppm-page-header-actions) so wrapped button groups and
+			    search inputs stretch the same way. */}
+			{actions && (
+				<div className="ppm-page-header-actions flex min-w-0 flex-wrap items-center gap-2 max-[720px]:w-full max-[720px]:gap-[9px]">
+					{actions}
+				</div>
+			)}
 		</header>
 	);
 }

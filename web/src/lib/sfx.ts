@@ -17,6 +17,19 @@ export type SfxName = "unlock" | "lock" | "error" | "success" | "delete" | "copy
 
 const STORAGE_KEY = "ppm-sfx";
 const MASTER_GAIN = 0.12;
+const VOLUME_KEY = "ppm-sound-volume";
+
+/** Volume 0-100 (default 40), shared with lib/sound.ts settings. */
+function volume(): number {
+	try {
+		const raw = Number(localStorage.getItem(VOLUME_KEY));
+		return Number.isFinite(raw) && localStorage.getItem(VOLUME_KEY) !== null
+			? Math.min(100, Math.max(0, raw))
+			: 40;
+	} catch {
+		return 40;
+	}
+}
 
 let actx: AudioContext | null = null;
 let master: GainNode | null = null;
@@ -47,7 +60,7 @@ function ensureContext(): AudioContext | null {
 			if (!AC) return null;
 			actx = new AC();
 			master = actx.createGain();
-			master.gain.value = MASTER_GAIN;
+			master.gain.value = MASTER_GAIN * (volume() / 40);
 			master.connect(actx.destination);
 		}
 		if (actx.state === "suspended") void actx.resume().catch(() => {});
@@ -197,7 +210,8 @@ const presets: Record<SfxName, () => void> = {
 };
 
 function play(name: SfxName) {
-	if (!enabled()) return;
+	if (!enabled() || volume() === 0) return;
+	if (master) master.gain.value = MASTER_GAIN * (volume() / 40);
 	if (!ensureContext()) return;
 	recordPlayed(name);
 	try {

@@ -291,11 +291,11 @@ function CategoryCard({
 		>
 			<Card className="h-full">
 				<CardPanel className="flex h-full flex-col gap-[9px] p-[18px]">
-					<div className="flex items-center gap-[9px]">
+					<div className="flex items-start gap-[9px]">
 						<span className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-icon-tile text-icon">
 							{meta?.icon ?? <IconListCheck size={18} stroke={1.5} />}
 						</span>
-						<span className="min-w-0 flex-1 truncate text-[15px] font-semibold leading-6">
+						<span className="min-w-0 flex-1 break-words text-[15px] font-semibold leading-6">
 							{meta ? t(meta.title) : category.id}
 						</span>
 					</div>
@@ -339,10 +339,10 @@ function ItemRow({
 	const title = titleKey ? t(titleKey) : (item.title ?? item.id);
 	const selectable = item.fixable && item.status !== "pass";
 	return (
-		<div className="flex items-start gap-3 px-[18px] py-[15px]" data-item={item.id}>
+		<div className="flex items-start gap-2 px-[12px] py-[15px] sm:gap-3 sm:px-[18px]" data-item={item.id}>
 			{/* Fixed-width slot keeps every row aligned whether or not the
 			    item can be selected for an automatic fix. */}
-			<span className="flex w-5 shrink-0 items-center justify-center pt-[9px]">
+			<span className="flex min-h-9 w-9 shrink-0 items-center justify-center sm:w-5">
 				{selectable && (
 					<Checkbox checked={checked} onChange={onCheckedChange} label={undefined} />
 				)}
@@ -352,7 +352,7 @@ function ItemRow({
 			</div>
 			<div className="flex min-w-0 flex-1 flex-col gap-[3px]">
 				<div className="flex min-w-0 flex-wrap items-center gap-2">
-					<h3 className="min-w-0 flex-1 text-[15px] font-semibold leading-6">{title}</h3>
+					<h3 className="min-w-0 flex-1 break-words text-[15px] font-semibold leading-6">{title}</h3>
 					{item.fixable && item.status !== "pass" && (
 						<span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-icon-tile px-2 py-0.5 text-xs font-medium text-icon-active">
 							<IconTool size={14} stroke={1.5} className="shrink-0" />
@@ -396,11 +396,11 @@ function ItemRow({
 function ChecklistsSkeleton() {
 	return (
 		<>
-			<div className="grid gap-[18px] sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5" aria-hidden="true">
+			<div className="grid grid-cols-2 items-stretch gap-3 [&>*:last-child]:col-span-2 md:gap-[18px] lg:grid-cols-3 [&>*:last-child]:lg:col-span-1 xl:grid-cols-5" aria-hidden="true">
 				{[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => (
 					<Card key={i}>
 						<CardPanel className="flex flex-col gap-[9px] p-[18px]">
-							<div className="flex items-center gap-[9px]">
+							<div className="flex w-full flex-col gap-[9px] sm:w-auto sm:flex-row sm:items-center">
 								<Skeleton className="size-9 shrink-0 rounded-[9px]" />
 								<Skeleton className="h-4 w-2/3" />
 							</div>
@@ -598,7 +598,7 @@ export function ChecklistsPage() {
 				description={t("checklistsDesc")}
 				icon={<IconListCheck size={20} stroke={1.5} />}
 				actions={
-					<Button variant="outline-primary" size="sm" onClick={askAssistant} disabled={!selected}>
+					<Button variant="outline-primary" size="sm" className="max-md:min-h-9" onClick={askAssistant} disabled={!selected}>
 						<IconRobot size={16} stroke={1.5} />
 						{t("clAskAssistant")}
 					</Button>
@@ -630,7 +630,7 @@ export function ChecklistsPage() {
 					</Card>
 				) : (
 					<>
-						<div className="grid items-stretch gap-[18px] sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+						<div className="grid grid-cols-2 items-stretch gap-3 [&>*:last-child]:col-span-2 md:gap-[18px] lg:grid-cols-3 [&>*:last-child]:lg:col-span-1 xl:grid-cols-5">
 							{categories.map((category) => (
 								<CategoryCard
 									key={category.id}
@@ -644,11 +644,11 @@ export function ChecklistsPage() {
 						{selected && (
 							<Card>
 								<CardPanel className="flex flex-col gap-[18px] p-[18px]">
-									<div className="flex flex-wrap items-center gap-3">
+									<div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
 										<span className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-icon-tile text-icon">
 											{CATEGORY_META[selected.id]?.icon ?? <IconListCheck size={18} stroke={1.5} />}
 										</span>
-										<h2 className="min-w-0 flex-1 truncate text-lg font-semibold leading-6">
+										<h2 className="w-full min-w-0 break-words text-lg font-semibold leading-6 sm:w-auto sm:flex-1">
 											{categoryTitle}
 										</h2>
 										{needsDomain && domains.length > 0 && (
@@ -661,7 +661,7 @@ export function ChecklistsPage() {
 													value={domain}
 													onChange={selectDomain}
 													ariaLabel={t("clDomain")}
-													className="w-[240px]"
+													className="w-full sm:w-[240px]"
 													options={domains.map((d) => ({ value: d, label: d }))}
 												/>
 											</div>
@@ -669,7 +669,8 @@ export function ChecklistsPage() {
 										<Button
 											variant="primary"
 											size="sm"
-											disabled={evalState === "loading" || noDomains}
+											className="max-md:min-h-9 max-sm:w-full"
+										disabled={evalState === "loading" || noDomains}
 											onClick={() => void evaluate(selected, domain)}
 										>
 											<IconRefresh
@@ -765,7 +766,7 @@ export function ChecklistsPage() {
 												<Button
 													variant="primary"
 													size="sm"
-													className="ms-auto"
+													className="max-md:min-h-9 max-sm:w-full sm:ms-auto"
 													disabled={selectedItems.length === 0 || applying}
 													onClick={() => setConfirmOpen(true)}
 												>
@@ -805,11 +806,11 @@ export function ChecklistsPage() {
 						{selectedItems.map((item) => (
 							<li key={item.id} className="flex items-start gap-[9px] text-sm leading-6">
 								<IconCircleCheck size={16} stroke={1.5} className="mt-1 shrink-0 text-icon" />
-								<span className="min-w-0">{itemTitle(item)}</span>
+								<span className="min-w-0 break-words">{itemTitle(item)}</span>
 							</li>
 						))}
 					</ul>
-					<div className="flex flex-wrap items-center justify-end gap-[9px]">
+					<div className="flex flex-col gap-[9px] sm:flex-row sm:flex-wrap sm:items-center sm:justify-end [&_button]:max-md:min-h-9">
 						<Button variant="default" size="sm" disabled={applying} onClick={() => setConfirmOpen(false)}>
 							{t("cancel")}
 						</Button>

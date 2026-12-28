@@ -75,14 +75,14 @@ function AuthShell({ title, children }: { title: string; children: React.ReactNo
 				</div>
 			</aside>
 			<div className="ppm-auth-main">
-				<div className="flex w-full max-w-[400px] flex-col items-center">
+				<div className="flex w-full min-w-0 max-w-[400px] flex-col items-center">
 					<img className="ppm-auth-logo" src={assetUrl("/logo.svg")} alt="" width="36" height="36" />
 					<h1 className="ppm-auth-title mt-[12px]">{title}</h1>
 					<div className="ppm-auth-subtitle mt-[3px]">{t("appName")}</div>
 					<Card className="mt-[18px] w-full">
-						<CardPanel className="p-[18px]">{children}</CardPanel>
+						<CardPanel className="min-w-0 p-3 min-[420px]:p-[18px]">{children}</CardPanel>
 					</Card>
-					<div className="mt-[18px] flex w-full items-center gap-[9px]">
+					<div className="mt-[18px] flex w-full flex-wrap items-center gap-[9px] [&>*]:max-md:min-h-9">
 						<LangSwitch />
 						<ThemeSwitch />
 						<GitHubButton />
@@ -343,7 +343,7 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
 	return (
 		<Button
 			type="button"
-			className="shrink-0"
+			className="shrink-0 max-md:min-h-9"
 			aria-label={label ?? t("copy")}
 			onClick={async () => {
 				if (await copyText(text)) setCopied(true);
@@ -424,11 +424,11 @@ function WizardProgress({ step }: { step: number }) {
 					);
 				})}
 			</div>
-			<div className="mt-[6px] grid grid-cols-5" aria-hidden="true">
+			<div className="mt-[6px] grid grid-cols-1 min-[420px]:grid-cols-5" aria-hidden="true">
 				{labels.map((label, i) => (
 					<div
 						key={label}
-						className={`px-[3px] text-center text-[11px] leading-[1.35] ${
+						className={`break-words px-[3px] text-center text-[11px] leading-[1.35] ${i + 1 === step ? "" : "max-[419px]:hidden"} ${
 							i + 1 === step ? "font-semibold text-foreground" : "text-muted-foreground"
 						}`}
 					>
@@ -446,8 +446,8 @@ function WizardProgress({ step }: { step: number }) {
 function WizardHeading({ title, desc }: { title: string; desc: string }) {
 	return (
 		<div className="mb-[12px]">
-			<h2 className="text-[15px] font-semibold">{title}</h2>
-			<p className="mt-[3px] text-[13px] leading-normal text-muted-foreground">{desc}</p>
+			<h2 className="break-words text-[15px] font-semibold leading-6">{title}</h2>
+			<p className="mt-[3px] break-words text-[13px] leading-normal text-muted-foreground">{desc}</p>
 		</div>
 	);
 }
@@ -475,7 +475,7 @@ function WizardSecondary({
 		);
 	}
 	return (
-		<div className="mt-[9px] grid grid-cols-2 gap-[9px]">
+		<div className="mt-[9px] grid grid-cols-1 gap-[9px] min-[420px]:grid-cols-2 [&>button]:max-md:min-h-9">
 			<Button type="button" variant="ghost" disabled={disabled} onClick={onBack}>
 				{t("wizBack")}
 			</Button>
@@ -500,10 +500,10 @@ function ToggleRow({
 	disabled?: boolean;
 }) {
 	return (
-		<div className="flex items-start justify-between gap-[18px]">
-			<div className="min-w-0">
-				<div className="text-[13.5px] font-medium">{label}</div>
-				<div className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">{desc}</div>
+		<div className="flex items-start justify-between gap-3 sm:gap-[18px]">
+			<div className="min-w-0 flex-1">
+				<div className="break-words text-[13.5px] font-medium leading-5">{label}</div>
+				<div className="mt-[3px] break-words text-[12px] leading-[1.5] text-muted-foreground">{desc}</div>
 			</div>
 			<CossSwitch
 				checked={checked}
@@ -1042,7 +1042,7 @@ export function SetupPage() {
 										<div key={n} className={`h-[6px] flex-1 rounded-full ${n <= score ? scoreBar : "bg-border"}`} />
 									))}
 								</div>
-								<div className="mt-[6px] flex items-center justify-between text-[12px] text-muted-foreground">
+								<div className="mt-[6px] flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted-foreground">
 									<span>{t("pwStrength")}</span>
 									<span className="font-medium text-foreground">{scoreLabel}</span>
 								</div>
@@ -1107,8 +1107,8 @@ export function SetupPage() {
 						</Field>
 						{domainStatus && domainStatus.status !== "unset" && (
 							<div className="rounded-xl border border-border p-[12px] text-[13px]">
-								<div className="flex items-center justify-between gap-[12px]">
-									<span className="font-medium" dir="ltr">
+								<div className="flex flex-wrap items-center justify-between gap-[12px]">
+									<span className="min-w-0 break-all font-medium" dir="ltr">
 										{domainStatus.domain ?? panelDomain}
 									</span>
 									<span className={`shrink-0 font-medium ${domainStatusClass}`}>{domainStatusLabel}</span>
@@ -1117,7 +1117,7 @@ export function SetupPage() {
 									<p className="mt-[6px] text-[12px] text-muted-foreground">{t("wizDomainApplying")}</p>
 								)}
 								{domainStatus.status === "failed" && domainStatus.error && (
-									<p className="mt-[6px] text-[12px] leading-[1.5] text-destructive-text" dir="ltr">
+									<p className="mt-[6px] break-all text-[12px] leading-[1.5] text-destructive-text" dir="ltr">
 										{domainStatus.error}
 									</p>
 								)}
@@ -1144,17 +1144,17 @@ export function SetupPage() {
 								<div className="text-[13.5px] font-medium">{t("recoveryTitle")}</div>
 								<p className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">{t("recoveryDesc")}</p>
 							</div>
-							<div className="grid grid-cols-2 gap-[6px]" dir="ltr">
+							<div className="grid grid-cols-1 gap-[6px] min-[420px]:grid-cols-2" dir="ltr">
 								{recoveryCodes.map((code) => (
-									<div key={code} className="rounded-lg border border-border px-[9px] py-[6px] text-center font-mono text-[13px] tabular-nums">
+									<div key={code} className="break-all rounded-lg border border-border px-[9px] py-[6px] text-center font-mono text-[13px] tabular-nums">
 										{code}
 									</div>
 								))}
 							</div>
-							<div className="flex justify-center">
+							<div className="flex justify-center max-sm:[&>button]:w-full">
 								<CopyButton text={recoveryCodes.join("\n")} />
 							</div>
-							<label className="flex cursor-pointer items-start gap-[9px] text-[13px] leading-normal">
+							<label className="flex min-h-9 cursor-pointer items-start gap-[9px] py-[6px] text-[13px] leading-normal">
 								<CossCheckbox checked={recoverySaved} onCheckedChange={(c) => setRecoverySaved(c === true)} className="mt-[3px] shrink-0" />
 								<span>{t("wizRecoverySaved")}</span>
 							</label>
@@ -1225,14 +1225,14 @@ export function SetupPage() {
 									<div>
 										<p className="text-[13.5px]">{t("setup2faStep1")}</p>
 										<div className="mt-[9px] flex justify-center">
-											<div className="size-[192px] shrink-0 rounded-xl bg-white p-[9px]">
+											<div className="size-[min(192px,100%)] shrink-0 rounded-xl bg-white p-[9px]">
 												<img src={qrSvgDataUri(twoFaSetup.qr_svg)} alt="" className="block h-full w-full" />
 											</div>
 										</div>
 									</div>
 									<div>
 										<p className="text-[13.5px]">{t("setup2faStep2")}</p>
-										<div className="mt-[9px] flex items-center gap-[9px]">
+										<div className="mt-[9px] flex flex-col gap-[9px] sm:flex-row sm:items-center max-sm:[&>button]:w-full">
 											<Input
 												readOnly
 												dir="ltr"
@@ -1279,7 +1279,7 @@ export function SetupPage() {
 									</Button>
 								</form>
 							)}
-							<label className="mt-[18px] flex cursor-pointer items-start gap-[9px] border-t border-border pt-[12px] text-[13px] leading-normal">
+							<label className="mt-[18px] flex min-h-9 cursor-pointer items-start gap-[9px] border-t border-border pt-[12px] text-[13px] leading-normal">
 								<CossCheckbox checked={skipAck} onCheckedChange={(c) => setSkipAck(c === true)} className="mt-[3px] shrink-0" />
 								<span>{t("wiz2faSkipAck")}</span>
 							</label>
@@ -1316,10 +1316,10 @@ export function SetupPage() {
 							/>
 							{secretOn && (
 								<div className="mt-[9px] flex flex-col gap-[9px]">
-									<div className="flex items-center gap-[9px]">
+									<div className="grid grid-cols-2 gap-[9px] sm:flex sm:items-center [&>button]:max-md:min-h-9 max-sm:[&>button]:w-full">
 										<Input
 											dir="ltr"
-											className="min-w-0 flex-1 font-mono tabular-nums"
+											className="col-span-2 w-full min-w-0 flex-1 font-mono tabular-nums sm:w-auto"
 											value={secretPath}
 											invalid={Boolean(fieldErrors.secretPath)}
 											onChange={(e) => setSecretPath(e.target.value.trim().replace(/^\/+|\/+$/g, ""))}
@@ -1336,7 +1336,7 @@ export function SetupPage() {
 										<CopyButton text={`${location.origin}/${secretPath}/`} label={t("copyPanelUrl")} />
 									</div>
 									{fieldErrors.secretPath && <p className="text-[12px] text-destructive-text">{fieldErrors.secretPath}</p>}
-									<p className="text-[12px] text-muted-foreground" dir="ltr">
+									<p className="break-all text-[12px] leading-[1.5] text-muted-foreground" dir="ltr">
 										{location.origin}/{secretPath}/
 									</p>
 								</div>
@@ -1374,14 +1374,14 @@ export function SetupPage() {
 							{checklistState === "loading" || checklistState === "idle" ? (
 								<p className="mt-[9px] text-[13px] text-muted-foreground">{t("loading")}</p>
 							) : checklistState === "error" || !checklist ? (
-								<div className="mt-[9px] flex items-center justify-between gap-[12px]">
+								<div className="mt-[9px] flex flex-wrap items-center justify-between gap-[12px]">
 									<span className="text-[13px] text-destructive-text">{t("serverError")}</span>
-									<Button type="button" size="sm" onClick={() => void loadChecklist()}>
+									<Button type="button" size="sm" className="max-md:min-h-9" onClick={() => void loadChecklist()}>
 										{t("retry")}
 									</Button>
 								</div>
 							) : (
-								<div className="mt-[9px] grid grid-cols-4 gap-[6px]">
+								<div className="mt-[9px] grid grid-cols-2 items-stretch gap-[6px] min-[420px]:grid-cols-4">
 									{(
 										[
 											["pass", t("securityPass"), "text-success-text"],
@@ -1392,7 +1392,7 @@ export function SetupPage() {
 									).map(([key, label, cls]) => (
 										<div key={key} className="rounded-xl border border-border px-[6px] py-[9px] text-center">
 											<div className={`text-[18px] font-semibold tabular-nums ${cls}`}>{checklist[key]}</div>
-											<div className="mt-[3px] text-[11px] leading-[1.35] text-muted-foreground">{label}</div>
+											<div className="mt-[3px] break-words text-[11px] leading-[1.35] text-muted-foreground">{label}</div>
 										</div>
 									))}
 								</div>
@@ -1427,7 +1427,7 @@ export function SetupPage() {
 							<Input dir="ltr" placeholder="example.com" value={hostDomain} invalid={Boolean(fieldErrors.hostDomain)} onChange={(e) => setHostDomain(e.target.value)} />
 							{fieldErrors.hostDomain && <FieldError match>{fieldErrors.hostDomain}</FieldError>}
 						</Field>
-						<div className="grid grid-cols-[1fr_108px] gap-[9px]">
+						<div className="grid grid-cols-1 gap-[9px] min-[420px]:grid-cols-[minmax(0,1fr)_108px]">
 							<Field invalid={Boolean(fieldErrors.forwardHost)}>
 								<FieldLabel>{t("forwardHost")}</FieldLabel>
 								<Input dir="ltr" placeholder="127.0.0.1" value={forwardHost} invalid={Boolean(fieldErrors.forwardHost)} onChange={(e) => setForwardHost(e.target.value)} />

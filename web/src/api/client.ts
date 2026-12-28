@@ -746,7 +746,12 @@ export const api = {
 		await request(`/ai/conversations/${id}`, { method: "DELETE" });
 	},
 	aiChat: (
-		body: { conversation_id?: number; provider_id?: number; message: string },
+		body: {
+			conversation_id?: number;
+			provider_id?: number;
+			message: string;
+			attachments?: AiAttachmentInput[];
+		},
 		signal?: AbortSignal,
 	) =>
 		request<AiChatReply>("/ai/chat", { method: "POST", body: JSON.stringify(body), signal }),
@@ -755,7 +760,12 @@ export const api = {
 	   tool_start/tool_done, pending), then a final done event
 	   carrying the same payload as aiChat. */
 	aiChatStream: async (
-		body: { conversation_id?: number; provider_id?: number; message: string },
+		body: {
+			conversation_id?: number;
+			provider_id?: number;
+			message: string;
+			attachments?: AiAttachmentInput[];
+		},
 		onProgress: (event: AiProgressEvent) => void,
 		signal?: AbortSignal,
 	): Promise<AiChatReply> => {
@@ -901,6 +911,11 @@ export interface AiProvider {
 	kind: string;
 	base_url: string;
 	model: string;
+	/** Optional fast vision model for images; "" = images go
+	    directly to the analysis/main model. */
+	vision_model: string;
+	/** Optional strong analysis model; "" = the main model. */
+	analysis_model: string;
 	has_key: boolean;
 	api_key_masked: string | null;
 	enabled: boolean;
@@ -913,6 +928,8 @@ export interface AiProviderInput {
 	kind: string;
 	base_url: string;
 	model: string;
+	vision_model?: string;
+	analysis_model?: string;
 	api_key: string;
 }
 
@@ -920,6 +937,9 @@ export interface AiProviderPatch {
 	name?: string;
 	base_url?: string;
 	model?: string;
+	/** "" clears the optional model. */
+	vision_model?: string;
+	analysis_model?: string;
 	api_key?: string;
 	enabled?: boolean;
 	is_default?: boolean;
@@ -940,12 +960,30 @@ export interface AiConversationSummary {
 	created_at: number | string;
 }
 
+/** One file attached to a chat message. The server re-validates
+    count (max 4), size (max 5 MB), type and contents; only
+    name/type/size metadata is kept in conversation history. */
+export interface AiAttachmentInput {
+	name: string;
+	media_type: string;
+	size: number;
+	data_base64: string;
+}
+
+export interface AiAttachmentMeta {
+	name: string;
+	media_type: string;
+	size: number;
+	kind: "image" | "text" | string;
+}
+
 export interface AiMessage {
 	id: number;
 	role: string;
 	content: string;
 	created_at: number | string;
 	pending_actions?: AiPendingAction[];
+	attachments?: AiAttachmentMeta[];
 }
 
 export interface AiConversation {
@@ -980,6 +1018,8 @@ export interface AiProgressEvent {
 	max_rounds?: number;
 	provider?: string;
 	model?: string;
+	/** Routing detail for vision/analysis/direct-image stages. */
+	detail?: string;
 	tokens?: number | null;
 	tool_calls?: string[];
 	tool?: string;

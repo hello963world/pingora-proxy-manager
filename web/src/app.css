@@ -952,3 +952,295 @@ main[data-slot="sidebar-inset"] {
 		grid-template-columns: minmax(0, 1fr);
 	}
 }
+
+/* ---------- Mobile (≤720px) ----------
+   One coherent mobile layer on the existing tokens: spacing
+   3-6-9-12-18, control height 36 (--control-h), radius 9/12.
+   Desktop rules above are untouched; everything here is scoped
+   to the media query. This stylesheet is unlayered, so these
+   rules win over the layered coss/Tailwind utilities they
+   intentionally override (table card anatomy, dialog padding,
+   touch targets) without specificity hacks. */
+
+@media (max-width: 720px) {
+	/* No horizontal body scroll, ever. `clip` (not `hidden`) so
+	   the sticky top bar keeps working. */
+	html,
+	body {
+		overflow-x: clip;
+	}
+
+	main[data-slot="sidebar-inset"] {
+		min-width: 0;
+	}
+
+	/* Page column: exact 12px padding/gap, aligned with the
+	   PageHeader's mobile 12px inline padding. */
+	.ppm-page-body {
+		padding: 12px;
+		gap: 12px;
+	}
+
+	.ppm-dash-grid,
+	.ppm-stat-grid {
+		gap: 12px;
+	}
+
+	/* Touch targets: the sidebar trigger ships at 28px
+	   (size-7); header controls are already the 36px box.
+	   Sidebar/menu rows get the same 36px floor. */
+	[data-slot="sidebar-trigger"] {
+		width: 36px;
+		height: 36px;
+		flex: 0 0 auto;
+	}
+
+	[data-slot="sidebar-menu-button"],
+	[data-slot="menu-item"],
+	[data-slot="menu-link-item"] {
+		min-height: 36px;
+	}
+
+	/* PageHeader actions (components/ui.tsx): own full-width row,
+	   equal-width flexible controls, 9px gaps, 36px targets.
+	   Plain spans (account email, live clock) keep natural width;
+	   a wrapped button group stretches its buttons the same way;
+	   a search input in the actions row goes truly full width. */
+	.ppm-page-header-actions > *:not(span),
+	.ppm-page-header-actions > div > *:not(span) {
+		flex: 1 1 0;
+		min-width: 0;
+	}
+
+	.ppm-page-header-actions > div {
+		display: flex;
+		gap: 9px;
+	}
+
+	.ppm-page-header-actions button,
+	.ppm-page-header-actions a,
+	.ppm-page-header-actions input {
+		min-height: 36px;
+	}
+
+	.ppm-page-header-actions input {
+		width: 100%;
+		max-width: none;
+	}
+
+	/* Row actions anywhere: 9px gaps, 36px minimum targets. */
+	.ppm-row-actions {
+		gap: 9px;
+	}
+
+	.ppm-row-actions button,
+	.ppm-row-actions a {
+		min-width: 36px;
+		min-height: 36px;
+	}
+
+	/* Pagination: wrap instead of squeezing, 36px links. */
+	[data-slot="pagination-content"] {
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 6px;
+	}
+
+	[data-slot="pagination-link"],
+	[data-slot="pagination-ellipsis"] {
+		min-width: 36px;
+		min-height: 36px;
+	}
+
+	[data-slot="pagination-ellipsis"] {
+		align-items: center;
+	}
+
+	/* Card tables: any coss table whose cells carry data-label
+	   (CrudPage sets it from the column label) becomes a stack
+	   of cards — no horizontal scroll, status/actions always in
+	   view. Tables without data-label keep their current
+	   scrollable anatomy untouched. First cell = card title
+	   (no label), every other cell shows its column label at
+	   the start edge and its value at the end edge, in both
+	   RTL (fa) and LTR (en) via logical alignment. */
+	[data-slot="table-container"]:has(> [data-slot="table"] td[data-label]) {
+		overflow: visible;
+	}
+
+	[data-slot="table"]:has(td[data-label]) {
+		display: block;
+		width: 100%;
+	}
+
+	[data-slot="table"]:has(td[data-label]) [data-slot="table-header"] {
+		display: none;
+	}
+
+	[data-slot="table"]:has(td[data-label]) [data-slot="table-body"] {
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+		background: transparent;
+		border-radius: 0;
+		box-shadow: none;
+	}
+
+	[data-slot="table"]:has(td[data-label]) [data-slot="table-body"]::before {
+		display: none;
+	}
+
+	[data-slot="table"]:has(td[data-label]) [data-slot="table-row"] {
+		display: block;
+		padding: 12px;
+		background: var(--card);
+		border: 1px solid var(--border);
+		border-radius: 12px;
+		box-shadow: var(--shadow-xs);
+	}
+
+	[data-slot="table"]:has(td[data-label]) [data-slot="table-cell"] {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 12px;
+		min-width: 0;
+		padding: 6px 0;
+		background: transparent;
+		border: 0;
+		white-space: normal;
+		overflow-wrap: anywhere;
+		text-align: end;
+	}
+
+	[data-slot="table"]:has(td[data-label]) [data-slot="table-cell"]::before {
+		content: attr(data-label);
+		flex: 0 1 auto;
+		max-width: 42%;
+		font-size: 12.5px;
+		font-weight: 500;
+		line-height: 1.5;
+		color: var(--muted-foreground);
+		text-align: start;
+	}
+
+	[data-slot="table"]:has(td[data-label]) [data-slot="table-cell"] > * {
+		min-width: 0;
+		max-width: 100%;
+	}
+
+	/* Card title: the first cell, full width over a divider. */
+	[data-slot="table"]:has(td[data-label]) [data-slot="table-cell"]:first-child {
+		display: block;
+		margin-bottom: 3px;
+		padding: 0 0 9px;
+		border-bottom: 1px solid var(--border);
+		font-size: 15px;
+		font-weight: 600;
+		line-height: 1.5;
+		text-align: start;
+	}
+
+	[data-slot="table"]:has(td[data-label]) [data-slot="table-cell"]:first-child::before {
+		display: none;
+	}
+
+	/* Empty value cells leave no orphan label row on the card. */
+	[data-slot="table"]:has(td[data-label]) [data-slot="table-cell"]:empty {
+		display: none;
+	}
+
+	/* CrudPage: the frame tray flattens so cards take the full
+	   content width; the actions cell closes the card as its
+	   own row — label at the start, equal-width 40px targets
+	   with 9px gaps filling the rest. Non-admin rows (empty
+	   actions) show no footer row at all. */
+	.ppm-crud-frame {
+		padding: 0;
+		background: transparent;
+	}
+
+	[data-slot="table"]:has(td[data-label]) td.ppm-crud-actions-cell {
+		align-items: center;
+		margin-top: 6px;
+		padding: 12px 0 0;
+		border-top: 1px solid var(--border);
+	}
+
+	[data-slot="table"]:has(td[data-label]) td.ppm-crud-actions-cell::before {
+		flex: 0 0 auto;
+		max-width: none;
+	}
+
+	.ppm-crud-actions-cell .ppm-row-actions {
+		flex: 1 1 auto;
+	}
+
+	.ppm-crud-actions-cell .ppm-row-actions > * {
+		flex: 1 1 0;
+		min-width: 36px;
+		min-height: 40px;
+	}
+
+	[data-slot="table"]:has(td[data-label])
+		td.ppm-crud-actions-cell:has(> .ppm-row-actions:empty) {
+		display: none;
+	}
+
+	/* Dialogs: tighter 18px padding; footer buttons stack
+	   full-width at equal 36px height (primary first, matching
+	   the shipped column-reverse order). Close buttons reach
+	   the 36px touch floor. */
+	[data-slot="dialog-header"],
+	[data-slot="alert-dialog-header"] {
+		padding: 18px 18px 6px;
+	}
+
+	[data-slot="dialog-panel"] {
+		padding: 6px 18px;
+	}
+
+	[data-slot="dialog-footer"],
+	[data-slot="alert-dialog-footer"] {
+		flex-direction: column-reverse;
+		gap: 9px;
+		padding: 12px 18px 18px;
+	}
+
+	[data-slot="dialog-footer"] > *,
+	[data-slot="alert-dialog-footer"] > * {
+		width: 100%;
+		min-height: 36px;
+	}
+
+	[data-slot="dialog-popup"] > button,
+	[data-slot="sheet-popup"] > button {
+		min-width: 36px;
+		min-height: 36px;
+	}
+}
+
+/* Stat cards at phone width: one column. Two columns would
+   squeeze the icon tile + value into ~70px of text at 320px;
+   a single column keeps every stat fully readable. */
+@media (max-width: 560px) {
+	.ppm-stat-grid {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}
+
+/* Touch hit-area for switches/checkboxes on coarse pointers: the
+   coss visuals stay exact (38x22 switch), the invisible hit area
+   grows to a 44px-tall target so toggles are easy to tap. */
+@media (pointer: coarse) {
+	[data-slot="switch"],
+	[data-slot="checkbox"] {
+		position: relative;
+	}
+	[data-slot="switch"]::after,
+	[data-slot="checkbox"]::after {
+		content: "";
+		position: absolute;
+		inset: -11px -6px;
+	}
+}

@@ -65,12 +65,12 @@ type Tab = "dns" | "settings" | "cache" | "origin";
     muted description at the start, control at the end. */
 function SettingRow({ title, desc, children }: { title: ReactNode; desc?: string; children: ReactNode }) {
 	return (
-		<div className="flex items-center justify-between gap-[18px] py-[12px]">
-			<div className="min-w-0">
-				<div className="text-[13.5px] font-medium">{title}</div>
+		<div className="flex flex-col gap-[9px] py-[12px] sm:flex-row sm:items-center sm:justify-between sm:gap-[18px]">
+			<div className="w-full min-w-0 sm:w-auto">
+				<div className="break-words text-[13.5px] font-medium [&_span]:min-w-0">{title}</div>
 				{desc && <div className="mt-[3px] text-[12px] leading-[1.5] text-muted-foreground">{desc}</div>}
 			</div>
-			<div className="shrink-0">{children}</div>
+			<div className="w-full min-w-0 sm:w-auto sm:shrink-0 max-md:[&_[data-slot=segmented-control]]:w-full max-md:[&_[data-slot=segmented-control-item]]:min-h-9 max-md:[&_[data-slot=segmented-control-item]]:min-w-0 max-md:[&_[data-slot=segmented-control-item]]:shrink max-md:[&_[data-slot=segmented-control-item]]:flex-1 max-md:[&_[data-slot=segmented-control-item]]:px-1 max-md:[&_[data-slot=segmented-control-item]]:text-center max-md:[&_[data-slot=segmented-control-item]]:leading-[1.3] max-md:[&_[data-slot=segmented-control-item]]:whitespace-normal">{children}</div>
 		</div>
 	);
 }
@@ -78,9 +78,9 @@ function SettingRow({ title, desc, children }: { title: ReactNode; desc?: string
 /** Row label with its 16px orange icon at the inline-start. */
 function RowTitle({ icon, label }: { icon: ReactNode; label: string }) {
 	return (
-		<span className="flex items-center gap-2">
+		<span className="flex items-start gap-2">
 			{icon}
-			{label}
+			<span className="min-w-0 break-words">{label}</span>
 		</span>
 	);
 }
@@ -140,20 +140,20 @@ function ConnectFrame({ onConnected }: { onConnected: (s: CfStatus) => void }) {
 					<div>
 						{error && <Alert>{error}</Alert>}
 						<RowFieldLabel htmlFor="cf-token">{t("cfApiToken")}</RowFieldLabel>
-						<div className="flex items-center gap-2">
+						<div className="flex flex-col gap-2 sm:flex-row sm:items-center">
 							<Input
 								id="cf-token"
 								type="password"
 								dir="ltr"
 								autoComplete="off"
-								className="flex-1"
+								className="w-full min-w-0 flex-1"
 								value={token}
 								onChange={(e) => setToken(e.target.value)}
 								onKeyDown={(e) => {
 									if (e.key === "Enter") void connect();
 								}}
 							/>
-							<Button variant="primary" loading={saving} disabled={saving} onClick={() => void connect()}>
+							<Button variant="primary" className="max-md:min-h-9 max-sm:w-full" loading={saving} disabled={saving} onClick={() => void connect()}>
 								{t("cfConnect")}
 							</Button>
 						</div>
@@ -232,8 +232,8 @@ function DnsTab({ zoneId }: { zoneId: string }) {
 
 	return (
 		<>
-			<div className="flex flex-wrap items-center gap-3">
-				<div className="relative w-full max-w-[300px]">
+			<div className="grid grid-cols-2 items-center gap-3 sm:flex sm:flex-wrap">
+				<div className="relative col-span-2 w-full sm:w-auto sm:max-w-[300px] sm:flex-1">
 					<IconSearch size={16} className="pointer-events-none absolute start-3 top-1/2 z-10 -translate-y-1/2 text-icon" />
 					<Input
 						className="ps-9"
@@ -244,7 +244,7 @@ function DnsTab({ zoneId }: { zoneId: string }) {
 						onChange={(e) => setQuery(e.target.value)}
 					/>
 				</div>
-				<div className="w-[144px]">
+				<div className="w-full min-w-0 sm:w-[144px]">
 					<SelectField
 						value={typeFilter}
 						onChange={setTypeFilter}
@@ -255,11 +255,11 @@ function DnsTab({ zoneId }: { zoneId: string }) {
 						]}
 					/>
 				</div>
-				<span className="ms-auto flex items-center gap-3">
+				<span className="flex items-center justify-end gap-3 sm:ms-auto">
 					<span className="text-[13px] text-muted-foreground tabular-nums">
 						{state === "loading" ? <Skeleton className="h-4 w-9" /> : filtered.length}
 					</span>
-					<Button variant="primary" onClick={() => setCreating(true)}>
+					<Button variant="primary" className="max-md:min-h-9" onClick={() => setCreating(true)}>
 						<IconPlus size={18} /> {t("create")}
 					</Button>
 				</span>
@@ -272,7 +272,7 @@ function DnsTab({ zoneId }: { zoneId: string }) {
 							{Array.from({ length: 6 }, (_, r) => (
 								<TableRow key={r}>
 									{Array.from({ length: 7 }, (_, c) => (
-										<TableCell key={c}>
+										<TableCell key={c} data-label={[t("recordType"), t("cfRecordName"), t("cfRecordContent"), t("cfTtl"), t("proxied"), t("priority"), t("actions")][c]}>
 											<Skeleton className={`h-4 ${["w-1/3", "w-3/4", "w-1/2", "w-1/4"][c % 4]}`} />
 										</TableCell>
 									))}
@@ -294,36 +294,36 @@ function DnsTab({ zoneId }: { zoneId: string }) {
 						<TableBody>
 							{filtered.map((r) => (
 								<TableRow key={r.id}>
-									<TableCell>
+									<TableCell data-label={t("recordType")} className="min-w-0">
 										<CossBadge variant="secondary" className="font-mono">
 											{r.type}
 										</CossBadge>
 									</TableCell>
-									<TableCell>
-										<span dir="ltr" className="font-mono text-[13px]">
+									<TableCell data-label={t("cfRecordName")} className="min-w-0">
+										<span dir="ltr" className="break-all font-mono text-[13px]">
 											{r.name}
 										</span>
 									</TableCell>
-									<TableCell>
-										<span dir="ltr" title={r.content} className="block max-w-[360px] truncate font-mono text-[13px]">
+									<TableCell data-label={t("cfRecordContent")} className="min-w-0">
+										<span dir="ltr" title={r.content} className="block max-w-full truncate font-mono text-[13px] md:max-w-[360px]">
 											{r.content}
 										</span>
 									</TableCell>
-									<TableCell>
+									<TableCell data-label={t("cfTtl")} className="min-w-0">
 										{r.ttl === 1 ? t("ttlAuto") : <span className="tabular-nums">{r.ttl}</span>}
 									</TableCell>
-									<TableCell>
+									<TableCell data-label={t("proxied")} className="min-w-0">
 										{r.proxied ? (
 											<CfIcon name="cloud" size={18} className="text-icon" aria-label={t("proxied")} />
 										) : (
 											<CfIcon name="cloud" size={18} className="text-muted-foreground" />
 										)}
 									</TableCell>
-									<TableCell>
+									<TableCell data-label={t("priority")} className="min-w-0">
 										<span className="tabular-nums">{r.priority != null ? r.priority : "—"}</span>
 									</TableCell>
-									<TableCell>
-										<div className="flex items-center gap-1">
+									<TableCell data-label={t("actions")} className="min-w-0">
+										<div className="flex items-center gap-1 [&_button]:max-md:min-h-9 [&_button]:max-md:min-w-9">
 											<Button variant="ghost" iconOnly title={t("edit")} onClick={() => setEditing(r)}>
 												<IconEdit size={18} />
 											</Button>
@@ -472,8 +472,8 @@ function DnsRecordForm({
 							{t("serverError")}: {serverError}
 						</Alert>
 					)}
-					<div className="flex flex-wrap gap-3">
-						<div className="min-w-0" style={{ flex: "0 0 144px", maxWidth: "100%" }}>
+					<div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap">
+						<div className="w-full min-w-0 sm:w-[144px] sm:shrink-0">
 							<Field>
 								<FieldLabel>{t("recordType")}</FieldLabel>
 								<SelectField
@@ -483,7 +483,7 @@ function DnsRecordForm({
 								/>
 							</Field>
 						</div>
-						<div className="min-w-0" style={{ flex: "1 1 0" }}>
+						<div className="w-full min-w-0 flex-1">
 							<Field invalid={Boolean(errors.name)}>
 								<FieldLabel>
 									{t("cfRecordName")}
@@ -512,8 +512,8 @@ function DnsRecordForm({
 						/>
 						{errors.content && <DnsFormError>{errors.content}</DnsFormError>}
 					</Field>
-					<div className="flex flex-wrap gap-3">
-						<div className="min-w-0" style={{ flex: "0 0 144px", maxWidth: "100%" }}>
+					<div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap">
+						<div className="w-full min-w-0 sm:w-[144px] sm:shrink-0">
 							<Field>
 								<FieldLabel>{t("cfTtl")}</FieldLabel>
 								<Input
@@ -526,7 +526,7 @@ function DnsRecordForm({
 							</Field>
 						</div>
 						{showPriority && (
-							<div className="min-w-0" style={{ flex: "0 0 120px", maxWidth: "100%" }}>
+							<div className="w-full min-w-0 sm:w-[120px] sm:shrink-0">
 								<Field>
 									<FieldLabel>{t("priority")}</FieldLabel>
 									<Input
@@ -540,7 +540,7 @@ function DnsRecordForm({
 						)}
 					</div>
 					<Field>
-						<div className="flex w-full items-center justify-between gap-3 py-1.5">
+						<div className="flex min-h-9 w-full items-center justify-between gap-3 py-1.5">
 							<FieldLabel>{t("proxied")}</FieldLabel>
 							<Switch checked={proxyable && proxied} onChange={setProxied} disabled={!proxyable} />
 						</div>
@@ -811,7 +811,7 @@ function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 				<FramePanel>
 					<div className="flex flex-col gap-[12px]">
 						{sslMode != null && (
-							<div className="flex flex-wrap items-center justify-between gap-[18px]">
+							<div className="flex flex-col gap-[12px] sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-[18px]">
 								<div className="min-w-0">
 									<div dir="ltr" className="text-start text-2xl font-semibold leading-9">
 										{sslModeLabel}
@@ -820,6 +820,7 @@ function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 										{t("cfSslQuickDesc")}
 									</div>
 								</div>
+								<div className="max-md:w-full max-md:[&_[data-slot=segmented-control]]:w-full max-md:[&_[data-slot=segmented-control-item]]:min-h-9 max-md:[&_[data-slot=segmented-control-item]]:min-w-0 max-md:[&_[data-slot=segmented-control-item]]:shrink max-md:[&_[data-slot=segmented-control-item]]:flex-1 max-md:[&_[data-slot=segmented-control-item]]:px-1 max-md:[&_[data-slot=segmented-control-item]]:text-center max-md:[&_[data-slot=segmented-control-item]]:leading-[1.3] max-md:[&_[data-slot=segmented-control-item]]:whitespace-normal">
 								<Segmented
 									value={sslMode}
 									onChange={(v) =>
@@ -831,6 +832,7 @@ function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 									ariaLabel={t("cfSslMode")}
 									options={SSL_MODES}
 								/>
+								</div>
 							</div>
 						)}
 						<div className="divide-y divide-border border-t border-border">
@@ -881,7 +883,7 @@ function ZoneSettingsTab({ zoneId }: { zoneId: string }) {
 												}
 											/>
 										) : (
-											<div className="w-[180px]">
+											<div className="w-full sm:w-[180px]">
 												<SelectField
 													value={String(raw ?? "")}
 													onChange={(v) => void patch(def, def.numeric ? Number(v) : v)}
@@ -994,6 +996,7 @@ function CacheTab({ zoneId }: { zoneId: string }) {
 							<Button
 								variant="outline-danger"
 								size="sm"
+								className="max-md:min-h-9 max-sm:w-full"
 								loading={purgingAll}
 								disabled={purgingAll}
 								onClick={() => setConfirmPurgeAll(true)}
@@ -1011,7 +1014,7 @@ function CacheTab({ zoneId }: { zoneId: string }) {
 								onChange={(e) => setUrls(e.target.value)}
 							/>
 							<FieldHelp>{t("cfPurgeUrlsHint")}</FieldHelp>
-							<div className="mt-3 flex justify-end">
+							<div className="mt-3 flex justify-end max-sm:[&>button]:w-full [&>button]:max-md:min-h-9">
 								<Button
 									variant="primary"
 									loading={purgingUrls}
@@ -1045,7 +1048,7 @@ function CacheTab({ zoneId }: { zoneId: string }) {
 								<SettingRow
 									title={<RowTitle icon={<IconNetwork {...rowIconProps} />} label={t("cfTieredCache")} />}
 								>
-									<div className="w-[180px]">
+									<div className="w-full sm:w-[180px]">
 										<SelectField
 											value={cache.tiered_cache}
 											onChange={(v) => void patchCache({ tiered_cache: v })}
@@ -1059,7 +1062,7 @@ function CacheTab({ zoneId }: { zoneId: string }) {
 								<SettingRow
 									title={<RowTitle icon={<IconDatabase {...rowIconProps} />} label={t("cfCacheReserve")} />}
 								>
-									<div className="w-[180px]">
+									<div className="w-full sm:w-[180px]">
 										<SelectField
 											value={cache.cache_reserve}
 											onChange={(v) => void patchCache({ cache_reserve: v })}
@@ -1129,7 +1132,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
 		<Button
 			type="button"
 			size="sm"
-			className="shrink-0"
+			className="shrink-0 max-md:min-h-9"
 			aria-label={label}
 			onClick={async () => {
 				if (await copyText(text)) setCopied(true);
@@ -1208,8 +1211,8 @@ function OriginTab({ zoneId }: { zoneId: string }) {
 					<IconCertificate size={16} stroke={1.5} className="shrink-0 text-icon" />
 					{state === "loading" ? <Skeleton className="h-4 w-9" /> : certs.length}
 				</span>
-				<span className="ms-auto">
-					<Button variant="primary" onClick={() => setCreating(true)}>
+				<span className="ms-auto max-sm:w-full">
+					<Button variant="primary" className="max-md:min-h-9 max-sm:w-full" onClick={() => setCreating(true)}>
 						<IconPlus size={18} /> {t("cfOriginCreate")}
 					</Button>
 				</span>
@@ -1222,7 +1225,7 @@ function OriginTab({ zoneId }: { zoneId: string }) {
 							{Array.from({ length: 3 }, (_, r) => (
 								<TableRow key={r}>
 									{Array.from({ length: 4 }, (_, c) => (
-										<TableCell key={c}>
+										<TableCell key={c} data-label={[t("cfOriginHostnames"), t("expires"), t("cfOriginKeyType"), t("actions")][c]}>
 											<Skeleton className={`h-4 ${["w-3/4", "w-1/3", "w-1/4", "w-1/4"][c % 4]}`} />
 										</TableCell>
 									))}
@@ -1244,28 +1247,28 @@ function OriginTab({ zoneId }: { zoneId: string }) {
 						<TableBody>
 							{certs.map((c) => (
 								<TableRow key={c.id}>
-									<TableCell>
+									<TableCell data-label={t("cfOriginHostnames")} className="min-w-0">
 										<div className="flex flex-col gap-[3px]">
 											{c.hostnames.map((h) => (
-												<span key={h} dir="ltr" className="text-start font-mono text-[13px]">
+												<span key={h} dir="ltr" className="break-all text-start font-mono text-[13px]">
 													{h}
 												</span>
 											))}
 										</div>
 									</TableCell>
-									<TableCell>
+									<TableCell data-label={t("expires")} className="min-w-0">
 										<span className="tabular-nums">{formatExpiry(c.expires_on)}</span>
 									</TableCell>
-									<TableCell>
+									<TableCell data-label={t("cfOriginKeyType")} className="min-w-0">
 										<CossBadge variant="secondary" className="font-mono">
 											{c.request_type}
 										</CossBadge>
 									</TableCell>
-									<TableCell>
+									<TableCell data-label={t("actions")} className="min-w-0">
 										<Button
 											variant="ghost-danger"
 											iconOnly
-											title={t("cfOriginRevoke")}
+											className="max-md:min-h-9 max-md:min-w-9" title={t("cfOriginRevoke")}
 											aria-label={t("cfOriginRevoke")}
 											onClick={() => setRevoking(c)}
 										>
@@ -1391,8 +1394,8 @@ function OriginCreateForm({
 						<FieldDescription>{t("cfOriginHostnamesHint")}</FieldDescription>
 						{error && <DnsFormError>{error}</DnsFormError>}
 					</Field>
-					<div className="flex flex-wrap gap-3">
-						<div className="min-w-0" style={{ flex: "1 1 0" }}>
+					<div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap">
+						<div className="w-full min-w-0 flex-1">
 							<Field>
 								<FieldLabel>{t("cfOriginValidity")}</FieldLabel>
 								<SelectField
@@ -1406,7 +1409,7 @@ function OriginCreateForm({
 								/>
 							</Field>
 						</div>
-						<div className="min-w-0" style={{ flex: "1 1 0" }}>
+						<div className="w-full min-w-0 flex-1">
 							<Field>
 								<FieldLabel>{t("cfOriginKeyType")}</FieldLabel>
 								<SelectField
@@ -1422,7 +1425,7 @@ function OriginCreateForm({
 						</div>
 					</div>
 					<Field>
-						<div className="flex w-full items-center justify-between gap-3 py-1.5">
+						<div className="flex min-h-9 w-full items-center justify-between gap-3 py-1.5">
 							<div className="min-w-0">
 								<FieldLabel>{t("cfOriginInstall")}</FieldLabel>
 								<FieldDescription>{t("cfOriginInstallDesc")}</FieldDescription>
@@ -1468,19 +1471,19 @@ function OriginKeyDialog({ result, onClose }: { result: CfOriginCertificateCreat
 					</span>
 				</Alert>
 				{result.hostnames.length > 0 && (
-					<div dir="ltr" className="text-start font-mono text-[13px] text-muted-foreground">
+					<div dir="ltr" className="break-all text-start font-mono text-[13px] text-muted-foreground">
 						{result.hostnames.join(", ")}
 					</div>
 				)}
 				<Field>
-					<div className="flex items-center justify-between gap-3">
+					<div className="flex flex-wrap items-center justify-between gap-3">
 						<FieldLabel>{t("cfOriginCertPem")}</FieldLabel>
 						<CopyButton text={result.cert_pem ?? ""} label={t("cfOriginCertPem")} />
 					</div>
 					<Textarea rows={6} dir="ltr" readOnly value={result.cert_pem ?? ""} />
 				</Field>
 				<Field>
-					<div className="flex items-center justify-between gap-3">
+					<div className="flex flex-wrap items-center justify-between gap-3">
 						<FieldLabel>{t("cfOriginKeyPem")}</FieldLabel>
 						<CopyButton text={result.key_pem ?? ""} label={t("cfOriginKeyPem")} />
 					</div>
@@ -1579,16 +1582,16 @@ export function CloudflarePage() {
 					connected ? (
 						<>
 							{status?.account_email && (
-								<span dir="ltr" className="text-[13px] text-muted-foreground">
+								<span dir="ltr" className="min-w-0 break-all text-[13px] text-muted-foreground">
 									{status.account_email}
 								</span>
 							)}
 							{status?.token_masked && (
-								<span dir="ltr" className="font-mono text-[13px] text-muted-foreground">
+								<span dir="ltr" className="min-w-0 break-all font-mono text-[13px] text-muted-foreground">
 									{status.token_masked}
 								</span>
 							)}
-							<Button variant="outline-danger" size="sm" onClick={() => setConfirmDisconnect(true)}>
+							<Button variant="outline-danger" size="sm" className="max-md:min-h-9" onClick={() => setConfirmDisconnect(true)}>
 								{t("cfDisconnect")}
 							</Button>
 						</>
@@ -1610,12 +1613,12 @@ export function CloudflarePage() {
 					<EmptyState text={t("cfNoZones")} />
 				) : (
 					<>
-						<div className="flex flex-wrap items-center gap-3">
+						<div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
 							<span className="flex items-center gap-2 text-[13.5px] font-medium">
 								<CfIcon name="earth" size={16} className="shrink-0 text-icon" />
 								{t("cfZones")}
 							</span>
-							<div className="w-[240px]">
+							<div className="w-full min-w-0 sm:w-[240px]">
 								<SelectField
 									value={zoneId}
 									onChange={setZoneId}
@@ -1624,11 +1627,11 @@ export function CloudflarePage() {
 								/>
 							</div>
 							{zone && (
-								<span className="text-[13px] text-muted-foreground">
+								<span className="break-words text-[13px] text-muted-foreground">
 									{zone.plan} · {zone.status}
 								</span>
 							)}
-							<span className="ms-auto">
+							<span className="block sm:ms-auto max-md:w-full max-md:[&_[data-slot=segmented-control]]:w-full max-md:[&_[data-slot=segmented-control-item]]:min-h-9 max-md:[&_[data-slot=segmented-control-item]]:min-w-0 max-md:[&_[data-slot=segmented-control-item]]:shrink max-md:[&_[data-slot=segmented-control-item]]:flex-1 max-md:[&_[data-slot=segmented-control-item]]:px-1 max-md:[&_[data-slot=segmented-control-item]]:text-center max-md:[&_[data-slot=segmented-control-item]]:leading-[1.3] max-md:[&_[data-slot=segmented-control-item]]:whitespace-normal">
 								<Segmented
 									value={tab}
 									onChange={setTab}
