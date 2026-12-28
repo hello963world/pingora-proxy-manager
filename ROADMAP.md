@@ -272,3 +272,15 @@ positioning warning and async-panning jank. Acceptance: real
 browser console capture fa/en desktop+mobile with all four warnings
 absent, cargo test, frontend build, fixture, release images
 amd64+arm64, GitHub release, deploy to all panels with live evidence.
+
+### 0.2.4 — dark/light toggle in the mobile header (done)
+The dark/light theme toggle now stays in the mobile header next to
+search and notifications (it previously hid below 560px), in the
+same 36px coss control box, fa/en RTL, switching instantly and
+persisting via boot.js with no flash. The login email field gained
+autocomplete="username", clearing Chromium's verbose autocomplete
+message. Acceptance: real-browser screenshots at 390px and 320px
+in fa/en and both themes with zero horizontal overflow and an
+empty console, cargo test, frontend build, fixture, release
+images amd64+arm64, GitHub release, deploy to all panels with
+live evidence.

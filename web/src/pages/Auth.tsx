@@ -217,7 +217,7 @@ export function LoginPage() {
 						{t("email")}
 						<RequiredMark />
 					</FieldLabel>
-					<Input dir="ltr" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+					<Input dir="ltr" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required />
 				</Field>
 				<Field>
 					<FieldLabel>

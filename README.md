@@ -88,7 +88,7 @@ self-hosted panel:
 | 📊 **Observability** | Dashboard with live resource gauges and traffic chart; monitoring (host/container CPU, memory, disk, network) with 1-minute to 1-week ranges; request-log monitor with filters, retention and a manual clear-logs button; admin-gated Prometheus metrics at `GET /api/metrics`; request IDs, timing headers and latency histograms; performance test page (latency percentiles, TTFB, history); audit log; notifications with sound; optional telemetry and Sentry |
 | 🔒 **Security** | 30 live security checks with remediation; TOTP two-factor authentication with recovery codes and OTP step-up for sensitive operations; AES-256-GCM encryption at rest with per-message HMAC integrity; CSP and security headers; SSRF guard on upstreams; optional secret panel path with decoy redirect; role-based users with a protected panel owner |
 | 💾 **Backup & restore** | Internal checksummed backup/restore with staged boot-time apply and a rollback copy; all state in one `/data` volume |
-| 🔌 **Interfaces** | Web panel (English/Persian RTL, light/dark) fully optimized for mobile — card layouts instead of squeezed tables, no horizontal scrolling, large touch targets; gentle interface sounds for success, warning, error and incomplete forms with on/off and volume settings; form errors scroll to and highlight the first problem field with a plain-language fix guide and a real example; `ppm` CLI, MCP server with **94 tools**, REST API |
+| 🔌 **Interfaces** | Web panel (English/Persian RTL, light/dark) fully optimized for mobile with the dark/light toggle in the mobile header — card layouts instead of squeezed tables, no horizontal scrolling, large touch targets; gentle interface sounds for success, warning, error and incomplete forms with on/off and volume settings; form errors scroll to and highlight the first problem field with a plain-language fix guide and a real example; `ppm` CLI, MCP server with **94 tools**, REST API |
 
 <br>
 
@@ -173,7 +173,7 @@ with SHA-256 sums and join instructions in
 [`releases/README.md`](releases/README.md): download the two parts for
 your architecture, join them, `docker load` the tarball, and run it
 with the `docker run` command below — no git, no Node, no Rust build.
-(Prebuilt tarballs are the 0.2.3 release.)
+(Prebuilt tarballs are the 0.2.4 release.)
 
 Prefer building from source by hand? The image contains only the Rust
 binary plus the prebuilt panel, so build the frontend first:
@@ -182,7 +182,7 @@ binary plus the prebuilt panel, so build the frontend first:
 git clone https://github.com/hello963world/pingora-proxy-manager.git
 cd pingora-proxy-manager
 cd web && npm ci && npm run build && cd ..
-docker build -t pingora-proxy-manager:0.2.3 .
+docker build -t pingora-proxy-manager:0.2.4 .
 docker compose up -d
 ```
 
@@ -205,12 +205,12 @@ create the first administrator account, then:
 Plain `docker run` works too, with either the prebuilt or a locally built image:
 
 ```bash
-docker build -t pingora-proxy-manager:0.2.3 .
+docker build -t pingora-proxy-manager:0.2.4 .
 docker run -d --name pingora-proxy-manager --restart unless-stopped \
   -p 80:80 -p 443:443 -p 127.0.0.1:81:81 \
   -v ppm-data:/data \
   -e PPM_ACME_EMAIL=you@example.com \
-  pingora-proxy-manager:0.2.3
+  pingora-proxy-manager:0.2.4
 ```
 
 ## ⌨️ CLI and MCP

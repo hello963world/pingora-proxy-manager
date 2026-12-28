@@ -315,10 +315,11 @@ function Shell({
 				</SidebarFooter>
 			</Sidebar>
 			<SidebarInset>
-				{/* Mobile header (≤720px): only the sidebar trigger, search
-				    and notifications stay — GitHub hides first, then the
-				    language/theme switches at ≤560px, so the bar fits
-				    320px with exact 9px gaps and 36px touch targets
+				{/* Mobile header (≤720px): the sidebar trigger, search,
+				    notifications and the dark/light theme toggle stay
+				    (owner order) — GitHub hides first, then the
+				    language switch at ≤560px, so the bar fits 320px
+				    with exact 9px gaps and 36px touch targets
 				    (trigger size lives in app.css). Desktop unchanged. */}
 				<header className="sticky top-0 z-40 flex h-14 shrink-0 items-center gap-2 border-b bg-background px-[12px] max-[720px]:gap-[9px] min-[721px]:px-4">
 					<SidebarTrigger className="min-[800px]:hidden" />
@@ -341,7 +342,7 @@ function Shell({
 						<SearchPalette pages={searchPages} />
 						<NotificationsBell />
 						<LangSwitch className="max-[560px]:hidden" />
-						<ThemeSwitch className="max-[560px]:hidden" />
+						<ThemeSwitch />
 						<GitHubButton className="max-[720px]:hidden" />
 					</div>
 				</header>
