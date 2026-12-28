@@ -224,7 +224,7 @@ export function LoginPage() {
 						{t("password")}
 						<RequiredMark />
 					</FieldLabel>
-					<Input dir="ltr" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+					<Input dir="ltr" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
 				</Field>
 				<Button type="submit" variant="primary" className="w-full" loading={submitting} disabled={submitting}>
 					{submitting ? t("loading") : t("login")}

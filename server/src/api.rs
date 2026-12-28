@@ -6247,16 +6247,16 @@ async fn security_checks_h(State(st): State<Arc<AppState>>, auth: AuthUser) -> A
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Content-Security-Policy for the panel. Scripts are same-origin
-/// plus the exact SHA-256 of the inline boot script in
-/// web/index.html (theme/lang pre-paint; verified identical in the
-/// built dist/index.html). Styles need 'unsafe-inline': the boot
+/// only: the theme/lang pre-paint boot code is an external file
+/// (web/public/boot.js), so no inline-script hash is needed and
+/// none is granted. Styles need 'unsafe-inline': the boot
 /// <style> is rewritten by the CSS build (hash unstable) and React
 /// components use inline style attributes throughout. Everything
 /// else is same-origin; framing and plugins are denied outright.
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
     base-uri 'self'; object-src 'none'; frame-ancestors 'none'; \
     form-action 'self'; \
-    script-src 'self' 'sha256-qcBXAr4i7+KVX3NrBOZ5XvW4roEzotTmlNnUBA0Itw4='; \
+    script-src 'self'; \
     style-src 'self' 'unsafe-inline'; \
     img-src 'self' data: blob:; font-src 'self' data:; \
     connect-src 'self'; media-src 'self' data: blob:; \
@@ -6281,8 +6281,7 @@ fn add_security_headers(resp: &mut Response, is_api: bool, https: bool) {
         "permissions-policy",
         HeaderValue::from_static(
             "accelerometer=(), camera=(), geolocation=(), gyroscope=(), \
-             magnetometer=(), microphone=(), payment=(), usb=(), \
-             interest-cohort=()",
+             magnetometer=(), microphone=(), payment=(), usb=()"
         ),
     );
     h.insert(
@@ -6767,7 +6766,9 @@ fn pick_content_encoding(
 /// bundles under `/assets/` (Vite) and `/_astro/` (Astro) are immutable
 /// for a year; everything else (fonts, flags, logos) gets a week.
 fn static_cache_control(request_path: &str, served_index: bool) -> &'static str {
-    if served_index {
+    if served_index || request_path == "/boot.js" {
+        // boot.js is unfingerprinted and must never go stale: it sets
+        // theme/lang before first paint on every load.
         "no-cache"
     } else if request_path.starts_with("/assets/") || request_path.starts_with("/_astro/") {
         "public, max-age=31536000, immutable"
@@ -7036,7 +7037,7 @@ async fn secret_path_middleware(req: Request, next: Next) -> Response {
             let mut resp = next.run(req).await;
             // The index.html served under the secret carries the
             // injected __PPM_BASE__ inline script; allow exactly it
-            // (per-secret hash) alongside the boot-script hash.
+            // via its per-secret hash.
             if let Some(csp) = resp
                 .headers()
                 .get(header::CONTENT_SECURITY_POLICY)
@@ -7171,6 +7172,17 @@ mod tests {
             static_cache_control("/favicon.svg", false),
             "public, max-age=604800"
         );
+        // Unfingerprinted boot script: always revalidate.
+        assert_eq!(static_cache_control("/boot.js", false), "no-cache");
+    }
+
+    #[test]
+    fn csp_scripts_same_origin_only_no_inline_hash() {
+        // Boot code is external (/boot.js); no inline script exists in
+        // the panel, so CSP grants no hash and no unsafe-inline.
+        assert!(CONTENT_SECURITY_POLICY.contains("script-src 'self';"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("sha256-"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("script-src 'self' 'unsafe-inline'"));
     }
 
     #[test]

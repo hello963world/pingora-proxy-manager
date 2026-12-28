@@ -597,7 +597,6 @@ export function AssistantPage() {
 											<div
 												ref={transcriptScrollRef}
 												dir={dir}
-												data-lenis-prevent
 												data-testid="assistant-archive-scroll"
 												className="max-h-[min(648px,72dvh)] overflow-y-auto overscroll-y-contain pe-1"
 											>

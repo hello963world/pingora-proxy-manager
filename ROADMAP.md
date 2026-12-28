@@ -256,3 +256,19 @@ analysis model, with transparent fallback. Acceptance: cargo test
 343/343, frontend build green, fixture with mock provider proving
 vision->analysis routing, visual mobile check fa/en, release images
 amd64+arm64, GitHub release, deploy to all panels with live evidence.
+
+### 0.2.3 — zero console warnings (done)
+Root fixes for the four console warnings reported from the live
+panel: boot theme/lang code moved from an inline script to external
+/boot.js so CSP is script-src 'self' with no hash and no
+unsafe-inline; the IRANSans font preload removed (unused on English
+sessions; @font-face swap + metric overrides keep CLS at zero); the
+sfx module now creates/resumes its AudioContext only after the
+first user gesture, like lib/sound.ts, so polling notification
+sounds never trip the autoplay policy; Lenis smooth scrolling
+removed entirely (window and assistant chat) in favor of native
+compositor scrolling, eliminating Firefox's scroll-linked
+positioning warning and async-panning jank. Acceptance: real
+browser console capture fa/en desktop+mobile with all four warnings
+absent, cargo test, frontend build, fixture, release images
+amd64+arm64, GitHub release, deploy to all panels with live evidence.

@@ -10,7 +10,6 @@ import {
 	IconX,
 } from "@tabler/icons-react";
 import { ArrowUpIcon, SquareIcon } from "lucide-react";
-import Lenis from "lenis";
 import { motion, useReducedMotion } from "motion/react";
 import {
 	useCallback,
@@ -842,82 +841,41 @@ export function AssistantAttachButton({
 	);
 }
 
-/** Nested Lenis instance for a chat scroll container, matching the
-    panel's window smooth-scroll feel (lerp 0.1). The container is
-    marked data-lenis-prevent so the window instance never double-
-    handles its wheel events. Reduced motion keeps native scrolling. */
+/** Chat scroll container: native scrolling only. A JS smooth-scroll
+    driver (Lenis) programmatically rewrites scrollTop every frame,
+    which Firefox reports as a scroll-linked positioning effect and
+    which fights async panning; the browser's own smooth behavior
+    gives the same feel on the compositor. Reduced motion = instant. */
 export function useAssistantSmoothScroll(
 	viewportRef: RefObject<HTMLDivElement | null>,
 	active: boolean,
 ) {
-	const lenisRef = useRef<Lenis | null>(null);
 	const reduceMotion = useReducedMotion();
 
 	useEffect(() => {
 		const viewport = viewportRef.current;
 		if (!active || !viewport) return;
-		viewport.dataset.lenisPrevent = "";
-		if (reduceMotion) {
-			viewport.dataset.ppmChatScroll = "native";
-			return () => {
-				delete viewport.dataset.ppmChatScroll;
-			};
-		}
-		const content = viewport.firstElementChild;
-		if (!(content instanceof HTMLElement)) return;
-		const lenis = new Lenis({
-			wrapper: viewport,
-			content,
-			eventsTarget: viewport,
-			lerp: 0.1,
-			smoothWheel: true,
-			overscroll: false,
-		});
-		lenisRef.current = lenis;
-		viewport.dataset.ppmChatScroll = "lenis";
-		let rafId = 0;
-		const raf = (time: number) => {
-			lenis.raf(time);
-			rafId = requestAnimationFrame(raf);
-		};
-		rafId = requestAnimationFrame(raf);
+		viewport.dataset.ppmChatScroll = "native";
 		return () => {
-			cancelAnimationFrame(rafId);
-			lenis.destroy();
-			if (lenisRef.current === lenis) lenisRef.current = null;
 			delete viewport.dataset.ppmChatScroll;
 		};
-	}, [active, reduceMotion, viewportRef]);
+	}, [active, viewportRef]);
 
 	return {
 		scrollToImmediate: useCallback(
 			(top: number) => {
 				const viewport = viewportRef.current;
-				if (!viewport) return;
-				if (lenisRef.current) {
-					lenisRef.current.resize();
-					lenisRef.current.scrollTo(top, { immediate: true, force: true });
-				} else {
-					viewport.scrollTop = top;
-				}
+				if (viewport) viewport.scrollTop = top;
 			},
 			[viewportRef],
 		),
 		scrollToLatest: useCallback(() => {
 			const viewport = viewportRef.current;
 			if (!viewport) return;
-			if (lenisRef.current) {
-				lenisRef.current.resize();
-				lenisRef.current.scrollTo(viewport.scrollHeight, {
-					duration: 0.45,
-					force: true,
-				});
-			} else {
-				viewport.scrollTo({
-					top: viewport.scrollHeight,
-					behavior: reduceMotion ? "auto" : "smooth",
-				});
-			}
+			viewport.scrollTo({
+				top: viewport.scrollHeight,
+				behavior: reduceMotion ? "auto" : "smooth",
+			});
 		}, [reduceMotion, viewportRef]),
 	};
 }

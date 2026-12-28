@@ -49,7 +49,6 @@ import { CfIcon } from "./components/CfIcon";
 import { Button } from "./components/primitives";
 import { NotificationsBell, SearchPalette } from "./components/HeaderExtras";
 import { StepUpModal } from "./components/StepUpModal";
-import SmoothScroll from "./components/SmoothScroll";
 import { GitHubButton, LangSwitch, PageSpinner, ThemeSwitch } from "./components/ui";
 import { localeMeta, useLocale } from "./context/LocaleContext";
 
@@ -121,7 +120,6 @@ function Layout({
 		<>
 			{/* Glyph-field background layer for the whole shell; auth
 			    screens never reach Layout and keep the hero instance. */}
-			<SmoothScroll />
 			<AppBackground />
 			<SidebarProvider style={{ "--sidebar-width": "15rem" } as CSSProperties}>
 				<Shell me={me} version={version} side={localeMeta(lang)?.dir === "rtl" ? "right" : "left"}>

@@ -1497,7 +1497,7 @@ function DdosSettingsSection({
 							{status.active_bans.length === 0 ? (
 								<p className="text-[13px] text-muted-foreground">{t("ddosNoActiveBans")}</p>
 							) : (
-								<div className="overflow-x-auto max-md:overflow-visible" data-lenis-prevent>
+								<div className="overflow-x-auto max-md:overflow-visible">
 									<Table className="table-fixed text-[12.5px]">
 										<colgroup>
 											<col className="w-[24%]" />
@@ -1545,7 +1545,7 @@ function DdosSettingsSection({
 								{status.events.length === 0 ? (
 									<p className="text-[13px] text-muted-foreground">{t("ddosNoEvents")}</p>
 								) : (
-									<div className="overflow-x-auto max-md:overflow-visible" data-lenis-prevent>
+									<div className="overflow-x-auto max-md:overflow-visible">
 										<Table>
 											<TableHeader>
 												<TableRow>

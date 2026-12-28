@@ -34,6 +34,13 @@ function volume(): number {
 let actx: AudioContext | null = null;
 let master: GainNode | null = null;
 let noiseBuffer: AudioBuffer | null = null;
+/* Autoplay policy gate, mirroring lib/sound.ts: the context is
+   created/resumed ONLY after the first user gesture. Notification
+   and auth sounds can fire from polling before any interaction;
+   creating a context then makes the browser log "An AudioContext
+   was prevented from starting automatically" on every attempt.
+   Before the first gesture play() is a silent no-op. */
+let interacted = false;
 
 function enabled(): boolean {
 	try {
@@ -52,6 +59,7 @@ function setEnabled(on: boolean) {
 }
 
 function ensureContext(): AudioContext | null {
+	if (!interacted) return null;
 	try {
 		if (!actx) {
 			const AC =
@@ -233,7 +241,11 @@ if (typeof window !== "undefined") {
 	/* Warm the context on the first gesture so the sound for the action
 	   that gesture triggers (e.g. the login submit) is not lost to the
 	   browser's autoplay policy. */
-	const warm = () => ensureContext();
+	const warm = () => {
+		interacted = true;
+		ensureContext();
+	};
 	window.addEventListener("pointerdown", warm, { once: true });
 	window.addEventListener("keydown", warm, { once: true });
+	window.addEventListener("touchstart", warm, { once: true, passive: true });
 }

@@ -253,7 +253,7 @@ export function SearchPalette({ pages }: { pages: SearchPage[] }) {
 							className="h-12 w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
 						/>
 					</div>
-					<div ref={listRef} className="max-h-[50vh] overflow-y-auto p-2" data-lenis-prevent>
+					<div ref={listRef} className="max-h-[50vh] overflow-y-auto p-2">
 						{loading ? (
 							<div className="py-8 text-center text-sm text-muted-foreground">{t("loading")}</div>
 						) : flat.length === 0 ? (
@@ -815,7 +815,7 @@ export function NotificationsBell() {
 					</span>
 				)}
 			</MenuTrigger>
-			<MenuPopup align="end" className="max-h-[80vh] w-[420px] max-w-[92vw] overflow-y-auto" data-lenis-prevent>
+			<MenuPopup align="end" className="max-h-[80vh] w-[420px] max-w-[92vw] overflow-y-auto">
 				<div className="flex items-center justify-between px-2 pb-1 pt-1.5">
 					<span className="text-[13px] font-semibold">{t("notifications")}</span>
 					{visible.length > 0 && (
